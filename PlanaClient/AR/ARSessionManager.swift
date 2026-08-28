@@ -48,13 +48,15 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
 
         guard let jpeg = makeJPEG(from: frame.capturedImage) else { return }
         let depthPayload = makeDepthPayload(from: frame.sceneDepth?.depthMap)
+        let cameraTransform = frame.camera.transform
         let sensorFrame = SensorFrame(
             timestamp: frame.timestamp,
             camera: CameraInfo(
                 width: CVPixelBufferGetWidth(frame.capturedImage),
                 height: CVPixelBufferGetHeight(frame.capturedImage),
                 intrinsics: Matrix3x3(frame.camera.intrinsics),
-                transform: Matrix4x4(frame.camera.transform)
+                transform: Matrix4x4(cameraTransform),
+                pose: CameraPose(cameraTransform)
             ),
             trackingState: trackingStateText,
             jpegData: jpeg,

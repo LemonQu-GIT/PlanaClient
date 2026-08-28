@@ -9,6 +9,7 @@ final class WebSocketClient: ObservableObject {
 
     func connect(to urlText: String) {
         guard let url = URL(string: urlText) else { return }
+        disconnect()
         let task = URLSession.shared.webSocketTask(with: url)
         self.task = task
         task.resume()
@@ -17,8 +18,11 @@ final class WebSocketClient: ObservableObject {
         Task {
             do {
                 try await sendHello()
+                guard self.task === task else { return }
                 isConnected = true
+                try await receiveMessages(from: task)
             } catch {
+                guard self.task === task else { return }
                 disconnect()
             }
         }
@@ -49,6 +53,12 @@ final class WebSocketClient: ObservableObject {
         let data = try encoder.encode(hello)
         guard let text = String(data: data, encoding: .utf8) else { throw URLError(.cannotDecodeContentData) }
         try await task.send(.string(text))
+    }
+
+    private func receiveMessages(from task: URLSessionWebSocketTask) async throws {
+        while self.task === task {
+            _ = try await task.receive()
+        }
     }
 }
 

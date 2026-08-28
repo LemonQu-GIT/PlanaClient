@@ -1,7 +1,9 @@
 import SwiftUI
+import UIKit
 
 struct ContentView: View {
     @StateObject private var appState = SensorAppState()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -61,10 +63,15 @@ struct ContentView: View {
             .padding()
         }
         .onAppear {
+            UIApplication.shared.isIdleTimerDisabled = true
             appState.start()
         }
         .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
             appState.stop()
+        }
+        .onChange(of: scenePhase) { phase in
+            UIApplication.shared.isIdleTimerDisabled = phase == .active
         }
     }
 }

@@ -15,6 +15,23 @@ struct CameraInfo: Codable {
     let height: Int
     let intrinsics: Matrix3x3
     let transform: Matrix4x4
+    let pose: CameraPose
+}
+
+struct CameraPose: Codable {
+    let position: [Float]
+    let quaternion: [Float]
+
+    init(_ matrix: simd_float4x4) {
+        position = [matrix.columns.3.x, matrix.columns.3.y, matrix.columns.3.z]
+        let rotationMatrix = simd_float3x3(
+            SIMD3(matrix.columns.0.x, matrix.columns.0.y, matrix.columns.0.z),
+            SIMD3(matrix.columns.1.x, matrix.columns.1.y, matrix.columns.1.z),
+            SIMD3(matrix.columns.2.x, matrix.columns.2.y, matrix.columns.2.z)
+        )
+        let rotation = simd_quatf(rotationMatrix)
+        quaternion = [rotation.vector.x, rotation.vector.y, rotation.vector.z, rotation.vector.w]
+    }
 }
 
 struct DepthPayload: Codable {
@@ -53,4 +70,5 @@ struct Matrix4x4: Codable {
             matrix.columns.3.x, matrix.columns.3.y, matrix.columns.3.z, matrix.columns.3.w
         ]
     }
+
 }
