@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Combine
 
 struct ContentView: View {
     @StateObject private var appState = SensorAppState()
@@ -8,6 +9,9 @@ struct ContentView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             ARPreviewView(sessionManager: appState.arSession)
+                .ignoresSafeArea()
+
+            StreamPreviewView(client: appState.streamClient)
                 .ignoresSafeArea()
 
             VStack(alignment: .leading, spacing: 12) {
@@ -82,8 +86,11 @@ final class SensorAppState: ObservableObject {
     @Published var isStreaming = false
 
     let webSocket = WebSocketClient()
+    let streamClient = StreamClient()
     let motion = MotionManager()
     let arSession: ARSessionManager
+    private var cancellables = Set<AnyCancellable>()
+    private let streamPort = 8768
 
     init() {
         arSession = ARSessionManager()
@@ -94,6 +101,17 @@ final class SensorAppState: ObservableObject {
                 await webSocket?.send(frame: outbound)
             }
         }
+
+        // Forward WebSocketClient's objectWillChange so SwiftUI re-renders
+        // when isConnected changes. Without this, the view keeps showing the
+        // stale "Disconnected" state even though the socket actually connected.
+        webSocket.objectWillChange
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    self?.objectWillChange.send()
+                }
+            }
+            .store(in: &cancellables)
     }
 
     func start() {
@@ -105,18 +123,29 @@ final class SensorAppState: ObservableObject {
         arSession.stop()
         motion.stop()
         webSocket.disconnect()
+        streamClient.disconnect()
     }
 
     func toggleConnection() {
         if webSocket.isConnected {
             webSocket.disconnect()
+            streamClient.disconnect()
             isStreaming = false
             arSession.isStreaming = false
         } else {
             webSocket.connect(to: serverURL)
+            if let streamURL = streamSubscribeURL(from: serverURL) {
+                streamClient.connect(to: streamURL)
+            }
             arSession.isStreaming = true
             isStreaming = true
         }
+    }
+
+    // 从 ws://HOST:8765 推导出回传订阅端点 ws://HOST:8768/subscribe
+    private func streamSubscribeURL(from serverURL: String) -> String? {
+        guard let url = URL(string: serverURL), let host = url.host else { return nil }
+        return "ws://\(host):\(streamPort)/subscribe"
     }
 
     func toggleStreaming() {
