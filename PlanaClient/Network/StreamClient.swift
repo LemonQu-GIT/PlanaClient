@@ -51,7 +51,7 @@ final class StreamClient: ObservableObject {
     }
 
     /// 强制立即解码（在后台线程执行），返回的 UIImage 已包含解压后的位图。
-    private static func decodeJPEG(_ data: Data) -> UIImage? {
+    private nonisolated static func decodeJPEG(_ data: Data) -> UIImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
         guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, options) else { return nil }
