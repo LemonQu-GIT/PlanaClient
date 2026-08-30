@@ -9,7 +9,15 @@ struct StreamPreviewView: UIViewRepresentable {
     func makeUIView(context: Context) -> UIImageView {
         let view = UIImageView(frame: .zero)
         view.contentMode = .scaleAspectFill
+        view.clipsToBounds = true
         view.backgroundColor = .clear
+        // UIImage(cgImage:) 默认 scale = 1，导致 intrinsicContentSize 等于 JPEG 像素尺寸
+        // （往往大于屏幕点数）。首帧到达后会把外层 ZStack 撑大，底部控件被挤出屏幕。
+        // 这里调低优先级，让 SwiftUI 忽略 intrinsic 尺寸、把视图拉伸铺满屏幕。
+        view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        view.setContentHuggingPriority(.defaultLow, for: .vertical)
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         client.onFrame = { [weak view] image in
             view?.image = image
         }
