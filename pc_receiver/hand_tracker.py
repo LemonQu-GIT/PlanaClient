@@ -1,0 +1,192 @@
+import asyncio
+import json
+import os
+import struct
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import websockets
+from websockets.exceptions import ConnectionClosed
+
+import mediapipe as mp
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision
+
+# 连接到中继服务器（与 viewer.py / Godot 相同），读取 iPhone 相机帧
+RELAY_URL = os.environ.get("PLANA_WS_URL", "ws://127.0.0.1:8765")
+# 供 Godot 连接的手部关键点推送服务
+HAND_HOST = os.environ.get("PLANA_HAND_HOST", "127.0.0.1")
+HAND_PORT = int(os.environ.get("PLANA_HAND_PORT", "8767"))
+# MediaPipe HandLandmarker 模型（首次运行前需放到本目录）
+MODEL_PATH = Path(__file__).resolve().parent / "hand_landmarker.task"
+# 丢弃积压帧时，每次探测 socket 是否还有新帧的等待时间（秒）
+DRAIN_TIMEOUT = 0.005
+
+HAND_CLIENTS = set()
+
+
+def parse_packet(message: bytes):
+    """解析与 server.py 相同的二进制包：4 字节元数据长度 + JSON + JPEG。"""
+    if len(message) < 4:
+        raise ValueError("binary packet is shorter than metadata header")
+
+    metadata_size = struct.unpack(">I", message[:4])[0]
+    metadata_start = 4
+    metadata_end = metadata_start + metadata_size
+    metadata = json.loads(message[metadata_start:metadata_end])
+
+    image_start = metadata_end
+    image_end = image_start + metadata["imageByteCount"]
+    image_bytes = message[image_start:image_end]
+
+    return metadata, image_bytes
+
+
+async def _receive_latest(ws):
+    """读取最新一帧：丢弃积压的旧帧，只保留最新，避免处理延迟逐帧累积。"""
+    message = await ws.recv()
+    while isinstance(message, str):
+        message = await ws.recv()
+
+    dropped = 0
+    while True:
+        try:
+            nxt = await asyncio.wait_for(ws.recv(), timeout=DRAIN_TIMEOUT)
+            if isinstance(nxt, str):
+                continue
+            message = nxt
+            dropped += 1
+        except asyncio.TimeoutError:
+            return message, dropped
+        except ConnectionClosed:
+            return message, dropped
+
+
+async def broadcast_hands(text: str) -> None:
+    dead = []
+    for ws in list(HAND_CLIENTS):
+        try:
+            await ws.send(text)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        HAND_CLIENTS.discard(ws)
+
+
+async def handle_hands_client(websocket):
+    HAND_CLIENTS.add(websocket)
+    print(f"godot hand client connected (total={len(HAND_CLIENTS)})")
+    try:
+        async for _ in websocket:
+            pass
+    except ConnectionClosed:
+        pass
+    finally:
+        HAND_CLIENTS.discard(websocket)
+        print(f"godot hand client disconnected (total={len(HAND_CLIENTS)})")
+
+
+async def hand_server() -> None:
+    async with websockets.serve(handle_hands_client, HAND_HOST, HAND_PORT, max_size=4 * 1024 * 1024):
+        await asyncio.Future()
+
+
+def build_payload(result, width: int, height: int, timestamp: float) -> dict:
+    hands_out = []
+    if result.hand_landmarks:
+        for idx, landmarks in enumerate(result.hand_landmarks):
+            hand = {"landmarks": [
+                [float(lm.x), float(lm.y), float(lm.z)] for lm in landmarks]}
+            if result.handedness and idx < len(result.handedness) and len(result.handedness[idx]) > 0:
+                cat = result.handedness[idx][0]
+                hand["handedness"] = cat.category_name
+                hand["score"] = float(cat.score)
+            hands_out.append(hand)
+
+    return {
+        "timestamp": timestamp,
+        "width": width,
+        "height": height,
+        "hands": hands_out,
+    }
+
+
+async def run_tracker() -> None:
+    if not MODEL_PATH.exists():
+        print(f"缺少模型文件：{MODEL_PATH}")
+        print("请下载 hand_landmarker.task 到本目录：")
+        print("https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task")
+        return
+
+    base_options = mp_python.BaseOptions(model_asset_path=str(MODEL_PATH))
+    options = vision.HandLandmarkerOptions(
+        base_options=base_options,
+        running_mode=vision.RunningMode.VIDEO,
+        num_hands=2,
+        min_hand_detection_confidence=0.5,
+        min_hand_presence_confidence=0.5,
+        min_tracking_confidence=0.5,
+    )
+    detector = vision.HandLandmarker.create_from_options(options)
+    print("HandLandmarker ready")
+
+    while True:
+        try:
+            async with websockets.connect(RELAY_URL, max_size=64 * 1024 * 1024) as relay:
+                print(f"hand tracker connected to {RELAY_URL}")
+                processed = 0
+                dropped_total = 0
+                last_report = time.monotonic()
+                while True:
+                    # 只处理最新一帧，丢弃积压的旧帧，保证实时性
+                    message, dropped = await _receive_latest(relay)
+                    if isinstance(message, str):
+                        continue
+                    try:
+                        metadata, image_bytes = parse_packet(message)
+                    except (ValueError, KeyError):
+                        continue
+
+                    encoded = np.frombuffer(image_bytes, dtype=np.uint8)
+                    bgr = cv2.imdecode(encoded, cv2.IMREAD_COLOR)
+                    if bgr is None:
+                        continue
+
+                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    mp_image = mp.Image(
+                        image_format=mp.ImageFormat.SRGB, data=rgb)
+                    result = detector.detect_for_video(
+                        mp_image, int(time.monotonic() * 1000))
+
+                    payload = build_payload(
+                        result,
+                        bgr.shape[1],
+                        bgr.shape[0],
+                        float(metadata.get("timestamp", 0.0)),
+                    )
+                    if HAND_CLIENTS:
+                        await broadcast_hands(json.dumps(payload, separators=(",", ":")))
+
+                    processed += 1
+                    dropped_total += dropped
+                    now = time.monotonic()
+                    if now - last_report >= 2.0:
+                        fps = processed / (now - last_report)
+                        print(f"hand tracker: {fps:.1f} fps, dropped {dropped_total} frames")
+                        processed = 0
+                        dropped_total = 0
+                        last_report = now
+        except (ConnectionClosed, OSError) as error:
+            print(f"relay connection lost: {error}; retrying in 2s")
+            await asyncio.sleep(2.0)
+
+
+async def main() -> None:
+    print(f"hand keypoint server listening on ws://{HAND_HOST}:{HAND_PORT}")
+    await asyncio.gather(hand_server(), run_tracker())
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

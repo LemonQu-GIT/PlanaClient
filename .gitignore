@@ -1,8 +1,11 @@
 .DS_Store
+.vscode/
 build/
+PlanaModel/
 DerivedData/
 *.xcuserstate
 xcuserdata/
-pc_receiver/
+pc_receiver/engine/
+pc_receiver/old_model/
 __pycache__/
 *.pyc
