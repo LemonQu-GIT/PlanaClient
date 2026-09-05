@@ -2,9 +2,14 @@ import SwiftUI
 import UIKit
 import Combine
 
+/// iPhone 16 屏幕显示区圆角半径（pt），底部展开面板与其保持一致，
+/// 视觉上与设备屏幕圆角同心贴合
+private let screenCornerRadius: CGFloat = 55
+
 struct ContentView: View {
     @StateObject private var appState = SensorAppState()
     @Environment(\.scenePhase) private var scenePhase
+    @State private var isPanelExpanded = true
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -14,61 +19,22 @@ struct ContentView: View {
             StreamPreviewView(client: appState.streamClient)
                 .ignoresSafeArea()
 
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Circle()
-                        .fill(appState.webSocket.isConnected ? Color.green : Color.red)
-                        .frame(width: 10, height: 10)
-                    Text(appState.webSocket.isConnected ? "Connected" : "Disconnected")
-                        .font(.headline)
-                    Spacer()
-                    Text("\(appState.arSession.framesPerSecond) FPS")
-                        .font(.headline.monospacedDigit())
-                }
-
-                TextField("ws://192.168.1.12:8765", text: $appState.serverURL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .textFieldStyle(.roundedBorder)
-
-                HStack(spacing: 10) {
-                    Button(appState.webSocket.isConnected ? "Disconnect" : "Connect") {
-                        appState.toggleConnection()
-                    }
-                    .buttonStyle(.borderedProminent)
-
-                    Button(appState.isStreaming ? "Stop Stream" : "Start Stream") {
-                        appState.toggleStreaming()
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(!appState.webSocket.isConnected)
-                }
-
-                Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
-                    GridRow {
-                        Text("Tracking")
-                        Text(appState.arSession.trackingStateText)
-                    }
-                    GridRow {
-                        Text("Depth")
-                        Text(appState.arSession.hasDepth ? "Available" : "Unavailable")
-                    }
-                    GridRow {
-                        Text("IMU")
-                        Text(appState.motion.statusText)
-                    }
-                }
-                .font(.caption.monospaced())
+            if isPanelExpanded {
+                expandedPanel
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else {
+                collapsedPanel
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            .padding(16)
-            .background(.ultraThinMaterial)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .padding()
         }
+        // 全屏沉浸：隐藏顶部状态栏（时间/电量/Wi-Fi）与底部 Home 指示条
+        .statusBarHidden(true)
+        .persistentSystemOverlays(.hidden)
+        .animation(.spring(response: 0.4, dampingFraction: 0.85), value: isPanelExpanded)
         .onAppear {
+            // 注意：这里不再启动 AR/IMU——传感器仅在 WebSocket 连接成功后启动，
+            // 避免打开 App 就空转激光雷达与陀螺仪耗电（见 SensorAppState）
             UIApplication.shared.isIdleTimerDisabled = true
-            appState.start()
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
@@ -77,6 +43,99 @@ struct ContentView: View {
         .onChange(of: scenePhase) { phase in
             UIApplication.shared.isIdleTimerDisabled = phase == .active
         }
+    }
+
+    // MARK: - 折叠态：底部胶囊，仅显示连接状态与 FPS
+
+    private var collapsedPanel: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(appState.webSocket.isConnected ? Color.green : Color.red)
+                .frame(width: 10, height: 10)
+            Text(appState.webSocket.isConnected ? "Connected" : "Disconnected")
+                .font(.subheadline.weight(.semibold))
+            Rectangle()
+                .fill(.quaternary)
+                .frame(width: 1, height: 14)
+            Text("\(appState.arSession.framesPerSecond) FPS")
+                .font(.subheadline.monospacedDigit().weight(.semibold))
+        }
+        .foregroundStyle(.primary)
+        .padding(.horizontal, 18)
+        .frame(height: 44)
+        .background(.ultraThinMaterial, in: Capsule())
+        .padding(.bottom, 12)
+        .contentShape(Capsule())
+        .onTapGesture { isPanelExpanded = true }
+    }
+
+    // MARK: - 展开态：底部圆角矩形（圆角与 iPhone 16 屏幕圆角一致）
+
+    private var expandedPanel: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(appState.webSocket.isConnected ? Color.green : Color.red)
+                    .frame(width: 10, height: 10)
+                Text(appState.webSocket.isConnected ? "Connected" : "Disconnected")
+                    .font(.headline)
+                Spacer()
+                Text("\(appState.arSession.framesPerSecond) FPS")
+                    .font(.headline.monospacedDigit())
+                Button {
+                    isPanelExpanded = false
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 30, height: 30)
+                        .background(.quaternary, in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            TextField("ws://192.168.1.12:8765", text: $appState.serverURL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .textFieldStyle(.roundedBorder)
+
+            HStack(spacing: 10) {
+                Button(appState.webSocket.isConnected ? "Disconnect" : "Connect") {
+                    appState.toggleConnection()
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button(appState.isStreaming ? "Stop Stream" : "Start Stream") {
+                    appState.toggleStreaming()
+                }
+                .buttonStyle(.bordered)
+                .disabled(!appState.webSocket.isConnected)
+            }
+
+            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
+                GridRow {
+                    Text("Tracking")
+                    Text(appState.arSession.trackingStateText)
+                }
+                GridRow {
+                    Text("Depth")
+                    Text(appState.arSession.hasDepth ? "Available" : "Unavailable")
+                }
+                GridRow {
+                    Text("IMU")
+                    Text(appState.motion.statusText)
+                }
+            }
+            .font(.caption.monospaced())
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: screenCornerRadius, style: .continuous))
+        // 悬浮面板：圆角尺寸与屏幕一致（55pt），四周与屏幕边缘留 12pt padding
+        .padding(.horizontal, 12)
+        .padding(.bottom, 12)
     }
 }
 
@@ -90,7 +149,6 @@ final class SensorAppState: ObservableObject {
     let motion = MotionManager()
     let arSession: ARSessionManager
     private var cancellables = Set<AnyCancellable>()
-    private let streamPort = 8768
 
     init() {
         arSession = ARSessionManager()
@@ -102,10 +160,44 @@ final class SensorAppState: ObservableObject {
             }
         }
 
-        // Forward WebSocketClient's objectWillChange so SwiftUI re-renders
-        // when isConnected changes. Without this, the view keeps showing the
-        // stale "Disconnected" state even though the socket actually connected.
+        // 省电核心：只有 WebSocket 真正连接成功后才启动 AR 会话（激光雷达+相机）
+        // 与运动传感器（陀螺仪）；断开或连接失败立即停止，App 启动时不空转。
+        webSocket.$isConnected
+            .removeDuplicates()
+            .sink { [weak self] connected in
+                Task { @MainActor in
+                    guard let self else { return }
+                    if connected {
+                        self.arSession.start()
+                        self.motion.start()
+                        self.isStreaming = true
+                        self.arSession.isStreaming = true
+                    } else {
+                        self.arSession.stop()
+                        self.motion.stop()
+                        self.isStreaming = false
+                        self.arSession.isStreaming = false
+                    }
+                }
+            }
+            .store(in: &cancellables)
+
+        // 把子 ObservableObject 的变化转发给 SwiftUI（连接状态、FPS、Tracking 等）
         webSocket.objectWillChange
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    self?.objectWillChange.send()
+                }
+            }
+            .store(in: &cancellables)
+        arSession.objectWillChange
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    self?.objectWillChange.send()
+                }
+            }
+            .store(in: &cancellables)
+        motion.objectWillChange
             .sink { [weak self] _ in
                 Task { @MainActor in
                     self?.objectWillChange.send()
@@ -114,38 +206,44 @@ final class SensorAppState: ObservableObject {
             .store(in: &cancellables)
     }
 
-    func start() {
-        motion.start()
-        arSession.start()
-    }
-
     func stop() {
         arSession.stop()
         motion.stop()
         webSocket.disconnect()
         streamClient.disconnect()
+        isStreaming = false
+        arSession.isStreaming = false
     }
 
     func toggleConnection() {
         if webSocket.isConnected {
+            // isConnected -> false 会触发上面的 sink 自动停止传感器
             webSocket.disconnect()
             streamClient.disconnect()
-            isStreaming = false
-            arSession.isStreaming = false
         } else {
-            webSocket.connect(to: serverURL)
+            if let sensorURL = phonePublishURL(from: serverURL) {
+                webSocket.connect(to: sensorURL)
+            }
             if let streamURL = streamSubscribeURL(from: serverURL) {
                 streamClient.connect(to: streamURL)
             }
-            arSession.isStreaming = true
-            isStreaming = true
+            // 传感器不在这里启动：等握手成功 isConnected 变 true 后由 sink 启动
         }
     }
 
-    // 从 ws://HOST:8765 推导出回传订阅端点 ws://HOST:8768/subscribe
+    // 统一中继服务器（server.py，单端口）：
+    // 从 ws://HOST:PORT 推导传感器发布端点 ws://HOST:PORT/phone
+    private func phonePublishURL(from serverURL: String) -> String? {
+        guard let url = URL(string: serverURL), let host = url.host else { return nil }
+        let port = url.port ?? 8765
+        return "ws://\(host):\(port)/phone"
+    }
+
+    // 从 ws://HOST:PORT 推导出回传订阅端点 ws://HOST:PORT/subscribe
     private func streamSubscribeURL(from serverURL: String) -> String? {
         guard let url = URL(string: serverURL), let host = url.host else { return nil }
-        return "ws://\(host):\(streamPort)/subscribe"
+        let port = url.port ?? 8765
+        return "ws://\(host):\(port)/subscribe"
     }
 
     func toggleStreaming() {

@@ -37,7 +37,11 @@ struct CameraPose: Codable {
 struct DepthPayload: Codable {
     let width: Int
     let height: Int
-    let metersFloat32: [Float]
+    /// 深度编码：当前为 "float16"（半精度位模式，小端），由 ARSessionManager 生成；
+    /// PC 端中继转发前会再压一层 zlib 并改写为 "float16-zlib"。
+    let encoding: String
+    /// 已编码的深度字节流（不含元数据）
+    let encoded: Data
 }
 
 struct MotionSample: Codable {
