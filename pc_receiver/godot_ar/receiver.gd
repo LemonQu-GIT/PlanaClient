@@ -21,7 +21,6 @@ var preview_viewport := SubViewport.new()
 var preview_container := SubViewportContainer.new()
 var camera_view := TextureRect.new()
 var status_label := Label.new()
-var telemetry_label := Label.new()
 var last_timestamp := 0.0
 var integrated_rotation := Quaternion.IDENTITY
 var integrated_position := Vector3.ZERO
@@ -273,22 +272,14 @@ func _build_interface() -> void:
 	preview_container.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	preview_container.stretch = true
 
-	var panel := ColorRect.new()
-	panel.color = Color(0.02, 0.04, 0.06, 0.82)
-	panel.position = Vector2(24, 24)
-	panel.size = Vector2(430, 158)
-	add_child(panel)
-
-	status_label.position = Vector2(42, 38)
-	status_label.add_theme_font_size_override("font_size", 22)
+	# 左上角极简 HUD（NVIDIA 风格）：单行小字 = 状态 / FPS / 手数，黑描边保证亮背景下可读
+	status_label.position = Vector2(10, 8)
+	status_label.add_theme_font_size_override("font_size", 14)
 	status_label.add_theme_color_override("font_color", Color("#8ef0c7"))
-	status_label.text = "Connecting to %s" % socket_url
+	status_label.add_theme_constant_override("outline_size", 4)
+	status_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.55))
+	status_label.text = "Disconnected"
 	add_child(status_label)
-
-	telemetry_label.position = Vector2(42, 76)
-	telemetry_label.add_theme_font_size_override("font_size", 15)
-	telemetry_label.add_theme_color_override("font_color", Color("#d4dde7"))
-	add_child(telemetry_label)
 
 func _build_preview() -> void:
 	preview_viewport.transparent_bg = true
@@ -666,14 +657,12 @@ func _process(_delta: float) -> void:
 	if state == WebSocketPeer.STATE_OPEN:
 		if not connected:
 			connected = true
-			status_label.text = "Connected  |  waiting for frames"
 		while socket.get_available_packet_count() > 0:
 			_consume_packet(socket.get_packet())
 	elif state == WebSocketPeer.STATE_CONNECTING:
-		status_label.text = "Connecting to %s" % socket_url
+		pass
 	else:
 		connected = false
-		status_label.text = "Disconnected  |  %s" % (last_error if last_error else "run server.py on port 8765")
 		if socket.get_close_code() != -1:
 			last_error = "socket closed: %s" % socket.get_close_code()
 	if not has_pose:
@@ -684,7 +673,7 @@ func _process(_delta: float) -> void:
 		_apply_depth_grounding()
 	_poll_hand_socket(_delta)
 	_poll_return_socket(_delta)
-	_update_telemetry()
+	_update_hud()
 
 
 func _physics_process(delta: float) -> void:
@@ -717,7 +706,6 @@ func _consume_packet(packet: PackedByteArray) -> void:
 		if image.load_jpg_from_buffer(image_bytes) == OK:
 			latest_image = image
 			camera_texture.set_image(image)
-			status_label.text = "Live camera  |  frame %d" % (frames + 1)
 		else:
 			last_error = "JPEG decode failed"
 	var depth_meta: Variant = latest_metadata.get("depth")
@@ -1022,11 +1010,16 @@ func _find_position(value: Variant) -> Variant:
 		return Vector3(float(value[0]), float(value[1]), float(value[2]))
 	return null
 
-func _update_telemetry() -> void:
+func _update_hud() -> void:
 	var elapsed: float = maxf((Time.get_ticks_msec() / 1000.0) - started_at, 0.001)
 	var fps: float = frames / elapsed
-	var tracking := str(latest_metadata.get("trackingState", "-"))
-	telemetry_label.text = "Frames %d   FPS %.1f   Tracking %s\nAR scene %s   Pose %s   Hands %d" % [frames, fps, tracking, "loaded" if imported_scene else "missing", "linked" if has_pose else "waiting", hand_count]
+	var state := "Connected"
+	if socket.get_ready_state() == WebSocketPeer.STATE_CONNECTING:
+		state = "Connecting"
+	elif not connected:
+		state = "Disconnected"
+	status_label.text = "%s  |  %d FPS  |  Hands %d" % [state, roundi(fps), hand_count]
+	status_label.add_theme_color_override("font_color", Color("#8ef0c7") if connected else Color("#ff7a7a"))
 
 func _input(event: InputEvent) -> void:
 	if event.is_action_pressed("reset_view"):

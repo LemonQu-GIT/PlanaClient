@@ -133,6 +133,12 @@ async def run_tracker() -> None:
     detector = vision.HandLandmarker.create_from_options(options)
     print("HandLandmarker ready")
 
+    # MediaPipe VIDEO 模式要求时间戳严格单调递增（相等也会报错）。
+    # Windows 的 time.monotonic() 粒度约 15.6ms，两帧落在同一 tick 时
+    # 毫秒值相同，触发 "Input timestamp must be monotonically increasing"。
+    # 用高精度 perf_counter，并保证每次至少 +1ms 双保险。
+    last_ts_ms = 0
+
     while True:
         try:
             # compression=None：JPEG 载荷逐帧 deflate 空转，纯耗 CPU（见 server.py）
@@ -162,8 +168,11 @@ async def run_tracker() -> None:
                     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                     mp_image = mp.Image(
                         image_format=mp.ImageFormat.SRGB, data=rgb)
-                    result = detector.detect_for_video(
-                        mp_image, int(time.monotonic() * 1000))
+                    now_ms = int(time.perf_counter() * 1000)
+                    if now_ms <= last_ts_ms:
+                        now_ms = last_ts_ms + 1
+                    last_ts_ms = now_ms
+                    result = detector.detect_for_video(mp_image, now_ms)
 
                     payload = build_payload(
                         result,
