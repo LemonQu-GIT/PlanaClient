@@ -65,6 +65,7 @@ struct ContentView: View {
         .frame(height: 44)
         .background(.ultraThinMaterial, in: Capsule())
         .padding(.bottom, 12)
+        .ignoresSafeArea(.container, edges: .bottom)
         .contentShape(Capsule())
         .onTapGesture { isPanelExpanded = true }
     }
@@ -129,13 +130,18 @@ struct ContentView: View {
             }
             .font(.caption.monospaced())
         }
-        .padding(20)
+        // 圆角 55pt 较大：内容整体向内多缩一档，底部留得最多，
+        // 避免底部两侧的文字/按钮压到圆角曲线
+        .padding(EdgeInsets(top: 22, leading: 26, bottom: 32, trailing: 26))
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.ultraThinMaterial)
         .clipShape(RoundedRectangle(cornerRadius: screenCornerRadius, style: .continuous))
-        // 悬浮面板：圆角尺寸与屏幕一致（55pt），四周与屏幕边缘留 12pt padding
+        // 悬浮面板：四周与屏幕物理边缘留 12pt padding（左边距 == 底边距）。
+        // ignoresSafeArea(.container)：底部以屏幕物理边缘为基准，不再叠加
+        // Home 安全区（约 34pt，导致面板偏上）；keyboard 区域不忽略，保留键盘避让
         .padding(.horizontal, 12)
         .padding(.bottom, 12)
+        .ignoresSafeArea(.container, edges: .bottom)
     }
 }
 
