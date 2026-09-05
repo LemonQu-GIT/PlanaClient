@@ -2,7 +2,7 @@ import Foundation
 import UIKit
 import ImageIO
 
-/// 订阅 stream_server.py 的 /subscribe 端点，接收 Godot 回传的 JPEG 帧。
+/// 订阅统一中继服务器（server.py）的 /subscribe 端点，接收 Godot 回传的 JPEG 帧。
 @MainActor
 final class StreamClient: ObservableObject {
     @Published private(set) var isConnected = false

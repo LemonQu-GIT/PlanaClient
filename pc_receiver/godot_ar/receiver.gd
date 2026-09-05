@@ -1,6 +1,7 @@
 extends Control
 
-const WS_URL := "ws://127.0.0.1:8765"
+# 统一中继服务器（server.py，单端口 8765）：/sensor 订阅传感器帧
+const WS_URL := "ws://127.0.0.1:8765/sensor"
 const DEFAULT_FOV_DEGREES := 60.0
 const SOCKET_BUFFER_SIZE := 64 * 1024 * 1024
 const SCENE_PATH := "res://scene.glb"
@@ -77,10 +78,15 @@ const CLOTH_TASKS := [
 ]
 
 # 回传线程：把整个 Godot 窗口渲染结果（相机背景+模型+手部覆盖+标签）编码成 JPEG，通过
-# WebSocket 推给 stream_server.py 的 /publish，再由 iPhone 订阅显示。
-const RETURN_WS_URL := "ws://127.0.0.1:8768/publish"
+# WebSocket 推给统一中继服务器（server.py）的 /publish，再由 iPhone 订阅显示。
+const RETURN_WS_URL := "ws://127.0.0.1:8765/publish"
 const RETURN_JPEG_QUALITY := 0.5
 const RETURN_CAPTURE_MS := 33  # 目标约 30fps
+# 回传画面长边上限：stretch=canvas_items 时渲染分辨率=窗口物理分辨率，
+# 窗口最大化（如 4K）会让 get_image() 直接抓回 4K 帧并把单帧 JPEG 推到 1~2MB，
+# 30fps 下码率高达数百 Mbps。手机屏幕 ~460ppi，长边 1920 已是视频可分辨极限
+# （1080p 级别，Moonlight 同级），超发纯属浪费。默认 720x1280 窗口不受影响。
+const RETURN_MAX_LONG_SIDE := 1920
 var return_socket := WebSocketPeer.new()
 var return_connected := false
 var _return_reconnect_timer := 0.0
@@ -523,9 +529,39 @@ func _on_frame_post_draw() -> void:
 	var img := get_viewport().get_texture().get_image()
 	if img == null or img.is_empty():
 		return
+	img = _clamp_return_image(img)
 	var jpeg := img.save_jpg_to_buffer(RETURN_JPEG_QUALITY)
 	if jpeg.size() > 0:
 		return_socket.put_packet(jpeg)
+
+
+# 把回传帧限制在固定码率预算内：先裁掉 canvas_items + aspect=keep 产生的信箱黑边，
+# 再把长边压回 RETURN_MAX_LONG_SIDE。保证回传码率与窗口大小解耦，
+# 默认 720x1280 窗口时本函数为纯透传（无裁剪、无缩放、无行为变化）。
+func _clamp_return_image(img: Image) -> Image:
+	var win := img.get_size()
+	if win.x <= 0.0 or win.y <= 0.0:
+		return img
+	# 内容基准尺寸（project.godot 的 viewport 720x1280）；取不到时退回常量
+	var base: Vector2 = get_window().content_scale_size
+	if base.x <= 0.0 or base.y <= 0.0:
+		base = Vector2(720.0, 1280.0)
+	if get_window().content_scale_aspect == Window.CONTENT_SCALE_ASPECT_KEEP:
+		var scale := minf(win.x / base.x, win.y / base.y)
+		if scale > 0.0:
+			var cw := int(base.x * scale)
+			var ch := int(base.y * scale)
+			var ox := (int(win.x) - cw) / 2
+			var oy := (int(win.y) - ch) / 2
+			if cw > 0 and ch > 0 and (ox > 0 or oy > 0 or cw != int(win.x) or ch != int(win.y)):
+				img = img.get_region(Rect2i(ox, oy, cw, ch))
+	var longest := maxi(img.get_width(), img.get_height())
+	if longest > RETURN_MAX_LONG_SIDE:
+		var s := float(RETURN_MAX_LONG_SIDE) / float(longest)
+		var tw := maxi(int(img.get_width() * s), 1)
+		var th := maxi(int(img.get_height() * s), 1)
+		img.resize(tw, th, Image.INTERPOLATE_BILINEAR)
+	return img
 
 func _consume_hand_packet(packet: PackedByteArray) -> void:
 	var parsed = JSON.parse_string(packet.get_string_from_utf8())
@@ -688,8 +724,9 @@ func _consume_packet(packet: PackedByteArray) -> void:
 	if depth_bytes.size() > 0 and depth_meta is Dictionary:
 		var dw := int(depth_meta.get("width", 0))
 		var dh := int(depth_meta.get("height", 0))
-		if dw > 0 and dh > 0 and dw * dh * 4 <= depth_bytes.size():
-			depth_map = _decode_depth(depth_bytes, dw, dh)
+		if dw > 0 and dh > 0:
+			# 具体体积校验交给 _decode_depth 按编码自行处理（压缩后体积可小于像素数）
+			depth_map = _decode_depth(depth_bytes, dw, dh, str(depth_meta.get("encoding", "float32-meters")))
 			depth_width = dw
 			depth_height = dh
 			has_depth = depth_map.size() >= dw * dh
@@ -748,12 +785,26 @@ func _convert_rotation(value: Quaternion) -> Quaternion:
 	var conversion := arkit_to_godot.get_rotation_quaternion()
 	return (conversion * value * conversion.inverse()).normalized()
 
-func _decode_depth(data: PackedByteArray, width: int, height: int) -> PackedFloat32Array:
-	var floats := data.to_float32_array()
+# 深度解码：兼容三种编码
+#   "float32-meters"  旧版 iPhone 直接发原始 float32（196KB/帧）
+#   "float16"         新版 iPhone 发半精度位模式（98KB/帧），0.1~10m 值域内误差 <1mm（LiDAR 本身噪声 ±5mm）
+#   "float16-zlib"    中继服务器转发前再用 zlib 压一道（~68KB/帧）
+func _decode_depth(data: PackedByteArray, width: int, height: int, encoding: String) -> PackedFloat32Array:
 	var count := width * height
-	if floats.size() > count:
-		floats = floats.slice(0, count)
-	return floats
+	if encoding == "float32-meters":
+		var floats := data.to_float32_array()
+		if floats.size() > count:
+			floats = floats.slice(0, count)
+		return floats
+	var raw := data
+	if encoding == "float16-zlib":
+		# Godot 的 COMPRESSION_DEFLATE 即 zlib 封装格式（RFC1950），与 Python zlib.compress 默认参数互通
+		raw = data.decompress(count * 2, FileAccess.COMPRESSION_DEFLATE)
+	if raw.size() < count * 2:
+		return PackedFloat32Array()
+	var half := Image.create_from_data(width, height, false, Image.FORMAT_RH, raw)
+	half.convert(Image.FORMAT_RF)
+	return half.get_data().to_float32_array()
 
 func _sample_ground_depth(uv: Vector2) -> float:
 	if not has_depth:

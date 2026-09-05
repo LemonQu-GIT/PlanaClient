@@ -10,8 +10,8 @@ enum PacketBuilder {
             trackingState: frame.trackingState,
             imageByteCount: frame.jpegData.count,
             imageEncoding: "jpeg",
-            depth: frame.depth.map { DepthMetadata(width: $0.width, height: $0.height, encoding: "float32-meters") },
-            depthByteCount: (frame.depth?.metersFloat32.count ?? 0) * MemoryLayout<Float32>.size,
+            depth: frame.depth.map { DepthMetadata(width: $0.width, height: $0.height, encoding: $0.encoding) },
+            depthByteCount: frame.depth?.encoded.count ?? 0,
             motion: frame.motion
         )
 
@@ -22,9 +22,7 @@ enum PacketBuilder {
         output.append(frame.jpegData)
 
         if let depth = frame.depth {
-            var depthValues = depth.metersFloat32
-            let depthData = depthValues.withUnsafeBytes { Data($0) }
-            output.append(depthData)
+            output.append(depth.encoded)
         }
 
         return output

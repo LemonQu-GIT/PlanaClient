@@ -12,6 +12,12 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     var isStreaming = true
     var onFrame: ((SensorFrame) -> Void)?
 
+    // 相机画面发送上限：ARKit 原始帧为 1920x1440，但 PC 端显示窗口只有 720x1280，
+    // MediaPipe 内部也会降采样，直传大图纯属浪费带宽（约 3 倍）。1280 长边在显示端
+    // 仍是 1:1 采样（可见区域 540x960 -> 720x1280 视口），视觉无差异。
+    private static let cameraLongEdgeLimit: CGFloat = 1280
+    private static let jpegQuality: CGFloat = 0.5
+
     private let ciContext = CIContext()
     private var lastSecond = Date()
     private var frameCount = 0
@@ -49,11 +55,12 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
         guard let jpeg = makeJPEG(from: frame.capturedImage) else { return }
         let depthPayload = makeDepthPayload(from: frame.sceneDepth?.depthMap)
         let cameraTransform = frame.camera.transform
+        let scaledSize = scaledCameraSize(of: frame.capturedImage)
         let sensorFrame = SensorFrame(
             timestamp: frame.timestamp,
             camera: CameraInfo(
-                width: CVPixelBufferGetWidth(frame.capturedImage),
-                height: CVPixelBufferGetHeight(frame.capturedImage),
+                width: Int(scaledSize.width),
+                height: Int(scaledSize.height),
                 intrinsics: Matrix3x3(frame.camera.intrinsics),
                 transform: Matrix4x4(cameraTransform),
                 pose: CameraPose(cameraTransform)
@@ -85,13 +92,30 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
         }
     }
 
+    // 竖屏帧（oriented(.right) 后）长边若超上限则等比缩小，GPU 侧完成，开销极小
+    private func scaledCameraImage(_ image: CIImage) -> CIImage {
+        let longEdge = max(image.extent.width, image.extent.height)
+        guard longEdge > Self.cameraLongEdgeLimit else { return image }
+        let ratio = Self.cameraLongEdgeLimit / longEdge
+        let scaled = image.transformed(by: CGAffineTransform(scaleX: ratio, y: ratio))
+        // 归一化 extent 原点到 (0,0)，保证 jpegRepresentation 输出区域正确
+        return scaled.transformed(by: CGAffineTransform(
+            translationX: -scaled.extent.minX, y: -scaled.extent.minY))
+    }
+
+    /// 缩放后实际发送的图像尺寸（用于元数据，保持与 JPEG 像素一致）
+    private func scaledCameraSize(of pixelBuffer: CVPixelBuffer) -> CGSize {
+        let oriented = CIImage(cvPixelBuffer: pixelBuffer).oriented(.right)
+        return scaledCameraImage(oriented).extent.size
+    }
+
     private func makeJPEG(from pixelBuffer: CVPixelBuffer) -> Data? {
         let image = CIImage(cvPixelBuffer: pixelBuffer)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         return ciContext.jpegRepresentation(
-            of: image.oriented(.right),
+            of: scaledCameraImage(image.oriented(.right)),
             colorSpace: colorSpace,
-            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.55]
+            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: Self.jpegQuality]
         )
     }
 
@@ -106,17 +130,25 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
         let rowBytes = CVPixelBufferGetBytesPerRow(pixelBuffer)
         guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
 
-        var values = [Float]()
-        values.reserveCapacity(width * height)
-
+        // float32 -> float16 位模式：深度值域 0.1~10m 时半精度误差 <1mm，
+        // 远小于 LiDAR 自身 ±5mm 噪声，体积直接减半（196KB -> 98KB）。
+        // 进一步的 zlib 压缩由 PC 端中继完成（见 server.py）。
+        var halves = [UInt16](repeating: 0, count: width * height)
+        var index = 0
         for y in 0..<height {
             let row = baseAddress.advanced(by: y * rowBytes).assumingMemoryBound(to: Float32.self)
             for x in 0..<width {
-                values.append(row[x])
+                halves[index] = Float16(row[x]).bitPattern
+                index += 1
             }
         }
 
-        return DepthPayload(width: width, height: height, metersFloat32: values)
+        return DepthPayload(
+            width: width,
+            height: height,
+            encoding: "float16",
+            encoded: halves.withUnsafeBufferPointer { Data(buffer: $0) }
+        )
     }
 }
 

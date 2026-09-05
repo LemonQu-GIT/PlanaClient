@@ -14,8 +14,8 @@ import mediapipe as mp
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 
-# 连接到中继服务器（与 viewer.py / Godot 相同），读取 iPhone 相机帧
-RELAY_URL = os.environ.get("PLANA_WS_URL", "ws://127.0.0.1:8765")
+# 连接到统一中继服务器（server.py，单端口 8765），订阅 iPhone 相机帧
+RELAY_URL = os.environ.get("PLANA_WS_URL", "ws://127.0.0.1:8765/sensor")
 # 供 Godot 连接的手部关键点推送服务
 HAND_HOST = os.environ.get("PLANA_HAND_HOST", "127.0.0.1")
 HAND_PORT = int(os.environ.get("PLANA_HAND_PORT", "8767"))
@@ -89,7 +89,8 @@ async def handle_hands_client(websocket):
 
 
 async def hand_server() -> None:
-    async with websockets.serve(handle_hands_client, HAND_HOST, HAND_PORT, max_size=4 * 1024 * 1024):
+    # compression=None：关键点 JSON 很小，压缩收益可忽略，省掉逐帧 deflate CPU
+    async with websockets.serve(handle_hands_client, HAND_HOST, HAND_PORT, max_size=4 * 1024 * 1024, compression=None):
         await asyncio.Future()
 
 
@@ -134,7 +135,11 @@ async def run_tracker() -> None:
 
     while True:
         try:
-            async with websockets.connect(RELAY_URL, max_size=64 * 1024 * 1024) as relay:
+            # compression=None：JPEG 载荷逐帧 deflate 空转，纯耗 CPU（见 server.py）
+            async with websockets.connect(RELAY_URL, max_size=64 * 1024 * 1024, compression=None) as relay:
+                # 身份标识：让 server.py 把本连接标记为 hand-tracker，
+                # 转发时剥离深度载荷（MediaPipe 只需要 JPEG）
+                await relay.send("hand-tracker")
                 print(f"hand tracker connected to {RELAY_URL}")
                 processed = 0
                 dropped_total = 0
