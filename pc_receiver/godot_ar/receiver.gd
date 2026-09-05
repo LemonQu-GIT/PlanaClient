@@ -44,19 +44,37 @@ var model_rotation := Vector3.ZERO
 var model_footprint := Vector2(0.6, 0.6)  # 模型原始包围盒在 XZ 平面的尺寸（米）
 var arkit_to_godot := Basis(Vector3(0.0, 0.0, 1.0), -PI * 0.5)
 var ground_shadow: MeshInstance3D
+var halo_object: MeshInstance3D
+var halo_base_position := Vector3.ZERO
+var halo_time := 0.0
+
+const HALO_FLOAT_AMPLITUDE := 0.01
+const HALO_FLOAT_SPEED := 2.0
 
 # 手部追踪相关
 const HAND_OVERLAY_SCRIPT := preload("res://hand_overlay.gd")
-const SPRING_BONES_SCRIPT := preload("res://spring_bones.gd")
 const CHARACTER_CONTROLLER_SCRIPT := preload("res://character_controller.gd")
+const SKIRT_CLOTH_SCRIPT := preload("res://skirt_cloth.gd")
+const SPRING_BONES_SCRIPT := preload("res://spring_bones.gd")
 const HAND_WS_URL := "ws://127.0.0.1:8767"
 var hand_socket := WebSocketPeer.new()
 var hand_connected := false
 var hand_overlay: Control
 var hand_count := 0
 var _hand_reconnect_timer := 0.0
-var spring_bones  # 弹簧骨模拟器（spring_bones.gd 的实例）
 var character_controller  # 角色控制器（character_controller.gd 的实例）
+var cloth_simulators: Array = []  # 仍使用布料模拟的对象
+var spring_simulator  # 头发/大衣/配饰共享的弹簧骨模拟器
+
+# 每个目标网格都是一个独立的布料任务，可单独调整物理参数。
+# sample_quantization: 1=完整采样，2/4=把该对象的 CPU 布料采样预算降低为 1/2 或 1/4。
+const CLOTH_TASKS := [
+	{"mesh": "skirt", "damping": 0.8, "constraint_iterations": 5, "structural_stiffness": 0.9, "bending_stiffness": 0.7, "gravity": 9.8,"rest_position_strength": 0.08, "rest_position_damping": 0.35, "sample_quantization": 1},
+	#{"mesh": "Hair", "damping": 0.7, "constraint_iterations": 1, "structural_stiffness": 1, "bending_stiffness": 0.1, "gravity": 0, "pin_edge": "top", "pin_y_margin": 0.2, "rest_position_strength": 1, "rest_position_damping": 0.35,"sample_quantization": 1},
+	#{"mesh": "Jacket", "damping": 0.86, "constraint_iterations": 1, "structural_stiffness": 0.8, "bending_stiffness": 0.55, "gravity": 7.0, "pin_edge": "top", "pin_y_margin": 0.4, "rest_position_strength": 0.8, "rest_position_damping": 0.35,"sample_quantization": 1},
+	#{"mesh": "acc hair", "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1, "bending_stiffness":1, "gravity": 0, "pin_region": {"min": Vector3(-0.13, 1.25, -0.10), "max": Vector3(-0.025, 1.38, 0.10)}, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "sample_quantization": 1},
+	#{"mesh": "acc shirt", "damping": 0.84, "constraint_iterations": 3, "structural_stiffness": 0.8, "bending_stiffness": 0.45, "gravity": 9.8, "pin_edge": "top", "pin_y_margin": 0.2,"sample_quantization": 1},
+]
 
 # 回传线程：把整个 Godot 窗口渲染结果（相机背景+模型+手部覆盖+标签）编码成 JPEG，通过
 # WebSocket 推给 stream_server.py 的 /publish，再由 iPhone 订阅显示。
@@ -68,8 +86,8 @@ var return_connected := false
 var _return_reconnect_timer := 0.0
 var _return_last_capture_ms := 0
 
-# 手部碰撞球重建（供 spring_bones 做软排斥）
-const HAND_COLLIDER_RADIUS := 0.07     # 手部关键点碰撞球半径（米）
+# 手部碰撞球重建（供布料模拟做软排斥）
+const HAND_COLLIDER_RADIUS := 0.02     # 手部关键点碰撞球半径（米）
 const HAND_COLLIDER_SAMPLE_RADIUS := 1  # 手部深度采样邻域半径（像素）
 var _hand_landmarks_uv: Array = []      # 每只手：PackedVector2Array（归一化图像坐标）
 var _hand_image_size := Vector2.ZERO    # 手部关键点对应的源图像分辨率
@@ -298,8 +316,10 @@ func _load_scene() -> void:
 	_auto_fit_model_height()
 	_apply_model_transform()
 	_prepare_occlusion()
-	_setup_spring_bones()
+	_setup_halo_float()
 	_setup_character_controller()
+	_setup_cloth()
+	_setup_spring_bones()
 
 
 func _find_skeleton(node: Node) -> Skeleton3D:
@@ -312,19 +332,6 @@ func _find_skeleton(node: Node) -> Skeleton3D:
 	return null
 
 
-func _setup_spring_bones() -> void:
-	if imported_scene == null:
-		return
-	var sk := _find_skeleton(imported_scene)
-	if sk == null:
-		last_error = "scene 中未找到 Skeleton3D 骨骼"
-		return
-	spring_bones = SPRING_BONES_SCRIPT.new()
-	spring_bones.name = "SpringBones"
-	world_root.add_child(spring_bones)
-	spring_bones.setup(sk)
-
-
 func _setup_character_controller() -> void:
 	if imported_scene == null:
 		return
@@ -335,6 +342,81 @@ func _setup_character_controller() -> void:
 	character_controller.name = "CharacterController"
 	world_root.add_child(character_controller)
 	character_controller.setup(sk, virtual_camera)
+
+
+func _setup_cloth() -> void:
+	if imported_scene == null:
+		return
+	var sk := _find_skeleton(imported_scene)
+	if sk == null:
+		return
+	cloth_simulators.clear()
+	for task in CLOTH_TASKS:
+		var mesh_name: String = task["mesh"]
+		var mesh_instance := _find_mesh_instance_named(imported_scene, mesh_name)
+		if mesh_instance == null:
+			push_warning("receiver: 未找到 %s 网格，跳过布料模拟" % mesh_name)
+			continue
+		var cloth = SKIRT_CLOTH_SCRIPT.new()
+		cloth.name = "%sCloth" % mesh_name.replace(" ", "_")
+		world_root.add_child(cloth)
+		cloth.configure(task)
+		if not cloth.setup(sk, mesh_instance):
+			cloth.queue_free()
+			continue
+		var base_mat := mesh_instance.mesh.surface_get_material(0)
+		if base_mat is StandardMaterial3D:
+			cloth.set_material(_make_occlusion_material(base_mat as StandardMaterial3D))
+		cloth_simulators.append(cloth)
+
+
+func _setup_spring_bones() -> void:
+	if imported_scene == null:
+		return
+	var sk := _find_skeleton(imported_scene)
+	if sk == null:
+		return
+	spring_simulator = SPRING_BONES_SCRIPT.new()
+	spring_simulator.name = "SpringBones"
+	world_root.add_child(spring_simulator)
+	spring_simulator.configure({
+		"stiffness": 0.3,
+		"damping": 0.78,
+		"gravity": 1.0,
+		"wind_enabled": true,
+		"wind_strength": 0.2,
+		"wind_gust": 0.7,
+		"wind_speed": 0.2,
+		"excluded_chain_bases": ["スカート"]
+	})
+	spring_simulator.setup(sk)
+
+
+func _find_mesh_instance_named(node: Node, wanted: String) -> MeshInstance3D:
+	if node is MeshInstance3D and node.name == wanted:
+		return node as MeshInstance3D
+	for c in node.get_children():
+		var found := _find_mesh_instance_named(c, wanted)
+		if found != null:
+			return found
+	return null
+
+
+func _setup_halo_float() -> void:
+	if imported_scene == null:
+		return
+	halo_object = _find_mesh_instance_named(imported_scene, "Halo")
+	if halo_object == null:
+		halo_object = _find_mesh_instance_named(imported_scene, "HALO")
+	if halo_object != null:
+		halo_base_position = halo_object.position
+
+
+func _update_halo_float(delta: float) -> void:
+	if halo_object == null or not is_instance_valid(halo_object):
+		return
+	halo_time += delta
+	halo_object.position = halo_base_position + Vector3.UP * (sin(halo_time * HALO_FLOAT_SPEED) * HALO_FLOAT_AMPLITUDE)
 
 
 # 收集所有网格在世界空间中的包围盒，合并为一个整体包围盒
@@ -472,10 +554,8 @@ func _consume_hand_packet(packet: PackedByteArray) -> void:
 	if hand_overlay != null:
 		hand_overlay.set_hand_data(prepared, Vector2(w, h))
 
-# 把当前手部关键点重建为世界坐标系下的碰撞球，并同步给弹簧骨模拟器
+# 把当前手部关键点重建为世界坐标系下的碰撞球，并同步给弹簧骨与布料模拟器
 func _sync_hand_colliders() -> void:
-	if spring_bones == null:
-		return
 	var colliders: Array = []
 	if has_depth and not _hand_landmarks_uv.is_empty() and _hand_image_size.x > 0.0 and _hand_image_size.y > 0.0:
 		for hand in _hand_landmarks_uv:
@@ -483,7 +563,10 @@ func _sync_hand_colliders() -> void:
 				var wp := _landmark_to_world(p, _hand_image_size)
 				if _is_finite_vec3(wp):
 					colliders.append({"pos": wp, "radius": HAND_COLLIDER_RADIUS})
-	spring_bones.hand_colliders = colliders
+	for cloth in cloth_simulators:
+		cloth.hand_colliders = colliders
+	if spring_simulator != null:
+		spring_simulator.hand_colliders = colliders
 
 # 手部关键点（归一化图像坐标）→ 世界三维点（深度反投影）
 func _landmark_to_world(n: Vector2, img_size: Vector2) -> Vector3:
@@ -541,6 +624,7 @@ func _is_finite_vec3(v: Vector3) -> bool:
 
 
 func _process(_delta: float) -> void:
+	_update_halo_float(_delta)
 	socket.poll()
 	var state := socket.get_ready_state()
 	if state == WebSocketPeer.STATE_OPEN:
@@ -569,10 +653,12 @@ func _process(_delta: float) -> void:
 
 func _physics_process(delta: float) -> void:
 	_sync_hand_colliders()
-	if spring_bones != null:
-		spring_bones.process_spring(delta)
 	if character_controller != null:
 		character_controller.process_character(delta)
+	if spring_simulator != null:
+		spring_simulator.process_spring(delta)
+	for cloth in cloth_simulators:
+		cloth.process_cloth(delta)
 
 
 func _consume_packet(packet: PackedByteArray) -> void:
@@ -819,8 +905,8 @@ func _patch_materials(node: Node) -> void:
 	for c in node.get_children():
 		_patch_materials(c)
 
-func _make_occlusion_material(src: StandardMaterial3D) -> ShaderMaterial:
-	var double_sided: bool = src.cull_mode == BaseMaterial3D.CULL_DISABLED
+func _make_occlusion_material(src: StandardMaterial3D, force_double_sided := false) -> ShaderMaterial:
+	var double_sided: bool = force_double_sided or src.cull_mode == BaseMaterial3D.CULL_DISABLED
 	var mat := ShaderMaterial.new()
 	mat.shader = occlusion_shader_double if double_sided else occlusion_shader_back
 	mat.set_shader_parameter("albedo_color", src.albedo_color)

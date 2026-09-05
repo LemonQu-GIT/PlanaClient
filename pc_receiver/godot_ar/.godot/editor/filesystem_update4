@@ -1,1 +1,4 @@
-res://main.tscn
+res://receiver.gd
+res://skirt_cloth.gd
+res://character_controller.gd
+res://spring_bones.gd

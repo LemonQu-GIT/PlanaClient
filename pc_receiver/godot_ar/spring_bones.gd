@@ -21,6 +21,7 @@ var wind_gust := 0.7        # 阵风波动幅度：风力在 [strength - gust, s
 var wind_speed := 0.2       # 风变化快慢，越大风向/风力改变越频繁
 var wind_tilt := 0.15       # 风的上下分量，0 为纯水平风
 var wind_seed := 0          # 风场随机种子，0 表示每次运行取随机值
+var excluded_chain_bases: Array = []  # 不由弹簧驱动的链组，例如布料裙子
 
 # ---- 手部碰撞（软排斥，让头发/裙子不会被子直接穿过）----
 var hand_colliders: Array = []          # [{ "pos": Vector3(世界坐标), "radius": float }]，由 receiver.gd 每帧写入
@@ -69,6 +70,17 @@ func setup(sk: Skeleton3D) -> void:
 	print("SpringBones: %d 条链 / %d 根弹簧骨 / %d 个身体碰撞球" % [_chains_count(), _entries.size(), _body_colliders.size()])
 
 
+func configure(params: Dictionary) -> void:
+	stiffness = maxf(0.0, float(params.get("stiffness", stiffness)))
+	damping = clampf(float(params.get("damping", damping)), 0.0, 1.0)
+	gravity = float(params.get("gravity", gravity))
+	wind_enabled = bool(params.get("wind_enabled", wind_enabled))
+	wind_strength = maxf(0.0, float(params.get("wind_strength", wind_strength)))
+	wind_gust = maxf(0.0, float(params.get("wind_gust", wind_gust)))
+	wind_speed = maxf(0.0, float(params.get("wind_speed", wind_speed)))
+	excluded_chain_bases = params.get("excluded_chain_bases", excluded_chain_bases) as Array
+
+
 func reset_state() -> void:
 	_build_entries()
 	_build_body_colliders()
@@ -95,6 +107,8 @@ func _build_entries() -> void:
 		if m == null:
 			continue
 		var base := m.get_string(1)
+		if excluded_chain_bases.has(base):
+			continue
 		var num := m.get_string(2)
 		var side := m.get_string(3)
 		var chain := PackedInt32Array()

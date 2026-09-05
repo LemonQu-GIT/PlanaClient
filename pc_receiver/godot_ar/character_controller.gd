@@ -9,6 +9,7 @@ var camera: Camera3D
 # ---- 头部朝向（look-at）调参 ----
 var look_enabled := true
 var look_speed := 10.0                      # 头转向摄像机的平滑速度，越大越跟手
+var look_delay := 0.2                       # 摄像机目标延迟（秒）
 var head_forward_axis := Vector3(0, -1, 0)  # MCH-ROT-neck 局部“脸朝向”轴：该机制骨 +Y 朝世界后方、+Z 朝头顶，故脸朝 -Y（世界 +Z）
 var max_yaw_deg := 60.0                     # 左右摇头最大角度
 var max_pitch_up_deg := 55.0                # 抬头最大角度
@@ -23,6 +24,8 @@ var _head_rest_global := Quaternion.IDENTITY
 var _cur_yaw := 0.0
 var _cur_pitch := 0.0
 var _sync_bones: Array = []  # 与 head 同步旋转的脊柱骨骼（索引 + rest 朝向）
+var _look_history: Array = []  # [{"time": float, "yaw": float, "pitch": float}]
+var _look_time := 0.0
 
 
 func setup(sk: Skeleton3D, cam: Camera3D) -> void:
@@ -35,6 +38,8 @@ func setup(sk: Skeleton3D, cam: Camera3D) -> void:
 	_head_rest_global = skeleton.get_bone_global_pose(_head_idx).basis.get_rotation_quaternion()
 	_cur_yaw = 0.0
 	_cur_pitch = 0.0
+	_look_history.clear()
+	_look_time = 0.0
 	# 收集需要与 head 同步旋转的骨骼
 	_sync_bones.clear()
 	for bn in SYNC_BONE_NAMES:
@@ -94,6 +99,17 @@ func _update_head_look(delta: float) -> void:
 	# 限位到“正常人”范围
 	yaw = clampf(yaw, deg_to_rad(-max_yaw_deg), deg_to_rad(max_yaw_deg))
 	pitch = clampf(pitch, deg_to_rad(-max_pitch_down_deg), deg_to_rad(max_pitch_up_deg))
+
+	# 使用历史目标而不是当前摄像机目标，制造稳定的 200ms 跟随延迟。
+	_look_time += delta
+	_look_history.append({"time": _look_time, "yaw": yaw, "pitch": pitch})
+	var delayed: Dictionary = _look_history[0]
+	var target_time := _look_time - look_delay
+	while _look_history.size() > 1 and float(_look_history[1]["time"]) <= target_time:
+		_look_history.pop_front()
+		delayed = _look_history[0]
+	yaw = float(delayed["yaw"])
+	pitch = float(delayed["pitch"])
 
 	# 在角度域做帧率无关平滑，避免摄像机抖动导致头乱抖
 	var k := 1.0 - exp(-look_speed * delta)
