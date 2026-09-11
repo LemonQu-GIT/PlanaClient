@@ -223,6 +223,114 @@ void fragment() {
 }
 """
 
+# 摄像头背景景深（DOF）模拟：真实手机镜头对焦在近处时背景会虚化，但 ARKit 不提供
+# 对焦控制（AVCaptureDevice 的手动对焦只对自建采集会话有效），因此用深度图在
+# Godot 侧模拟：对焦距离 = 沿视线发射采样射线、与模型「骨骼胶囊」解析求交得到的
+# 表面距离——背对模型或视线偏离模型时无命中，景深随之关闭。弥散圆 CoC = 1/对焦
+# 距离 - 1/场景深度，只有比对焦面更远的背景才虚化，镜头越贴近模型表面对焦距离
+# 越小、背景虚化越强。
+const DOF_BLUR_STRENGTH := 5.0    # CoC(1/米) → 模糊半径（画布像素）换算系数
+const DOF_MAX_BLUR_PX := 20.0     # 单像素最大模糊半径（画布像素）
+const DOF_MIN_FOCUS := 0.05       # 对焦距离下限（米）
+const DOF_MAX_FOCUS := 8.0        # 对焦距离上限（米），超过后背景虚化弱到可忽略
+const DOF_NEAR_SHARP_MARGIN := 0.5  # 近场清晰容差（米）：比对焦面略远的近物（如用户
+                                    # 伸到模型旁边的手，常与模型距离相当甚至略远）
+                                    # 保持清晰，只有明显更远的背景才虚化。容差带之后
+                                    # 再用一个容差带宽度平滑过渡到全强度虚化。
+const DOF_FOCUS_SMOOTH := 6.0     # 对焦距离平滑速率（1/秒），避免焦点呼吸式抖动
+const DOF_AMOUNT_SPEED := 8.0     # 景深开/关淡入淡出速率（1/秒），避免模糊突然出现/消失
+const DOF_RAY_RADIUS := 0.10      # 骨骼胶囊半径（米）：视线射线与「骨骼→父骨骼」线段的求交半径
+const DOF_RAY_OFFSETS := [        # 视线采样射线（相机朝向的右/上偏移，0.22 ≈ 视野中央 ±13°）：
+	Vector2(0.0, 0.0),            # 中心 + 4 条对角线，覆盖视野中央区域
+	Vector2(0.22, 0.22), Vector2(0.22, -0.22),
+	Vector2(-0.22, 0.22), Vector2(-0.22, -0.22),
+]
+const BG_DOF_SHADER_SRC := """
+shader_type canvas_item;
+
+// 相机背景景深：CPU 侧算好对焦距离 focus_distance（摄像机到视野内模型表面）与
+// 景深总量 dof_amount（模型不可见时淡出），每个背景像素按其真实深度计算弥散圆
+// 并做盘形采样模糊。
+uniform sampler2D depth_tex : filter_linear, repeat_disable;
+uniform vec2 depth_texel = vec2(0.0, 0.0);
+uniform int depth_uv_rotation = 1;
+uniform float focus_distance = 0.0;
+uniform float dof_amount = 0.0;
+uniform float blur_strength = 5.0;
+uniform float max_blur_px = 20.0;
+uniform float near_sharp_margin = 0.5;
+uniform vec2 blur_texel = vec2(0.00104166667, 0.00078125);
+
+vec2 rotate_depth_uv(vec2 uv, int rot) {
+	if (rot == 1) { return vec2(uv.y, 1.0 - uv.x); }
+	if (rot == 2) { return vec2(1.0 - uv.x, 1.0 - uv.y); }
+	if (rot == 3) { return vec2(1.0 - uv.y, uv.x); }
+	return uv;
+}
+
+float hash12(vec2 p) {
+	vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+	p3 += dot(p3, p3.yzx + 33.33);
+	return fract((p3.x + p3.y) * p3.z);
+}
+
+// 3x3 邻域均值（跳过无效值），抑制深度噪声让模糊半径更平稳
+float sample_scene_depth(vec2 duv) {
+	float acc = 0.0;
+	float n = 0.0;
+	for (int dy = -1; dy <= 1; dy++) {
+		for (int dx = -1; dx <= 1; dx++) {
+			float d = texture(depth_tex, duv + vec2(float(dx), float(dy)) * depth_texel).r;
+			if (d > 0.01) {
+				acc += d;
+				n += 1.0;
+			}
+		}
+	}
+	if (n > 0.5) {
+		return acc / n;
+	}
+	return 0.0;
+}
+
+void fragment() {
+	vec4 base = texture(TEXTURE, UV);
+	float blur_px = 0.0;
+	// 阈值 0.02 必须小于 GDScript 侧的 DOF_MIN_FOCUS(0.05)：对焦距离被钳制在
+	// 下限时 float32 下 focus_distance 可能正好等于 0.05，若用 > 0.05 判断，
+	// 贴近模型时模糊会因浮点相等而突然消失。
+	if (dof_amount > 0.001 && focus_distance > 0.02) {
+		// 相机图（竖屏）与深度图（横屏传感器朝向）逐像素对齐，只差一个旋转
+		vec2 duv = rotate_depth_uv(UV, depth_uv_rotation);
+		float scene_depth = sample_scene_depth(duv);
+		if (scene_depth > focus_distance) {
+			float coc = 1.0 / focus_distance - 1.0 / scene_depth;
+			// 近场清晰容差：对焦面 ~ 对焦面+容差内完全清晰（略比对焦面远的近物，
+			// 如伸到模型旁的手），之后一个容差带宽度内平滑渐入到全强度虚化，
+			// 避免容差边界处模糊突然跳变。
+			float sharp_until = focus_distance + near_sharp_margin;
+			float near_fade = smoothstep(sharp_until, sharp_until + near_sharp_margin, scene_depth);
+			blur_px = clamp(coc * blur_strength, 0.0, max_blur_px) * near_fade * dof_amount;
+		}
+	}
+	vec3 result = base.rgb;
+	if (blur_px > 0.5) {
+		// 黄金角螺旋 + 逐像素抖动：用少量采样点覆盖大半径圆盘，避免环形伪影
+		vec2 radius_uv = blur_px * blur_texel;
+		float jitter = hash12(FRAGCOORD.xy) * 6.2831853;
+		vec3 acc = base.rgb;
+		for (int i = 1; i <= 16; i++) {
+			float fi = float(i) / 16.0;
+			float ang = float(i) * 2.39996323 + jitter;
+			vec2 off = vec2(cos(ang), sin(ang)) * sqrt(fi) * radius_uv;
+			acc += texture(TEXTURE, UV + off).rgb;
+		}
+		result = acc / 17.0;
+	}
+	COLOR = vec4(result, base.a);
+}
+"""
+
 var depth_width := 0
 var depth_height := 0
 var depth_map := PackedFloat32Array()
@@ -235,6 +343,13 @@ var occlusion_shader_back: Shader
 var occlusion_shader_double: Shader
 var _white_texture: ImageTexture
 var materials_patched := false
+
+# 景深相关
+var dof_material: ShaderMaterial
+var focus_distance := 0.0            # 当前平滑后的对焦距离（米），0 = 未初始化
+var dof_amount := 0.0                # 景深总量 0~1（模型不可见时淡出）
+var _model_skeleton: Skeleton3D      # 模型骨骼（视线射线 × 骨骼胶囊求交算对焦距离）
+var _dof_image_size := Vector2i.ZERO # 相机图尺寸缓存（blur_texel 换算用）
 
 func _ready() -> void:
 	started_at = Time.get_ticks_msec() / 1000.0
@@ -266,6 +381,7 @@ func _build_interface() -> void:
 	add_child(camera_view)
 	camera_texture = ImageTexture.create_from_image(Image.create(1, 1, false, Image.FORMAT_RGB8))
 	camera_view.texture = camera_texture
+	_build_dof_material()
 
 	add_child(preview_container)
 	preview_container.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -311,6 +427,7 @@ func _load_scene() -> void:
 	imported_scene = packed_scene.instantiate()
 	world_root.add_child(imported_scene)
 	_auto_fit_model_height()
+	_model_skeleton = _find_skeleton(imported_scene)
 	_apply_model_transform()
 	_prepare_occlusion()
 	_setup_halo_float()
@@ -650,8 +767,8 @@ func _is_finite_vec3(v: Vector3) -> bool:
 	return is_finite(v.x) and is_finite(v.y) and is_finite(v.z)
 
 
-func _process(_delta: float) -> void:
-	_update_halo_float(_delta)
+func _process(delta: float) -> void:
+	_update_halo_float(delta)
 	socket.poll()
 	var state := socket.get_ready_state()
 	if state == WebSocketPeer.STATE_OPEN:
@@ -671,8 +788,9 @@ func _process(_delta: float) -> void:
 		# 只在拖拽移动模型、或首次尚未贴地时，才根据深度更新模型高度；
 		# 平时深度变化（如手挡在镜头前）不改变模型位置。
 		_apply_depth_grounding()
-	_poll_hand_socket(_delta)
-	_poll_return_socket(_delta)
+	_poll_hand_socket(delta)
+	_poll_return_socket(delta)
+	_update_dof(delta)
 	_update_hud()
 
 
@@ -919,6 +1037,9 @@ func _prepare_occlusion() -> void:
 	_white_texture = ImageTexture.create_from_image(wimg)
 	depth_texture = ImageTexture.create_from_image(
 		Image.create_from_data(1, 1, false, Image.FORMAT_RF, PackedByteArray([0, 0, 0, 0])))
+	if dof_material != null:
+		dof_material.set_shader_parameter("depth_tex", depth_texture)
+		dof_material.set_shader_parameter("depth_texel", Vector2(1.0 / maxf(depth_width, 1), 1.0 / maxf(depth_height, 1)))
 	# 背面剔除版本（默认）
 	occlusion_shader_back = Shader.new()
 	occlusion_shader_back.code = OCCLUSION_SHADER_SRC
@@ -976,8 +1097,157 @@ func _update_depth_texture() -> void:
 			if sm != null:
 				sm.set_shader_parameter("depth_tex", depth_texture)
 				sm.set_shader_parameter("depth_texel", Vector2(1.0 / depth_width, 1.0 / depth_height))
+		if dof_material != null:
+			dof_material.set_shader_parameter("depth_tex", depth_texture)
+			dof_material.set_shader_parameter("depth_texel", Vector2(1.0 / depth_width, 1.0 / depth_height))
 	else:
 		depth_texture.update(img)
+
+# ---------- 摄像头背景景深（DOF） ----------
+
+func _build_dof_material() -> void:
+	var shader := Shader.new()
+	shader.code = BG_DOF_SHADER_SRC
+	dof_material = ShaderMaterial.new()
+	dof_material.shader = shader
+	dof_material.set_shader_parameter("depth_uv_rotation", DEPTH_UV_ROTATION & 3)
+	dof_material.set_shader_parameter("blur_strength", DOF_BLUR_STRENGTH)
+	dof_material.set_shader_parameter("max_blur_px", DOF_MAX_BLUR_PX)
+	dof_material.set_shader_parameter("near_sharp_margin", DOF_NEAR_SHARP_MARGIN)
+	camera_view.material = dof_material
+
+
+# 摄像头→模型表面距离（纯射线法，无需物理碰撞体）：从相机沿视线发射 5 条采样
+# 射线（中心 + 4 条对角线），与模型骨架的「骨骼胶囊」（骨骼→父骨骼线段，半径
+# DOF_RAY_RADIUS）解析求交——胶囊天然跟随蒙皮/布料/弹簧骨动画。最近命中距离即
+# 「正在注视的模型表面」；全部未命中（背对模型、视线偏离模型）返回 0.0，景深随
+# 之淡出。相比屏幕投影法：
+#   1. 命中距离沿视线连续变化，不存在骨骼恰好出/入视口边界的焦点跳变；
+#   2. 不会因相机贴近模型（进入胶囊半径）得到负距离而被误判为"不可见"——
+#      这正是"离得很近虚化突然消失、稍远又出现"的根源；
+#   3. 胶囊而非骨骼球：骨架是稀疏点列，球之间有缝隙，视线会从骨骼间穿过；
+#      胶囊把骨架连成连续体积，贴合身体形状。
+func _ray_model_surface_distance() -> float:
+	if _model_skeleton == null or not is_instance_valid(_model_skeleton):
+		return 0.0
+	var cam := virtual_camera
+	var origin := cam.global_position
+	var basis := cam.global_transform.basis
+	var forward := -basis.z
+	var right := basis.x
+	var up := basis.y
+	# 本帧骨骼世界坐标 + 父骨骼索引（胶囊 = 骨骼→父骨骼线段），供 5 条射线复用
+	var sk := _model_skeleton
+	var bone_count := sk.get_bone_count()
+	var bones := PackedVector3Array()
+	bones.resize(bone_count)
+	var parents := PackedInt32Array()
+	parents.resize(bone_count)
+	var skeleton_xf := sk.global_transform
+	for i in range(bone_count):
+		bones[i] = skeleton_xf * sk.get_bone_global_pose(i).origin
+		parents[i] = sk.get_bone_parent(i)
+	var best := INF
+	for off: Vector2 in DOF_RAY_OFFSETS:
+		var dir := (forward + right * off.x + up * off.y).normalized()
+		var hit := _ray_capsules_min_hit(origin, dir, bones, parents)
+		if hit < best:
+			best = hit
+	return best if best < INF else 0.0
+
+
+# 单条射线 vs 全部骨骼胶囊的最近命中距离（无命中返回 INF）。
+# 射线×线段最近点对（Ericson《Real-Time Collision Detection》5.1.9 的半线段简化），
+# 命中判定 = 最近点距离 < 半径；命中距离 ≈ 射线参数 t − sqrt(r²−d²)（把胶囊在
+# 最近点处近似为球求入射点）。相机位于胶囊内部时命中距离取 0.01（表面就在眼前，
+# 保持最大虚化，绝不会被判成"不可见"）。
+func _ray_capsules_min_hit(origin: Vector3, dir: Vector3, bones: PackedVector3Array, parents: PackedInt32Array) -> float:
+	var best := INF
+	var r := DOF_RAY_RADIUS
+	var r_sq := r * r
+	for i in range(bones.size()):
+		var p := parents[i]
+		if p < 0:
+			continue
+		var a := bones[i]
+		var b := bones[p]
+		# 胶囊两端都在射线反方向 → 整条胶囊在身后，跳过
+		if (a - origin).dot(dir) <= 0.0 and (b - origin).dot(dir) <= 0.0:
+			continue
+		var v := b - a
+		var w := origin - a
+		var vv := v.dot(v)
+		if vv <= 0.000001:
+			continue  # 零长度骨骼
+		var dv := dir.dot(v)
+		var dw := dir.dot(w)
+		var vw := v.dot(w)
+		var s := 0.0  # 线段参数 ∈ [0,1]
+		var denom := vv - dv * dv  # |dir| = 1，Cauchy-Schwarz 保证 ≥ 0
+		if denom > 0.000001:
+			s = clampf((vw - dw * dv) / denom, 0.0, 1.0)
+		else:
+			s = clampf(vw / vv, 0.0, 1.0)  # 射线与骨骼近似平行：退化为端点到线段投影
+		var t := dv * s - dw  # 射线参数（最近点）
+		if t < 0.0:
+			t = 0.0
+			s = clampf((vw + t * dv) / vv, 0.0, 1.0)
+		var diff := origin + dir * t - (a + v * s)
+		var dist_sq := diff.length_squared()
+		if dist_sq >= r_sq:
+			continue
+		var hit_t := t - sqrt(r_sq - dist_sq)
+		if hit_t < 0.0:
+			hit_t = 0.01  # 相机在胶囊内部：表面就在眼前
+		if hit_t < best:
+			best = hit_t
+	return best
+
+
+func _update_dof(delta: float) -> void:
+	if dof_material == null:
+		return
+	var target := 0.0
+	if has_depth and imported_scene != null:
+		# 对焦距离 = 视线采样射线到模型骨骼胶囊的最近命中距离（背对模型/视线
+		# 偏离模型时无命中 → 0 → 关闭景深）
+		target = _ray_model_surface_distance()
+		if target > 0.0:
+			target = clampf(target, DOF_MIN_FOCUS, DOF_MAX_FOCUS)
+	if target > 0.0:
+		if focus_distance <= 0.0:
+			focus_distance = target
+		else:
+			focus_distance = lerpf(focus_distance, target, clampf(delta * DOF_FOCUS_SMOOTH, 0.0, 1.0))
+		dof_amount = minf(dof_amount + delta * DOF_AMOUNT_SPEED, 1.0)
+	else:
+		# 模型不可见：保持对焦距离、把景深总量淡出，避免模糊突兀地消失
+		dof_amount = maxf(dof_amount - delta * DOF_AMOUNT_SPEED, 0.0)
+	dof_material.set_shader_parameter("focus_distance", focus_distance)
+	dof_material.set_shader_parameter("dof_amount", dof_amount)
+	#if Engine.get_process_frames() % 30 == 0:
+		#print("DOF dbg focus=%.3f amount=%.2f margin=%s has_depth=%s" % [
+		#	focus_distance, dof_amount,
+		#	dof_material.get_shader_parameter("near_sharp_margin"), has_depth])
+	_update_dof_blur_texel()
+
+
+# blur_texel = 画布像素 → 相机图 UV 的换算系数（COVERED 显示尺寸的倒数），
+# 相机图尺寸变化时才重算
+func _update_dof_blur_texel() -> void:
+	var img_size := latest_image.get_size()
+	if img_size.x <= 1 or img_size.y <= 1:
+		return
+	if img_size == _dof_image_size:
+		return
+	_dof_image_size = img_size
+	var canvas := Vector2(get_window().content_scale_size)
+	if canvas.x <= 0.0 or canvas.y <= 0.0:
+		canvas = Vector2(720.0, 1280.0)
+	var fs := Vector2(img_size)
+	var cover := maxf(canvas.x / fs.x, canvas.y / fs.y)
+	var displayed := fs * cover
+	dof_material.set_shader_parameter("blur_texel", Vector2(1.0 / displayed.x, 1.0 / displayed.y))
 
 func _find_quaternion(value: Variant) -> Quaternion:
 	if value is Dictionary:
