@@ -64,10 +64,13 @@ struct ContentView: View {
         .padding(.horizontal, 18)
         .frame(height: 44)
         .background(.ultraThinMaterial, in: Capsule())
-        .padding(.bottom, 12)
-        .ignoresSafeArea(.container, edges: .bottom)
         .contentShape(Capsule())
         .onTapGesture { isPanelExpanded = true }
+        // 与展开面板同理：frame + ignoresSafeArea 让胶囊贴住屏幕物理底边（12pt）。
+        // 点击区域须在 frame 之内定义，否则全高 frame 会把可点区域撑满整屏
+        .padding(.bottom, 12)
+        .frame(maxHeight: .infinity, alignment: .bottom)
+        .ignoresSafeArea(.container, edges: .bottom)
     }
 
     // MARK: - 展开态：底部圆角矩形（圆角与 iPhone 16 屏幕圆角一致）
@@ -137,10 +140,14 @@ struct ContentView: View {
         .background(.ultraThinMaterial)
         .clipShape(RoundedRectangle(cornerRadius: screenCornerRadius, style: .continuous))
         // 悬浮面板：四周与屏幕物理边缘留 12pt padding（左边距 == 底边距）。
-        // ignoresSafeArea(.container)：底部以屏幕物理边缘为基准，不再叠加
-        // Home 安全区（约 34pt，导致面板偏上）；keyboard 区域不忽略，保留键盘避让
+        // 顺序关键：固定尺寸视图直接加 ignoresSafeArea 并不会下移（仍停在
+        // 安全区上方约 34pt，导致面板偏上）；必须先用
+        // frame(maxHeight:.infinity, alignment:.bottom) 把布局区域撑到全屏高度，
+        // 再忽略底部容器安全区，底边距才真正以屏幕物理边缘为基准。
+        // keyboard 区域不忽略，保留键盘避让
         .padding(.horizontal, 12)
         .padding(.bottom, 12)
+        .frame(maxHeight: .infinity, alignment: .bottom)
         .ignoresSafeArea(.container, edges: .bottom)
     }
 }
