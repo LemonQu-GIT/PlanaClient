@@ -16,6 +16,11 @@ var depth_texture: ImageTexture
 var occlusion_materials: Array = []
 var materials_patched := false
 
+# 无阴影环境光配置：全局色温染色 + 局部溢色点光源（见 ar_shaders.gd 注释）
+const MAX_ENV_LIGHTS := 8
+var ambient_tint := Color(1.0, 1.0, 1.0)
+var env_lights: Array = []   # 每项 {"pos": Vector3, "color": Color, "energy": float, "range": float}
+
 var _shader_back: Shader
 var _shader_double: Shader
 var _white_texture: ImageTexture
@@ -85,8 +90,53 @@ func make_material(src: StandardMaterial3D, force_double_sided := false) -> Shad
 	mat.set_shader_parameter("depth_texel", Vector2(
 		1.0 / _depth.width if _depth.width > 0 else 0.0,
 		1.0 / _depth.height if _depth.height > 0 else 0.0))
+	_apply_ambient(mat)
+	_apply_env_lights_to(mat)
 	occlusion_materials.append(mat)
 	return mat
+
+
+# 全局色温染色：暖灯 Color(1.0, 0.85, 0.7)，冷灯 Color(0.75, 0.85, 1.0) 之类
+func set_ambient_tint(color: Color) -> void:
+	ambient_tint = color
+	for m in occlusion_materials:
+		_apply_ambient(m as ShaderMaterial)
+
+
+# 设置局部溢色点光源，覆盖式更新（传空数组即关闭）
+func set_env_lights(lights: Array) -> void:
+	env_lights = lights.slice(0, MAX_ENV_LIGHTS)
+	for m in occlusion_materials:
+		_apply_env_lights_to(m as ShaderMaterial)
+
+
+func _apply_ambient(mat: ShaderMaterial) -> void:
+	if mat == null:
+		return
+	mat.set_shader_parameter("ambient_tint", Vector3(ambient_tint.r, ambient_tint.g, ambient_tint.b))
+
+
+func _apply_env_lights_to(mat: ShaderMaterial) -> void:
+	if mat == null:
+		return
+	var count := mini(env_lights.size(), MAX_ENV_LIGHTS)
+	var positions := PackedVector3Array()
+	var colors := PackedVector3Array()
+	var ranges := PackedFloat32Array()
+	positions.resize(count)
+	colors.resize(count)
+	ranges.resize(count)
+	for i in count:
+		var entry: Dictionary = env_lights[i]
+		positions[i] = entry.get("pos", Vector3.ZERO)
+		var color: Color = entry.get("color", Color.WHITE)
+		var energy := float(entry.get("energy", 1.0))
+		colors[i] = Vector3(color.r * energy, color.g * energy, color.b * energy)
+		ranges[i] = float(entry.get("range", 2.0))
+	mat.set_shader_parameter("env_light_count", count)
+	mat.set_shader_parameter("env_light_pos", positions)
+	mat.set_shader_parameter("env_light_color", colors)
+	mat.set_shader_parameter("env_light_range", ranges)
 
 
 func update_depth_texture() -> void:

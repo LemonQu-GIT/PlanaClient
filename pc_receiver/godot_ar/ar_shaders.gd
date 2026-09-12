@@ -16,6 +16,17 @@ uniform float emission_energy = 1.0;
 uniform bool use_emission = false;
 uniform float brightness = 1.0;
 
+// 无阴影环境光影响：保持 unshaded 观感（无投影、无明暗阴影），只叠加环境对颜色的间接影响。
+// ambient_tint：全局色温染色（暖灯/冷灯），整体乘到 albedo 上；
+// env_light_*：局部溢色点光源（如被灯光照亮的绿植向模型靠近一侧漫射绿色），
+//   按世界法线做软包裹漫射 + 距离衰减，乘 albedo 叠加，模拟 GI 弹色。
+uniform vec3 ambient_tint : source_color = vec3(1.0);
+uniform int env_light_count = 0;
+uniform vec3 env_light_pos[8];
+uniform vec3 env_light_color[8];      // 颜色 x 能量 已预乘
+uniform float env_light_range[8];
+uniform float env_light_softness = 0.6; // wrap 程度：越大朝向过渡越柔，背光侧也保留少量染色
+
 uniform sampler2D depth_tex : filter_linear, repeat_disable;
 uniform int depth_uv_rotation = 0;
 uniform vec2 depth_uv_scale = vec2(1.0, 1.0);
@@ -26,9 +37,11 @@ uniform int depth_smooth_radius = 0;
 uniform vec2 depth_texel = vec2(0.0);
 
 varying float v_view_depth;
+varying vec3 v_world_pos;
 
 void vertex() {
 	v_view_depth = -(MODELVIEW_MATRIX * vec4(VERTEX, 1.0)).z;
+	v_world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 }
 
 vec2 rotate_depth_uv(vec2 uv, int rot) {
@@ -83,11 +96,29 @@ void fragment() {
 			}
 		}
 	}
-	vec3 color = albedo_color.rgb * texture(albedo_tex, UV).rgb;
-	if (use_emission) {
-		color += emission_color.rgb * emission_energy;
+	vec3 base = albedo_color.rgb * texture(albedo_tex, UV).rgb;
+	vec3 lit = base * ambient_tint;
+	if (env_light_count > 0) {
+		vec3 wnormal = normalize((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).xyz);
+		vec3 bounce = vec3(0.0);
+		for (int i = 0; i < env_light_count; i++) {
+			vec3 to_light = env_light_pos[i] - v_world_pos;
+			float dist = length(to_light);
+			to_light /= max(dist, 0.0001);
+			// 距离衰减与 Godot OmniLight 一致：(1 - d/range)^2，范围外无贡献
+			float atten = clamp(1.0 - dist / max(env_light_range[i], 0.01), 0.0, 1.0);
+			atten *= atten;
+			// 软包裹漫射：不投影，仅按朝向给侧面渐变染色，背光侧也保留少量影响
+			float ndl = dot(wnormal, to_light);
+			float wrap = clamp((ndl + env_light_softness) / (1.0 + env_light_softness), 0.0, 1.0);
+			bounce += env_light_color[i] * (wrap * atten);
+		}
+		lit += base * bounce;
 	}
-	ALBEDO = color * brightness;
+	if (use_emission) {
+		lit += emission_color.rgb * emission_energy;
+	}
+	ALBEDO = lit * brightness;
 }
 """
 

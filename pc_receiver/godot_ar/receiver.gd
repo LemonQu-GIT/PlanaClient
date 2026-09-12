@@ -25,8 +25,17 @@ const PoseTrackerScript := preload("res://pose_tracker.gd")
 const ModelStageScript := preload("res://model_stage.gd")
 const OcclusionManagerScript := preload("res://occlusion_manager.gd")
 const DofControllerScript := preload("res://dof_controller.gd")
+const AmbientLightEstimatorScript := preload("res://ambient_light_estimator.gd")
 
 const DEFAULT_FOV_DEGREES := 60.0
+
+# 环境色温自动估计：定期把摄像头帧缩成小图取平均色，经亮度归一后作为模型全局染色，
+# 指数平滑避免画面内容突变导致颜色跳变。关掉后可回退到手动指定的 AMBIENT_TINT_FALLBACK。
+const AMBIENT_AUTO_ENABLED := true
+const AMBIENT_TINT_FALLBACK := Color(0.9, 0.87, 0.72)  # 手动模式下的暖色示例
+const AMBIENT_SAMPLE_INTERVAL := 0.5                   # 采样间隔（秒）
+const AMBIENT_SMOOTH := 0.5                           # 每次采样向目标色趋近的比例
+const AMBIENT_SATURATION := 0.75                       # 染色饱和度折减，1.0 = 直接用画面平均色
 
 # 地面贴合平滑（model_position.y 由深度反投影驱动）
 const GROUND_SMOOTH := 0.3           # 地面高度平滑系数（每帧趋近比例）
@@ -55,6 +64,7 @@ var depth_data := DepthDataScript.new()
 var pose_tracker := PoseTrackerScript.new()
 var model_stage := ModelStageScript.new()
 var occlusion: OcclusionManagerScript
+var ambient_estimator  # 环境溢色估计（ambient_light_estimator.gd）
 var dof: DofControllerScript
 
 # UI 与渲染节点
@@ -88,6 +98,10 @@ var view_initialized := false
 # 地面贴合状态
 var ground_y := 0.0
 var ground_y_ready := false
+
+# 环境色温估计状态
+var _ambient_tint := Color(1.0, 1.0, 1.0)
+var _ambient_timer := 0.0
 
 
 func _ready() -> void:
@@ -165,6 +179,18 @@ func _build_preview() -> void:
 	occlusion = OcclusionManagerScript.new()
 	occlusion.setup(depth_data, DepthDataScript.DEPTH_UV_ROTATION, DepthDataScript.DEPTH_UV_SCALE)
 	occlusion.prepare(model_stage.imported_scene)
+
+	# 无阴影环境光影响（纯着色器近似 GI：无投影、无明暗阴影，只改变颜色）
+	# 全局色温：默认从摄像头画面自动估计（见 _update_ambient_tint）；
+	# 需要固定色温时把 AMBIENT_AUTO_ENABLED 设为 false，用 AMBIENT_TINT_FALLBACK 手动指定。
+	if not AMBIENT_AUTO_ENABLED:
+		occlusion.set_ambient_tint(AMBIENT_TINT_FALLBACK)
+	# 局部溢色：从摄像头画面 + 深度图自动提取彩色溢色源（如被灯光照亮的绿植），
+	# 色块中心经深度反投影得到世界坐标，模型靠近的一侧自动被染上对应颜色。
+	ambient_estimator = AmbientLightEstimatorScript.new()
+	ambient_estimator.setup(depth_data, virtual_camera, preview_viewport)
+	ambient_estimator.lights_updated.connect(occlusion.set_env_lights)
+
 	if occlusion.depth_texture != null:
 		dof.set_depth_texture(occlusion.depth_texture)
 	dof.set_skeleton(model_stage.skeleton)
@@ -235,6 +261,11 @@ func _setup_spring_bones() -> void:
 
 func _process(delta: float) -> void:
 	model_stage.update_halo(delta)
+	if AMBIENT_AUTO_ENABLED:
+		_update_ambient_tint(delta)
+	if ambient_estimator != null:
+		ambient_estimator.source_image = latest_image
+		ambient_estimator.update(delta)
 	sensor_client.poll()
 	if not pose_tracker.has_pose:
 		_update_editor_camera()
@@ -285,6 +316,38 @@ func _on_sensor_frame(metadata: Dictionary, image_bytes: PackedByteArray, depth_
 
 func _on_frame_post_draw() -> void:
 	frame_publisher.capture_and_send()
+
+
+# 从摄像头画面估计环境色温：小图平均色 -> 亮度归一（只取色相，不改变模型亮度）
+# -> 向白色折减饱和度（防止画面里大面积彩色物体把模型染过头）-> 指数平滑应用
+func _update_ambient_tint(delta: float) -> void:
+	_ambient_timer += delta
+	if _ambient_timer < AMBIENT_SAMPLE_INTERVAL:
+		return
+	_ambient_timer = 0.0
+	if occlusion == null or latest_image.is_empty():
+		return
+	var small := latest_image.duplicate()
+	small.resize(16, 16, Image.INTERPOLATE_BILINEAR)
+	var r := 0.0
+	var g := 0.0
+	var b := 0.0
+	for y in 16:
+		for x in 16:
+			var c: Color = small.get_pixel(x, y)
+			r += c.r
+			g += c.g
+			b += c.b
+	r /= 256.0
+	g /= 256.0
+	b /= 256.0
+	var lum := 0.2126 * r + 0.7152 * g + 0.0722 * b
+	if lum < 0.003:
+		return  # 画面近乎全黑，没有色温信息，保持当前染色
+	var target := Color(r / lum, g / lum, b / lum)
+	target = Color.WHITE.lerp(target, AMBIENT_SATURATION)
+	_ambient_tint = _ambient_tint.lerp(target, AMBIENT_SMOOTH)
+	occlusion.set_ambient_tint(_ambient_tint)
 
 
 # 用深度图把模型脚底贴合到场景地面上
