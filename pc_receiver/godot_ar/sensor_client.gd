@@ -1,0 +1,71 @@
+class_name SensorClient
+extends RefCounted
+
+# 传感器帧订阅：连接统一中继服务器（server.py）的 /sensor，
+# 每个数据包 = 4 字节大端元数据长度 + JSON 元数据 + JPEG 图像 + 深度数据。
+
+signal frame_received(metadata: Dictionary, image_bytes: PackedByteArray, depth_bytes: PackedByteArray)
+
+const WS_URL := "ws://127.0.0.1:8765/sensor"
+const SOCKET_BUFFER_SIZE := 64 * 1024 * 1024
+
+var socket := WebSocketPeer.new()
+var url := WS_URL
+var connected := false
+var last_error := ""
+
+
+func connect_socket() -> void:
+	socket.inbound_buffer_size = SOCKET_BUFFER_SIZE
+	socket.outbound_buffer_size = SOCKET_BUFFER_SIZE
+	var error := socket.connect_to_url(url)
+	if error != OK:
+		last_error = "connect error: %s" % error
+
+
+func poll() -> void:
+	socket.poll()
+	var state := socket.get_ready_state()
+	if state == WebSocketPeer.STATE_OPEN:
+		connected = true
+		while socket.get_available_packet_count() > 0:
+			_consume_packet(socket.get_packet())
+	elif state == WebSocketPeer.STATE_CONNECTING:
+		pass
+	else:
+		connected = false
+		if socket.get_close_code() != -1:
+			last_error = "socket closed: %s" % socket.get_close_code()
+
+
+func is_connecting() -> bool:
+	return socket.get_ready_state() == WebSocketPeer.STATE_CONNECTING
+
+
+func _consume_packet(packet: PackedByteArray) -> void:
+	if packet.size() < 4:
+		return
+	var metadata_size := _read_u32_be(packet, 0)
+	if metadata_size <= 0 or 4 + metadata_size > packet.size():
+		return
+	var metadata_text := packet.slice(4, 4 + metadata_size).get_string_from_utf8()
+	var parsed = JSON.parse_string(metadata_text)
+	if not parsed is Dictionary:
+		return
+	var metadata: Dictionary = parsed
+	var image_start := 4 + metadata_size
+	var image_count := int(metadata.get("imageByteCount", 0))
+	var image_bytes := _read_blob(packet, image_start, image_count)
+	var depth_start := image_start + image_count
+	var depth_bytes := _read_blob(packet, depth_start, int(metadata.get("depthByteCount", 0)))
+	frame_received.emit(metadata, image_bytes, depth_bytes)
+
+
+func _read_blob(packet: PackedByteArray, start: int, count: int) -> PackedByteArray:
+	if start < 0 or count <= 0 or start >= packet.size():
+		return PackedByteArray()
+	return packet.slice(start, min(start + count, packet.size()))
+
+
+func _read_u32_be(bytes: PackedByteArray, offset: int) -> int:
+	return (int(bytes[offset]) << 24) | (int(bytes[offset + 1]) << 16) | (int(bytes[offset + 2]) << 8) | int(bytes[offset + 3])

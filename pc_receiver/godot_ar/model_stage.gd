@@ -1,0 +1,187 @@
+class_name ModelStage
+extends RefCounted
+
+# 模型舞台：加载 GLB 场景、等比缩放到目标身高、位置/旋转/缩放变换、
+# 地面软阴影贴片与 Halo 浮动动画。
+
+const SCENE_PATH := "res://scene.glb"
+const TARGET_MODEL_HEIGHT := 1.38  # 模型目标高度（米），等价 138 cm
+const MODEL_GROUND_OFFSET := 0.0   # 模型原点相对脚底的高度偏移（米），如果模型原点不在脚底可调整此值
+const SHADOW_Y_OFFSET := 0.01      # 地面阴影相对地面抬升，避免与地面重叠闪烁
+const SHADOW_SCALE := 0.8          # 阴影贴片相对模型足底范围的缩小比例
+const HALO_FLOAT_AMPLITUDE := 0.01
+const HALO_FLOAT_SPEED := 2.0
+
+const ARShadersLib := preload("res://ar_shaders.gd")
+
+var imported_scene: Node3D
+var skeleton: Skeleton3D
+var model_scale := 0.4
+var model_position := Vector3.ZERO
+var model_rotation := Vector3.ZERO
+var model_footprint := Vector2(0.6, 0.6)  # 模型原始包围盒在 XZ 平面的尺寸（米）
+var last_error := ""
+
+var _world_root: Node3D
+var _ground_shadow: MeshInstance3D
+var _halo_object: MeshInstance3D
+var _halo_base_position := Vector3.ZERO
+var _halo_time := 0.0
+
+
+func setup(world_root: Node3D) -> void:
+	_world_root = world_root
+
+
+# 加载模型 → 贴地阴影 → 等比缩放 → 应用变换 → 记录骨骼与 Halo。
+# 失败时 last_error 给出原因，imported_scene 保持 null。
+func load_scene() -> Node3D:
+	if not ResourceLoader.exists(SCENE_PATH):
+		last_error = "missing %s; export purana-new.blend as scene.glb" % SCENE_PATH
+		return null
+	var packed_scene := load(SCENE_PATH) as PackedScene
+	if packed_scene == null:
+		last_error = "failed to load %s" % SCENE_PATH
+		return null
+	imported_scene = packed_scene.instantiate()
+	_world_root.add_child(imported_scene)
+	_create_ground_shadow()
+	auto_fit_height()
+	apply_transform()
+	skeleton = find_skeleton(imported_scene)
+	_setup_halo()
+	return imported_scene
+
+
+static func find_skeleton(node: Node) -> Skeleton3D:
+	if node is Skeleton3D:
+		return node as Skeleton3D
+	for c in node.get_children():
+		var found := find_skeleton(c)
+		if found != null:
+			return found
+	return null
+
+
+static func find_mesh_instance(node: Node, wanted: String) -> MeshInstance3D:
+	if node is MeshInstance3D and node.name == wanted:
+		return node as MeshInstance3D
+	for c in node.get_children():
+		var found := find_mesh_instance(c, wanted)
+		if found != null:
+			return found
+	return null
+
+
+# 重置视角/拖拽时调用：重新按原始尺寸计算缩放，归零位置与旋转
+func reset_transform() -> void:
+	auto_fit_height()
+	model_position = Vector3.ZERO
+	model_rotation = Vector3.ZERO
+	apply_transform()
+
+
+func set_model_position(value: Vector3) -> void:
+	model_position = value
+	apply_transform()
+
+
+func set_model_rotation(value: Vector3) -> void:
+	model_rotation = value
+	apply_transform()
+
+
+func set_model_scale(value: float) -> void:
+	model_scale = value
+	apply_transform()
+
+
+func apply_transform() -> void:
+	if imported_scene == null:
+		return
+	imported_scene.position = model_position
+	imported_scene.rotation = model_rotation
+	imported_scene.scale = Vector3.ONE * model_scale
+	_update_ground_shadow()
+
+
+func update_halo(delta: float) -> void:
+	if _halo_object == null or not is_instance_valid(_halo_object):
+		return
+	_halo_time += delta
+	_halo_object.position = _halo_base_position + Vector3.UP * (sin(_halo_time * HALO_FLOAT_SPEED) * HALO_FLOAT_AMPLITUDE)
+
+
+func _setup_halo() -> void:
+	_halo_object = find_mesh_instance(imported_scene, "Halo")
+	if _halo_object == null:
+		_halo_object = find_mesh_instance(imported_scene, "HALO")
+	if _halo_object != null:
+		_halo_base_position = _halo_object.position
+
+
+# 收集所有网格在世界空间中的包围盒，合并为一个整体包围盒
+func _gather_mesh_aabb(node: Node, out: Dictionary) -> void:
+	if node is MeshInstance3D:
+		var mi := node as MeshInstance3D
+		var mesh := mi.mesh
+		if mesh != null:
+			var aabb: AABB = mi.global_transform * mesh.get_aabb()
+			if out.has("aabb"):
+				out["aabb"] = (out["aabb"] as AABB).merge(aabb)
+			else:
+				out["aabb"] = aabb
+	for c in node.get_children():
+		_gather_mesh_aabb(c, out)
+
+
+# 按原始尺寸计算模型高度，反推缩放系数使模型等高为 TARGET_MODEL_HEIGHT（138cm）
+func auto_fit_height() -> void:
+	if imported_scene == null:
+		return
+	imported_scene.transform = Transform3D.IDENTITY
+	var out := {}
+	_gather_mesh_aabb(imported_scene, out)
+	if not out.has("aabb"):
+		return
+	var aabb: AABB = out["aabb"]
+	var natural_height := aabb.size.y
+	if natural_height <= 0.0001:
+		return
+	model_scale = TARGET_MODEL_HEIGHT / natural_height
+	model_footprint = Vector2(aabb.size.x, aabb.size.z)
+
+
+# 在地面下创建一个淡淡的软阴影贴片，弥补无真实光源时模型脚下空荡荡的违和感
+func _create_ground_shadow() -> void:
+	_ground_shadow = MeshInstance3D.new()
+	_ground_shadow.name = "GroundShadow"
+	var plane := PlaneMesh.new()
+	plane.size = Vector2(model_footprint.x * model_scale, model_footprint.y * model_scale) * SHADOW_SCALE
+	var shader := Shader.new()
+	shader.code = ARShadersLib.GROUND_SHADOW_SHADER
+	var mat := ShaderMaterial.new()
+	mat.shader = shader
+	mat.set_shader_parameter("opacity", 0.18)
+	mat.set_shader_parameter("softness", Vector2(0.2, 0.5))
+	plane.material = mat
+	_ground_shadow.mesh = plane
+	_world_root.add_child(_ground_shadow)
+
+
+func _update_ground_shadow() -> void:
+	if _ground_shadow == null:
+		return
+	var w := model_footprint.x * model_scale * SHADOW_SCALE
+	var d := model_footprint.y * model_scale * SHADOW_SCALE
+	if w <= 0.001 or d <= 0.001:
+		_ground_shadow.visible = false
+		return
+	_ground_shadow.visible = true
+	var plane := _ground_shadow.mesh as PlaneMesh
+	if plane != null:
+		plane.size = Vector2(w, d)
+	_ground_shadow.position = Vector3(
+		model_position.x,
+		model_position.y - MODEL_GROUND_OFFSET + SHADOW_Y_OFFSET,
+		model_position.z)
