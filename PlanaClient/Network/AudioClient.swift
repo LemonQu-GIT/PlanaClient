@@ -143,9 +143,10 @@ final class AudioClient: ObservableObject {
         guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
         var fed = false
         var error: NSError?
-        // AVAudioConverterInputBlock 签名：(inNumberOfPackets, ioStatus, ioData) -> AVAudioBuffer?
-        // 状态指针是第 2 个参数，别写成第 1 个（第 1 个是 AVAudioPacketCount）
-        let status = converter.convert(to: out, error: &error) { _, ioStatus, _ in
+        // AVAudioConverterInputBlock 签名：(inNumberOfPackets: AVAudioPacketCount,
+        //   ioStatus: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer?
+        // 只有 2 个参数；状态指针在第 2 位，别写成第 1 个（那是 UInt32 包计数）
+        let status = converter.convert(to: out, error: &error) { _, ioStatus in
             if fed {
                 ioStatus.pointee = .noDataNow
                 return nil
