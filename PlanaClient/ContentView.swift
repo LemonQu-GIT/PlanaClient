@@ -19,6 +19,15 @@ struct ContentView: View {
             StreamPreviewView(client: appState.streamClient)
                 .ignoresSafeArea()
 
+            // 触摸转发层：在预览之上、控制面板之下，拖动屏幕即拖动 PC 端模型
+            TouchRelayView(
+                canSend: { appState.webSocket.isConnected },
+                send: { packet in
+                    Task { await appState.webSocket.sendTouch(packet) }
+                }
+            )
+            .ignoresSafeArea()
+
             if isPanelExpanded {
                 expandedPanel
                     .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -159,6 +168,7 @@ final class SensorAppState: ObservableObject {
 
     let webSocket = WebSocketClient()
     let streamClient = StreamClient()
+    let audioClient = AudioClient()
     let motion = MotionManager()
     let arSession: ARSessionManager
     private var cancellables = Set<AnyCancellable>()
@@ -224,6 +234,7 @@ final class SensorAppState: ObservableObject {
         motion.stop()
         webSocket.disconnect()
         streamClient.disconnect()
+        audioClient.disconnect()
         isStreaming = false
         arSession.isStreaming = false
     }
@@ -233,12 +244,17 @@ final class SensorAppState: ObservableObject {
             // isConnected -> false 会触发上面的 sink 自动停止传感器
             webSocket.disconnect()
             streamClient.disconnect()
+            audioClient.disconnect()
         } else {
             if let sensorURL = phonePublishURL(from: serverURL) {
                 webSocket.connect(to: sensorURL)
             }
             if let streamURL = streamSubscribeURL(from: serverURL) {
                 streamClient.connect(to: streamURL)
+            }
+            // 音频对讲（麦克风上行 + PC 声音下行），独立的 WebSocket 连接
+            if let audioURL = audioEndpointURL(from: serverURL) {
+                audioClient.connect(to: audioURL)
             }
             // 传感器不在这里启动：等握手成功 isConnected 变 true 后由 sink 启动
         }
@@ -257,6 +273,13 @@ final class SensorAppState: ObservableObject {
         guard let url = URL(string: serverURL), let host = url.host else { return nil }
         let port = url.port ?? 8765
         return "ws://\(host):\(port)/subscribe"
+    }
+
+    // 从 ws://HOST:PORT 推导出音频对讲端点 ws://HOST:PORT/audio
+    private func audioEndpointURL(from serverURL: String) -> String? {
+        guard let url = URL(string: serverURL), let host = url.host else { return nil }
+        let port = url.port ?? 8765
+        return "ws://\(host):\(port)/audio"
     }
 
     func toggleStreaming() {
