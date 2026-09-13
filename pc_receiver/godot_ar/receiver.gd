@@ -29,13 +29,16 @@ const AmbientLightEstimatorScript := preload("res://ambient_light_estimator.gd")
 
 const DEFAULT_FOV_DEGREES := 60.0
 
+# 是否在摄像头画面上绘制手部关键点蓝线（hand_overlay）；运行时也可调 hand_overlay.set_draw_enabled()
+const SHOW_HAND_OVERLAY := false
+
 # 环境色温自动估计：定期把摄像头帧缩成小图取平均色，经亮度归一后作为模型全局染色，
 # 指数平滑避免画面内容突变导致颜色跳变。关掉后可回退到手动指定的 AMBIENT_TINT_FALLBACK。
 const AMBIENT_AUTO_ENABLED := true
 const AMBIENT_TINT_FALLBACK := Color(0.9, 0.87, 0.72)  # 手动模式下的暖色示例
 const AMBIENT_SAMPLE_INTERVAL := 0.5                   # 采样间隔（秒）
-const AMBIENT_SMOOTH := 0.5                           # 每次采样向目标色趋近的比例
-const AMBIENT_SATURATION := 0.75                       # 染色饱和度折减，1.0 = 直接用画面平均色
+const AMBIENT_SMOOTH := 0.8                            # 每次采样向目标色趋近的比例
+const AMBIENT_SATURATION := 0.5                       # 染色饱和度折减，1.0 = 直接用画面平均色
 
 # 地面贴合平滑（model_position.y 由深度反投影驱动）
 const GROUND_SMOOTH := 0.3           # 地面高度平滑系数（每帧趋近比例）
@@ -206,6 +209,7 @@ func _build_hand_overlay() -> void:
 	hand_overlay.name = "HandOverlay"
 	hand_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	hand_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hand_overlay.set_draw_enabled(SHOW_HAND_OVERLAY)
 	add_child(hand_overlay)
 
 

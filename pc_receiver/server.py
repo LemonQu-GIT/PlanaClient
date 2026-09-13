@@ -34,9 +34,11 @@ SENSOR_CLIENTS = set()
 SENSOR_QUEUES = {}   # websocket -> asyncio.Queue(maxsize=1)
 SENSOR_SENDERS = {}  # websocket -> asyncio.Task
 SENSOR_KINDS = {}    # websocket -> "receiver" | "hand-tracker"
-TOUCH_QUEUES = {}    # websocket -> asyncio.Queue(maxsize=64)，触摸事件独立于帧队列，避免被高频视频帧挤掉
+# websocket -> asyncio.Queue(maxsize=64)，触摸事件独立于帧队列，避免被高频视频帧挤掉
+TOUCH_QUEUES = {}
 
-SENSOR_STATS = {"frames": 0, "in_bytes": 0, "out_bytes": 0, "t0": time.monotonic()}
+SENSOR_STATS = {"frames": 0, "in_bytes": 0,
+                "out_bytes": 0, "t0": time.monotonic()}
 
 # ==================== 回传流链路 ====================
 STREAM_LATEST = bytearray()  # 最新一帧 JPEG（bytearray 便于整体替换）
@@ -119,7 +121,8 @@ def _broadcast_sensor_frame(metadata: dict, image_bytes: bytes, depth_bytes: byt
             message = tracker_msg
         else:
             if receiver_msg is None:
-                receiver_msg = _build_receiver_message(metadata, image_bytes, depth_bytes)
+                receiver_msg = _build_receiver_message(
+                    metadata, image_bytes, depth_bytes)
             message = receiver_msg
         _enqueue(queue, message)
 
@@ -186,7 +189,8 @@ async def _handle_sensor_producer(websocket) -> None:
                 print("truncated binary packet")
                 continue
 
-            _broadcast_sensor_frame(metadata, image_bytes, depth_bytes, websocket)
+            _broadcast_sensor_frame(
+                metadata, image_bytes, depth_bytes, websocket)
             SENSOR_STATS["frames"] += 1
             SENSOR_STATS["in_bytes"] += len(message)
     except ConnectionClosed as error:
@@ -201,7 +205,8 @@ async def _handle_sensor_subscriber(websocket) -> None:
     SENSOR_KINDS[websocket] = "receiver"
     queue = asyncio.Queue(maxsize=1)
     SENSOR_QUEUES[websocket] = queue
-    SENSOR_SENDERS[websocket] = asyncio.create_task(_sensor_sender(websocket, queue))
+    SENSOR_SENDERS[websocket] = asyncio.create_task(
+        _sensor_sender(websocket, queue))
     touch_queue = asyncio.Queue(maxsize=64)
     TOUCH_QUEUES[websocket] = touch_queue
     asyncio.create_task(_touch_sender(websocket, touch_queue))
@@ -211,7 +216,8 @@ async def _handle_sensor_subscriber(websocket) -> None:
             if isinstance(message, str):
                 if message.strip().lower() == "hand-tracker":
                     SENSOR_KINDS[websocket] = "hand-tracker"
-                    print("sensor subscriber identified as hand-tracker (depth stripped)")
+                    print(
+                        "sensor subscriber identified as hand-tracker (depth stripped)")
                 else:
                     print("text:", message)
     except ConnectionClosed:
@@ -269,7 +275,8 @@ async def _handle_stream_subscriber(websocket) -> None:
     """iPhone 回传流订阅端（/subscribe）。"""
     queue = asyncio.Queue(maxsize=1)
     STREAM_QUEUES[websocket] = queue
-    STREAM_TASKS[websocket] = asyncio.create_task(_stream_sender(websocket, queue))
+    STREAM_TASKS[websocket] = asyncio.create_task(
+        _stream_sender(websocket, queue))
     print(f"iphone stream subscriber connected (total={len(STREAM_QUEUES)})")
     # 接入后立刻补发最新一帧，避免首屏黑屏等待下一帧
     if STREAM_LATEST:
@@ -284,7 +291,8 @@ async def _handle_stream_subscriber(websocket) -> None:
         task = STREAM_TASKS.pop(websocket, None)
         if task is not None:
             task.cancel()
-        print(f"iphone stream subscriber disconnected (total={len(STREAM_QUEUES)})")
+        print(
+            f"iphone stream subscriber disconnected (total={len(STREAM_QUEUES)})")
 
 
 # ---------- 音频链路（iPhone 麦克风 -> Whisper 实时转写；BGM 测试音 -> iPhone） ----------
@@ -305,8 +313,9 @@ AUDIO_STATS = {"up_bytes": 0, "down_bytes": 0, "t0": time.monotonic()}
 
 # --- Whisper 实时转写 ---
 ASR_MODEL = os.environ.get("PLANA_WHISPER_MODEL", "small")
-ASR_LANGUAGE = os.environ.get("PLANA_WHISPER_LANGUAGE") or None  # None=自动检测
-ASR_MIN_CHUNK_SEC = float(os.environ.get("PLANA_ASR_WINDOW", "4.0"))  # 攒够几秒转写一次
+ASR_LANGUAGE = os.environ.get("PLANA_WHISPER_LANGUAGE") or "zh"  # None=自动检测
+ASR_MIN_CHUNK_SEC = float(os.environ.get(
+    "PLANA_ASR_WINDOW", "4.0"))  # 攒够几秒转写一次
 ASR_MAX_CHUNK_SEC = 8.0                               # 单次最多转写 8 秒，长段会拖慢实时性
 ASR_BUFFER_MAX_SEC = 30.0                             # 缓冲上限（转写跟不上时丢最旧）
 ASR_BUFFER = bytearray()
@@ -317,8 +326,10 @@ ASR_THREAD = {"started": False}
 # 下行单独用更高采样率（音乐 16k 会明显发闷）；24k = 384 kbps，带宽仍可忽略。
 # iPhone 端 AudioClient.playerFormat 与此对应，两端必须一致。
 BGM_SAMPLE_RATE = int(os.environ.get("PLANA_BGM_SR", "24000"))
-BGM_PATH = os.environ.get("PLANA_BGM_PATH", r"C:\Users\lemon\Desktop\BGM\優しさの記憶.m4a")
-BGM_PCM_CACHE = {}                                    # path -> 24k mono s16 PCM bytes
+BGM_PATH = os.environ.get(
+    "PLANA_BGM_PATH", r"C:\Users\lemon\Desktop\BGM\優しさの記憶.m4a")
+# path -> 24k mono s16 PCM bytes
+BGM_PCM_CACHE = {}
 BGM_CHUNK_SEC = 0.2                                   # 200ms/块
 BGM_BURST_CHUNKS = 3                                  # 开头先突发 600ms，在手机端建立抖动缓冲
 
@@ -328,7 +339,8 @@ def _decode_audio_to_pcm16(path: str, sample_rate: int) -> bytes:
     import av
     container = av.open(path)
     try:
-        resampler = av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
+        resampler = av.AudioResampler(
+            format="s16", layout="mono", rate=sample_rate)
         chunks = []
         for frame in container.decode(audio=0):
             for out in resampler.resample(frame):
@@ -377,7 +389,8 @@ def _asr_loop() -> None:
         print(f"whisper load failed: {error}")
         return
     device = next(model.parameters()).device
-    print(f"whisper: model '{ASR_MODEL}' ready on {device}, window={ASR_MIN_CHUNK_SEC}s")
+    print(
+        f"whisper: model '{ASR_MODEL}' ready on {device}, window={ASR_MIN_CHUNK_SEC}s")
 
     while True:
         time.sleep(0.25)
@@ -386,7 +399,8 @@ def _asr_loop() -> None:
             if buffered_sec < ASR_MIN_CHUNK_SEC:
                 continue
             take_sec = min(buffered_sec, ASR_MAX_CHUNK_SEC)
-            samples = np.frombuffer(bytes(ASR_BUFFER[:int(take_sec * AUDIO_SAMPLE_RATE) * 2]), dtype=np.int16)
+            samples = np.frombuffer(
+                bytes(ASR_BUFFER[:int(take_sec * AUDIO_SAMPLE_RATE) * 2]), dtype=np.int16)
             # 先在安静处切下刀，再把这段从缓冲移除
             cut = _find_quiet_cut(samples, len(samples))
             cut -= cut % 2  # 保持偶数字节边界
@@ -395,7 +409,8 @@ def _asr_loop() -> None:
         if len(segment) < int(1.0 * AUDIO_SAMPLE_RATE) * 2:
             continue  # 太短的尾巴不值得一次转写
         # whisper 接收 float32 归一化波形
-        audio = np.frombuffer(segment, dtype=np.int16).astype(np.float32) / 32768.0
+        audio = np.frombuffer(segment, dtype=np.int16).astype(
+            np.float32) / 32768.0
         try:
             result = model.transcribe(
                 audio,
@@ -407,7 +422,8 @@ def _asr_loop() -> None:
             print(f"whisper transcribe error: {error}")
             continue
         # 过滤幻觉：no_speech_prob 高的段落基本是静音/噪声里编出来的字
-        kept = [s for s in result.get("segments", []) if s.get("no_speech_prob", 0.0) < 0.6]
+        kept = [s for s in result.get("segments", []) if s.get(
+            "no_speech_prob", 0.0) < 0.6]
         text = " ".join(s["text"].strip() for s in kept).strip()
         if text:
             lang = result.get("language", "?")
@@ -432,7 +448,8 @@ async def _bgm_stream_task(websocket) -> None:
 
     duration = len(pcm) / 2 / BGM_SAMPLE_RATE
     chunk = int(BGM_SAMPLE_RATE * 2 * BGM_CHUNK_SEC)     # 200ms @ 24k s16 mono
-    print(f"bgm streaming to phone: {os.path.basename(BGM_PATH)} ({duration:.1f}s, {BGM_SAMPLE_RATE} Hz)")
+    print(
+        f"bgm streaming to phone: {os.path.basename(BGM_PATH)} ({duration:.1f}s, {BGM_SAMPLE_RATE} Hz)")
     loop = asyncio.get_running_loop()
     next_t = loop.time()
     sent_chunks = 0
@@ -459,7 +476,7 @@ async def _handle_audio_phone(websocket) -> None:
     print("phone audio connected")
     AUDIO_PHONES.add(websocket)
     _ensure_asr_thread()
-    bgm_task = asyncio.create_task(_bgm_stream_task(websocket))
+    # bgm_task = asyncio.create_task(_bgm_stream_task(websocket))
     try:
         async for message in websocket:
             if isinstance(message, bytes) and message:
@@ -473,7 +490,7 @@ async def _handle_audio_phone(websocket) -> None:
     except ConnectionClosed as error:
         print(f"phone audio closed: code={error.code}")
     finally:
-        bgm_task.cancel()
+        # bgm_task.cancel()
         AUDIO_PHONES.discard(websocket)
         print("phone audio disconnected")
 
@@ -504,20 +521,23 @@ async def _stats_task() -> None:
             fps = SENSOR_STATS["frames"] / sdt
             in_mbps = SENSOR_STATS["in_bytes"] * 8 / sdt / 1e6
             out_mbps = SENSOR_STATS["out_bytes"] * 8 / sdt / 1e6
-            print(f"sensor relay: {fps:.1f} fps | phone->PC {in_mbps:.1f} Mbps | PC->clients {out_mbps:.1f} Mbps")
+            print(
+                f"sensor relay: {fps:.1f} fps | phone->PC {in_mbps:.1f} Mbps | PC->clients {out_mbps:.1f} Mbps")
             SENSOR_STATS.update(frames=0, in_bytes=0, out_bytes=0, t0=now)
         rdt = now - STREAM_STATS["t0"]
         if rdt > 0 and STREAM_STATS["frames"] > 0:
             fps = STREAM_STATS["frames"] / rdt
             avg_kb = STREAM_STATS["bytes"] / STREAM_STATS["frames"] / 1024
             mbps = STREAM_STATS["bytes"] * 8 / rdt / 1e6
-            print(f"stream relay: {fps:.1f} fps, avg {avg_kb:.0f} KB/frame, {mbps:.1f} Mbps")
+            print(
+                f"stream relay: {fps:.1f} fps, avg {avg_kb:.0f} KB/frame, {mbps:.1f} Mbps")
             STREAM_STATS.update(frames=0, bytes=0, t0=now)
         adt = now - AUDIO_STATS["t0"]
         if adt > 0 and (AUDIO_STATS["up_bytes"] > 0 or AUDIO_STATS["down_bytes"] > 0):
             up_kbps = AUDIO_STATS["up_bytes"] * 8 / adt / 1e3
             down_kbps = AUDIO_STATS["down_bytes"] * 8 / adt / 1e3
-            print(f"audio relay: phone->PC {up_kbps:.0f} kbps | PC->phone {down_kbps:.0f} kbps")
+            print(
+                f"audio relay: phone->PC {up_kbps:.0f} kbps | PC->phone {down_kbps:.0f} kbps")
             AUDIO_STATS.update(up_bytes=0, down_bytes=0, t0=now)
 
 

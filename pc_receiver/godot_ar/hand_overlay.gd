@@ -5,6 +5,7 @@ extends Control
 
 var landmarks: Array = []        # [{ "handedness": String, "landmarks": PackedVector3Array }]
 var image_size := Vector2.ZERO    # 关键点对应的源图像分辨率
+var draw_enabled := true          # 是否绘制手部连线；false 时仍接收数据但不画
 
 # MediaPipe Hands 的 21 个关键点连线（索引对）
 const CONNECTIONS := [
@@ -28,7 +29,14 @@ func set_hand_data(data: Array, img_size: Vector2) -> void:
     queue_redraw()
 
 
+func set_draw_enabled(enabled: bool) -> void:
+    draw_enabled = enabled
+    queue_redraw()
+
+
 func _draw() -> void:
+    if not draw_enabled:
+        return
     for hand in landmarks:
         if not hand is Dictionary:
             continue
