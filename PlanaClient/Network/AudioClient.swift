@@ -92,8 +92,8 @@ final class AudioClient: ObservableObject {
                 return
             }
             engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) {
-                [weak self, targetFormat = self?.pcmFormat, box = self?.micConverterBox] buffer, _ in
-                guard let self, let targetFormat, let box else { return }
+                [weak self, targetFormat = self.pcmFormat, box = self.micConverterBox] buffer, _ in
+                guard let self else { return }
                 guard let converted = AudioClient.convert(buffer, to: targetFormat, using: box),
                       let pcm = converted.int16ChannelData, converted.frameLength > 0 else { return }
                 let data = Data(bytes: pcm[0], count: Int(converted.frameLength) * MemoryLayout<Int16>.size)
@@ -140,13 +140,13 @@ final class AudioClient: ObservableObject {
         guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
         var fed = false
         var error: NSError?
-        let status = converter.convert(to: out, error: &error) { _, outStatus in
+        let status = converter.convert(to: out, error: &error) { inputStatus, _ in
             if fed {
-                outStatus.pointee = .noDataNow
+                inputStatus.pointee = .noDataNow
                 return nil
             }
             fed = true
-            outStatus.pointee = .haveData
+            inputStatus.pointee = .haveData
             return buffer
         }
         guard status == .haveData, error == nil, out.frameLength > 0 else { return nil }
