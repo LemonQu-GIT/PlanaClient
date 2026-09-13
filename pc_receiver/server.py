@@ -293,11 +293,11 @@ async def _handle_stream_subscriber(websocket) -> None:
 #   - 大 JPEG 帧只会挤占视频连接的发送队列，永远阻塞不到小音频包（避免队头阻塞）；
 #   - PCM 16kHz/16bit/单声道 = 256 kbps，仅为视频流的约 2%，带宽上可忽略。
 #
-# 上行：iPhone 麦克风 PCM 攒进 ASR 缓冲（有界，超限丢最旧保证实时性），
-#   后台线程每攒够 PLANA_ASR_WINDOW 秒就用 openai-whisper 转写一次并打印到控制台。
-#   转写在独立线程 + GPU（torch cuda）上进行，绝不阻塞 asyncio 事件循环。
-# 下行（测试）：手机音频接入后，把 PLANA_BGM_PATH 指定的音频文件解码成
-#   16kHz/16bit/单声道 PCM，按实时节奏流式发给 iPhone 播放（PyAV 解码 m4a）。
+# 上行（iPhone 麦克风，16kHz）：PCM 攒进 ASR 缓冲（有界，超限丢最旧保证实时性），
+#   后台线程每攒够 PLANA_ASR_WINDOW 秒就用 openai-whisper 转写一次并打印到控制台；
+#   切段时在切点附近找最安静的 20ms 下刀，避免截断词语；按 no_speech_prob 过滤幻觉。
+# 下行（测试音频，24kHz）：手机音频接入后，把 PLANA_BGM_PATH 指定的文件解码成
+#   24kHz/16bit/单声道 PCM，绝对时钟定速 + 开头 600ms 突发，流式发给 iPhone 播放。
 
 AUDIO_SAMPLE_RATE = int(os.environ.get("PLANA_AUDIO_SR", "16000"))
 AUDIO_PHONES = set()                                  # 在线的 iPhone 音频连接
@@ -306,7 +306,7 @@ AUDIO_STATS = {"up_bytes": 0, "down_bytes": 0, "t0": time.monotonic()}
 # --- Whisper 实时转写 ---
 ASR_MODEL = os.environ.get("PLANA_WHISPER_MODEL", "small")
 ASR_LANGUAGE = os.environ.get("PLANA_WHISPER_LANGUAGE") or None  # None=自动检测
-ASR_MIN_CHUNK_SEC = float(os.environ.get("PLANA_ASR_WINDOW", "3.0"))  # 攒够几秒转写一次
+ASR_MIN_CHUNK_SEC = float(os.environ.get("PLANA_ASR_WINDOW", "4.0"))  # 攒够几秒转写一次
 ASR_MAX_CHUNK_SEC = 8.0                               # 单次最多转写 8 秒，长段会拖慢实时性
 ASR_BUFFER_MAX_SEC = 30.0                             # 缓冲上限（转写跟不上时丢最旧）
 ASR_BUFFER = bytearray()
@@ -314,16 +314,21 @@ ASR_LOCK = threading.Lock()
 ASR_THREAD = {"started": False}
 
 # --- PC -> iPhone 测试音频 ---
+# 下行单独用更高采样率（音乐 16k 会明显发闷）；24k = 384 kbps，带宽仍可忽略。
+# iPhone 端 AudioClient.playerFormat 与此对应，两端必须一致。
+BGM_SAMPLE_RATE = int(os.environ.get("PLANA_BGM_SR", "24000"))
 BGM_PATH = os.environ.get("PLANA_BGM_PATH", r"C:\Users\lemon\Desktop\BGM\優しさの記憶.m4a")
-BGM_PCM_CACHE = {}                                    # path -> 16k mono s16 PCM bytes
+BGM_PCM_CACHE = {}                                    # path -> 24k mono s16 PCM bytes
+BGM_CHUNK_SEC = 0.2                                   # 200ms/块
+BGM_BURST_CHUNKS = 3                                  # 开头先突发 600ms，在手机端建立抖动缓冲
 
 
-def _decode_audio_to_pcm16(path: str) -> bytes:
-    """用 PyAV 把任意音频文件（m4a/mp3/wav...）解码成 16kHz/16bit/单声道 PCM。"""
+def _decode_audio_to_pcm16(path: str, sample_rate: int) -> bytes:
+    """用 PyAV 把任意音频文件（m4a/mp3/wav...）解码成指定采样率的 16bit 单声道 PCM。"""
     import av
     container = av.open(path)
     try:
-        resampler = av.AudioResampler(format="s16", layout="mono", rate=AUDIO_SAMPLE_RATE)
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
         chunks = []
         for frame in container.decode(audio=0):
             for out in resampler.resample(frame):
@@ -339,6 +344,23 @@ def _ensure_asr_thread() -> None:
         return
     ASR_THREAD["started"] = True
     threading.Thread(target=_asr_loop, daemon=True, name="whisper-asr").start()
+
+
+def _find_quiet_cut(samples, target: int, search_sec: float = 0.5) -> int:
+    """在目标切点 ±0.5s 内找能量最低的 20ms 窗口下刀，避免把词拦腰截断。"""
+    import numpy as np
+    win = int(0.02 * AUDIO_SAMPLE_RATE)
+    search = int(search_sec * AUDIO_SAMPLE_RATE)
+    lo = max(0, target - search)
+    hi = min(len(samples), target + search)
+    if hi - lo <= win:
+        return min(target, len(samples))
+    best, best_energy = target, None
+    for start in range(lo, hi - win, win):
+        energy = float(np.abs(samples[start:start + win]).mean())
+        if best_energy is None or energy < best_energy:
+            best_energy, best = energy, start + win
+    return best
 
 
 def _asr_loop() -> None:
@@ -364,11 +386,16 @@ def _asr_loop() -> None:
             if buffered_sec < ASR_MIN_CHUNK_SEC:
                 continue
             take_sec = min(buffered_sec, ASR_MAX_CHUNK_SEC)
-            take = int(take_sec * AUDIO_SAMPLE_RATE) * 2
-            audio_bytes = bytes(ASR_BUFFER[:take])
-            del ASR_BUFFER[:take]
+            samples = np.frombuffer(bytes(ASR_BUFFER[:int(take_sec * AUDIO_SAMPLE_RATE) * 2]), dtype=np.int16)
+            # 先在安静处切下刀，再把这段从缓冲移除
+            cut = _find_quiet_cut(samples, len(samples))
+            cut -= cut % 2  # 保持偶数字节边界
+            segment = bytes(ASR_BUFFER[:cut * 2])
+            del ASR_BUFFER[:cut * 2]
+        if len(segment) < int(1.0 * AUDIO_SAMPLE_RATE) * 2:
+            continue  # 太短的尾巴不值得一次转写
         # whisper 接收 float32 归一化波形
-        audio = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        audio = np.frombuffer(segment, dtype=np.int16).astype(np.float32) / 32768.0
         try:
             result = model.transcribe(
                 audio,
@@ -379,25 +406,36 @@ def _asr_loop() -> None:
         except Exception as error:
             print(f"whisper transcribe error: {error}")
             continue
-        text = result.get("text", "").strip()
+        # 过滤幻觉：no_speech_prob 高的段落基本是静音/噪声里编出来的字
+        kept = [s for s in result.get("segments", []) if s.get("no_speech_prob", 0.0) < 0.6]
+        text = " ".join(s["text"].strip() for s in kept).strip()
         if text:
             lang = result.get("language", "?")
             print(f"[ASR] ({lang}) {text}")
 
 
 async def _bgm_stream_task(websocket) -> None:
-    """把测试音频按实时节奏发给 iPhone：100ms 一段，随睡眠节奏推进（不是一次性倒完）。"""
+    """把测试音频按实时节奏发给 iPhone。
+
+    节奏用绝对时钟推进（next_t += 0.2），而不是每轮固定 sleep(0.2)：
+    后者每轮的开销会累计漂移，实际速率永远略慢于实时，手机端缓冲越放越空，
+    表现为越听越卡。开头先不发 sleep 连发 600ms，在手机播放队列里预置抖动缓冲，
+    之后 WiFi 的几十毫秒抖动都被这份缓冲吸收，不会再出现空拍。"""
     try:
         if BGM_PATH not in BGM_PCM_CACHE:
-            BGM_PCM_CACHE[BGM_PATH] = await asyncio.to_thread(_decode_audio_to_pcm16, BGM_PATH)
+            BGM_PCM_CACHE[BGM_PATH] = await asyncio.to_thread(
+                _decode_audio_to_pcm16, BGM_PATH, BGM_SAMPLE_RATE)
         pcm = BGM_PCM_CACHE[BGM_PATH]
     except Exception as error:
         print(f"bgm decode failed ({BGM_PATH}): {error}")
         return
 
-    duration = len(pcm) / 2 / AUDIO_SAMPLE_RATE
-    chunk = AUDIO_SAMPLE_RATE * 2 // 10                  # 100ms @ 16k s16 mono
-    print(f"bgm streaming to phone: {os.path.basename(BGM_PATH)} ({duration:.1f}s)")
+    duration = len(pcm) / 2 / BGM_SAMPLE_RATE
+    chunk = int(BGM_SAMPLE_RATE * 2 * BGM_CHUNK_SEC)     # 200ms @ 24k s16 mono
+    print(f"bgm streaming to phone: {os.path.basename(BGM_PATH)} ({duration:.1f}s, {BGM_SAMPLE_RATE} Hz)")
+    loop = asyncio.get_running_loop()
+    next_t = loop.time()
+    sent_chunks = 0
     for offset in range(0, len(pcm), chunk):
         if websocket not in AUDIO_PHONES:
             return
@@ -407,7 +445,12 @@ async def _bgm_stream_task(websocket) -> None:
         except Exception:
             return
         AUDIO_STATS["down_bytes"] += len(piece)
-        await asyncio.sleep(0.1)
+        sent_chunks += 1
+        if sent_chunks > BGM_BURST_CHUNKS:
+            next_t += BGM_CHUNK_SEC
+            delay = next_t - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
     print("bgm streaming finished")
 
 
