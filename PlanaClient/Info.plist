@@ -22,6 +22,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>NSCameraUsageDescription</key>
 	<string>PlanaClient streams camera frames to your PC for AR sensing.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>PlanaClient streams microphone audio to your PC for voice talk.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>PlanaClient connects to your PC on the local network.</string>
 	<key>NSAppTransportSecurity</key>

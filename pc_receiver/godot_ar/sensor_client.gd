@@ -5,6 +5,7 @@ extends RefCounted
 # 每个数据包 = 4 字节大端元数据长度 + JSON 元数据 + JPEG 图像 + 深度数据。
 
 signal frame_received(metadata: Dictionary, image_bytes: PackedByteArray, depth_bytes: PackedByteArray)
+signal touch_received(message: Dictionary)  # iPhone 触摸拖动事件（down/move/up/zoom）
 
 const WS_URL := "ws://127.0.0.1:8765/sensor"
 const SOCKET_BUFFER_SIZE := 64 * 1024 * 1024
@@ -43,6 +44,12 @@ func is_connecting() -> bool:
 
 
 func _consume_packet(packet: PackedByteArray) -> void:
+	# 文本包以 '{' 开头（触摸 JSON），二进制帧包以 4 字节大端长度前缀开头
+	if packet.size() > 0 and packet[0] == 0x7B:
+		var parsed_touch = JSON.parse_string(packet.get_string_from_utf8())
+		if parsed_touch is Dictionary and parsed_touch.get("type", "") == "touch":
+			touch_received.emit(parsed_touch)
+		return
 	if packet.size() < 4:
 		return
 	var metadata_size := _read_u32_be(packet, 0)

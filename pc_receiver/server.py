@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import struct
+import threading
 import time
 import zlib
 
@@ -14,6 +15,7 @@ from websockets.exceptions import ConnectionClosed
 #   iPhone (Swift)
 #     WebSocketClient -> ws://<pc>:8765/phone      发布传感器帧（JPEG+深度+位姿）
 #     StreamClient    -> ws://<pc>:8765/subscribe   订阅 Godot 回传画面（JPEG）
+#     AudioClient     -> ws://<pc>:8765/audio       上行麦克风（Whisper 转写）/下行测试音频
 #   Godot (receiver.gd)
 #     socket          -> ws://127.0.0.1:8765/sensor   订阅传感器帧
 #     return_socket   -> ws://127.0.0.1:8765/publish  发布回传画面
@@ -32,6 +34,7 @@ SENSOR_CLIENTS = set()
 SENSOR_QUEUES = {}   # websocket -> asyncio.Queue(maxsize=1)
 SENSOR_SENDERS = {}  # websocket -> asyncio.Task
 SENSOR_KINDS = {}    # websocket -> "receiver" | "hand-tracker"
+TOUCH_QUEUES = {}    # websocket -> asyncio.Queue(maxsize=64)，触摸事件独立于帧队列，避免被高频视频帧挤掉
 
 SENSOR_STATS = {"frames": 0, "in_bytes": 0, "out_bytes": 0, "t0": time.monotonic()}
 
@@ -121,12 +124,42 @@ def _broadcast_sensor_frame(metadata: dict, image_bytes: bytes, depth_bytes: byt
         _enqueue(queue, message)
 
 
+async def _touch_sender(websocket, queue):
+    """触摸事件发送任务：与帧发送分开，down/up 等关键事件不会被丢帧。"""
+    try:
+        while True:
+            data = await queue.get()
+            await websocket.send(data)
+    except Exception:
+        pass
+    finally:
+        TOUCH_QUEUES.pop(websocket, None)
+
+
+def _broadcast_touch(message: str, sender) -> None:
+    for queue in list(TOUCH_QUEUES.values()):
+        while queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        queue.put_nowait(message)
+
+
 async def _handle_sensor_producer(websocket) -> None:
     """iPhone 传感器发布端（/phone）。"""
     print("phone sensor publisher connected")
     try:
         async for message in websocket:
             if isinstance(message, str):
+                # 触摸拖动事件（JSON 文本）原样转发给所有订阅端
+                try:
+                    payload = json.loads(message)
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict) and payload.get("type") == "touch":
+                    _broadcast_touch(message, websocket)
+                    continue
                 print("text:", message)
                 continue
             if len(message) < 4:
@@ -169,6 +202,9 @@ async def _handle_sensor_subscriber(websocket) -> None:
     queue = asyncio.Queue(maxsize=1)
     SENSOR_QUEUES[websocket] = queue
     SENSOR_SENDERS[websocket] = asyncio.create_task(_sensor_sender(websocket, queue))
+    touch_queue = asyncio.Queue(maxsize=64)
+    TOUCH_QUEUES[websocket] = touch_queue
+    asyncio.create_task(_touch_sender(websocket, touch_queue))
     print(f"sensor subscriber connected (total={len(SENSOR_QUEUES)})")
     try:
         async for message in websocket:
@@ -251,6 +287,154 @@ async def _handle_stream_subscriber(websocket) -> None:
         print(f"iphone stream subscriber disconnected (total={len(STREAM_QUEUES)})")
 
 
+# ---------- 音频链路（iPhone 麦克风 -> Whisper 实时转写；BGM 测试音 -> iPhone） ----------
+#
+# 独立的 WebSocket 连接（/audio），与传感器视频/触摸完全不在一条 TCP 上：
+#   - 大 JPEG 帧只会挤占视频连接的发送队列，永远阻塞不到小音频包（避免队头阻塞）；
+#   - PCM 16kHz/16bit/单声道 = 256 kbps，仅为视频流的约 2%，带宽上可忽略。
+#
+# 上行：iPhone 麦克风 PCM 攒进 ASR 缓冲（有界，超限丢最旧保证实时性），
+#   后台线程每攒够 PLANA_ASR_WINDOW 秒就用 openai-whisper 转写一次并打印到控制台。
+#   转写在独立线程 + GPU（torch cuda）上进行，绝不阻塞 asyncio 事件循环。
+# 下行（测试）：手机音频接入后，把 PLANA_BGM_PATH 指定的音频文件解码成
+#   16kHz/16bit/单声道 PCM，按实时节奏流式发给 iPhone 播放（PyAV 解码 m4a）。
+
+AUDIO_SAMPLE_RATE = int(os.environ.get("PLANA_AUDIO_SR", "16000"))
+AUDIO_PHONES = set()                                  # 在线的 iPhone 音频连接
+AUDIO_STATS = {"up_bytes": 0, "down_bytes": 0, "t0": time.monotonic()}
+
+# --- Whisper 实时转写 ---
+ASR_MODEL = os.environ.get("PLANA_WHISPER_MODEL", "small")
+ASR_LANGUAGE = os.environ.get("PLANA_WHISPER_LANGUAGE") or None  # None=自动检测
+ASR_MIN_CHUNK_SEC = float(os.environ.get("PLANA_ASR_WINDOW", "3.0"))  # 攒够几秒转写一次
+ASR_MAX_CHUNK_SEC = 8.0                               # 单次最多转写 8 秒，长段会拖慢实时性
+ASR_BUFFER_MAX_SEC = 30.0                             # 缓冲上限（转写跟不上时丢最旧）
+ASR_BUFFER = bytearray()
+ASR_LOCK = threading.Lock()
+ASR_THREAD = {"started": False}
+
+# --- PC -> iPhone 测试音频 ---
+BGM_PATH = os.environ.get("PLANA_BGM_PATH", r"C:\Users\lemon\Desktop\BGM\優しさの記憶.m4a")
+BGM_PCM_CACHE = {}                                    # path -> 16k mono s16 PCM bytes
+
+
+def _decode_audio_to_pcm16(path: str) -> bytes:
+    """用 PyAV 把任意音频文件（m4a/mp3/wav...）解码成 16kHz/16bit/单声道 PCM。"""
+    import av
+    container = av.open(path)
+    try:
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=AUDIO_SAMPLE_RATE)
+        chunks = []
+        for frame in container.decode(audio=0):
+            for out in resampler.resample(frame):
+                chunks.append(bytes(out.planes[0]))
+        return b"".join(chunks)
+    finally:
+        container.close()
+
+
+def _ensure_asr_thread() -> None:
+    """首台手机接入时启动 Whisper 转写线程（模型加载也在该线程，不阻塞事件循环）。"""
+    if ASR_THREAD["started"]:
+        return
+    ASR_THREAD["started"] = True
+    threading.Thread(target=_asr_loop, daemon=True, name="whisper-asr").start()
+
+
+def _asr_loop() -> None:
+    try:
+        import numpy as np
+        import whisper
+    except Exception as error:
+        print(f"whisper unavailable (pip install openai-whisper): {error}")
+        return
+    print(f"whisper: loading model '{ASR_MODEL}' ...")
+    try:
+        model = whisper.load_model(ASR_MODEL)
+    except Exception as error:
+        print(f"whisper load failed: {error}")
+        return
+    device = next(model.parameters()).device
+    print(f"whisper: model '{ASR_MODEL}' ready on {device}, window={ASR_MIN_CHUNK_SEC}s")
+
+    while True:
+        time.sleep(0.25)
+        with ASR_LOCK:
+            buffered_sec = len(ASR_BUFFER) // 2 / AUDIO_SAMPLE_RATE
+            if buffered_sec < ASR_MIN_CHUNK_SEC:
+                continue
+            take_sec = min(buffered_sec, ASR_MAX_CHUNK_SEC)
+            take = int(take_sec * AUDIO_SAMPLE_RATE) * 2
+            audio_bytes = bytes(ASR_BUFFER[:take])
+            del ASR_BUFFER[:take]
+        # whisper 接收 float32 归一化波形
+        audio = np.frombuffer(audio_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        try:
+            result = model.transcribe(
+                audio,
+                language=ASR_LANGUAGE,
+                fp16=(device.type == "cuda"),
+                condition_on_previous_text=False,  # 分段转写必须关掉，否则会复读/幻觉循环
+            )
+        except Exception as error:
+            print(f"whisper transcribe error: {error}")
+            continue
+        text = result.get("text", "").strip()
+        if text:
+            lang = result.get("language", "?")
+            print(f"[ASR] ({lang}) {text}")
+
+
+async def _bgm_stream_task(websocket) -> None:
+    """把测试音频按实时节奏发给 iPhone：100ms 一段，随睡眠节奏推进（不是一次性倒完）。"""
+    try:
+        if BGM_PATH not in BGM_PCM_CACHE:
+            BGM_PCM_CACHE[BGM_PATH] = await asyncio.to_thread(_decode_audio_to_pcm16, BGM_PATH)
+        pcm = BGM_PCM_CACHE[BGM_PATH]
+    except Exception as error:
+        print(f"bgm decode failed ({BGM_PATH}): {error}")
+        return
+
+    duration = len(pcm) / 2 / AUDIO_SAMPLE_RATE
+    chunk = AUDIO_SAMPLE_RATE * 2 // 10                  # 100ms @ 16k s16 mono
+    print(f"bgm streaming to phone: {os.path.basename(BGM_PATH)} ({duration:.1f}s)")
+    for offset in range(0, len(pcm), chunk):
+        if websocket not in AUDIO_PHONES:
+            return
+        piece = pcm[offset:offset + chunk]
+        try:
+            await websocket.send(piece)
+        except Exception:
+            return
+        AUDIO_STATS["down_bytes"] += len(piece)
+        await asyncio.sleep(0.1)
+    print("bgm streaming finished")
+
+
+async def _handle_audio_phone(websocket) -> None:
+    """iPhone 音频端点（/audio）：上行麦克风 PCM -> Whisper 转写打印；下行 BGM 测试音。"""
+    print("phone audio connected")
+    AUDIO_PHONES.add(websocket)
+    _ensure_asr_thread()
+    bgm_task = asyncio.create_task(_bgm_stream_task(websocket))
+    try:
+        async for message in websocket:
+            if isinstance(message, bytes) and message:
+                with ASR_LOCK:
+                    ASR_BUFFER.extend(message)
+                    # 转写跟不上时丢最旧的，保证永远处理"现在"说的话而不是积压
+                    max_bytes = int(ASR_BUFFER_MAX_SEC * AUDIO_SAMPLE_RATE) * 2
+                    if len(ASR_BUFFER) > max_bytes:
+                        del ASR_BUFFER[:len(ASR_BUFFER) - max_bytes]
+                AUDIO_STATS["up_bytes"] += len(message)
+    except ConnectionClosed as error:
+        print(f"phone audio closed: code={error.code}")
+    finally:
+        bgm_task.cancel()
+        AUDIO_PHONES.discard(websocket)
+        print("phone audio disconnected")
+
+
 # ---------- 路由与统计 ----------
 
 async def handle(websocket):
@@ -261,6 +445,8 @@ async def handle(websocket):
         await _handle_stream_subscriber(websocket)
     elif path.endswith("/phone"):
         await _handle_sensor_producer(websocket)
+    elif path.endswith("/audio"):
+        await _handle_audio_phone(websocket)
     else:
         # /sensor 及无路径的旧客户端一律按传感器订阅端处理
         await _handle_sensor_subscriber(websocket)
@@ -284,6 +470,12 @@ async def _stats_task() -> None:
             mbps = STREAM_STATS["bytes"] * 8 / rdt / 1e6
             print(f"stream relay: {fps:.1f} fps, avg {avg_kb:.0f} KB/frame, {mbps:.1f} Mbps")
             STREAM_STATS.update(frames=0, bytes=0, t0=now)
+        adt = now - AUDIO_STATS["t0"]
+        if adt > 0 and (AUDIO_STATS["up_bytes"] > 0 or AUDIO_STATS["down_bytes"] > 0):
+            up_kbps = AUDIO_STATS["up_bytes"] * 8 / adt / 1e3
+            down_kbps = AUDIO_STATS["down_bytes"] * 8 / adt / 1e3
+            print(f"audio relay: phone->PC {up_kbps:.0f} kbps | PC->phone {down_kbps:.0f} kbps")
+            AUDIO_STATS.update(up_bytes=0, down_bytes=0, t0=now)
 
 
 async def main() -> None:
@@ -294,6 +486,7 @@ async def main() -> None:
     print("  godot / hand-tracker subscribe    /sensor")
     print("  godot publishes return stream to  /publish")
     print("  phone subscribes return stream at /subscribe")
+    print("  phone audio (asr+test bgm) at     /audio")
     # compression=None：默认的 permessage-deflate 会对 JPEG/深度载荷逐帧做空转压缩，
     # CPU 开销大而 JPEG 几乎压不动；深度压缩改在转发时显式完成。
     async with websockets.serve(handle, host, port, max_size=64 * 1024 * 1024, compression=None):

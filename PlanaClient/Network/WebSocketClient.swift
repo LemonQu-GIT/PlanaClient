@@ -47,6 +47,20 @@ final class WebSocketClient: ObservableObject {
         }
     }
 
+    /// 触摸拖动事件（JSON 文本），经中继转发给 Godot
+    func sendTouch(_ packet: TouchPacket) async {
+        guard isConnected, let task else { return }
+        do {
+            let data = try encoder.encode(packet)
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            try await task.send(.string(text))
+        } catch {
+            await MainActor.run {
+                self.disconnect()
+            }
+        }
+    }
+
     private func sendHello() async throws {
         guard let task else { throw URLError(.cancelled) }
         let hello = HelloPacket(type: "hello", protocolVersion: 1, client: "PlanaClient-iOS")

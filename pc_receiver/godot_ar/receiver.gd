@@ -110,6 +110,7 @@ func _ready() -> void:
 	_build_preview()
 	_build_hand_overlay()
 	sensor_client.frame_received.connect(_on_sensor_frame)
+	sensor_client.touch_received.connect(_on_touch_message)
 	sensor_client.connect_socket()
 	hand_client = HandClientScript.new()
 	hand_client.setup(hand_overlay, depth_data, virtual_camera, preview_viewport)
@@ -382,6 +383,52 @@ func _apply_depth_grounding() -> void:
 		model_stage.model_position.x,
 		ground_y + ModelStageScript.MODEL_GROUND_OFFSET,
 		model_stage.model_position.z))
+
+
+# ---------- iPhone 触摸拖动：把手机屏幕拖动转成与鼠标一致的平移/旋转/缩放 ----------
+var touch_active := false
+var touch_last := Vector2.ZERO
+
+func _on_touch_message(message: Dictionary) -> void:
+	var action := str(message.get("action", ""))
+	match action:
+		"down":
+			touch_active = true
+			touch_last = _touch_viewport_pos(message)
+			if int(message.get("button", 0)) == 1:
+				orbit_dragging = true
+			else:
+				pan_dragging = true
+		"move":
+			if not touch_active:
+				return
+			var pos := _touch_viewport_pos(message)
+			var relative := pos - touch_last
+			touch_last = pos
+			_apply_drag_motion(relative)
+		"up":
+			touch_active = false
+			orbit_dragging = false
+			pan_dragging = false
+		"zoom":
+			var factor := clampf(float(message.get("scale", 1.0)), 0.1, 10.0)
+			model_stage.set_model_scale(clampf(model_stage.model_scale * factor, 0.01, 100.0))
+
+
+func _touch_viewport_pos(message: Dictionary) -> Vector2:
+	# iPhone 发来 0..1 归一化坐标（原点左上），映射到 Godot 视口像素
+	var vp_size := get_viewport().get_visible_rect().size
+	return Vector2(float(message.get("x", 0.0)), float(message.get("y", 0.0))) * vp_size
+
+
+func _apply_drag_motion(relative: Vector2) -> void:
+	if orbit_dragging:
+		model_stage.set_model_rotation(Vector3(
+			model_stage.model_rotation.x + relative.y * 0.01,
+			model_stage.model_rotation.y + relative.x * 0.01,
+			model_stage.model_rotation.z))
+	elif pan_dragging:
+		_apply_pan_motion(relative)
 
 
 func _apply_pan_motion(relative: Vector2) -> void:
