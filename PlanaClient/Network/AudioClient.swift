@@ -17,6 +17,12 @@ final class AudioClient: ObservableObject {
     private var engineRunning = false
     private var pendingSends = 0
 
+    /// tap 回调线程与主线程共享的转换器容器（tap 在音频线程执行，不能碰 MainActor 状态）
+    private final class MicConverterBox {
+        var converter: AVAudioConverter?
+    }
+    private let micConverterBox = MicConverterBox()
+
     func connect(to urlText: String) {
         guard let url = URL(string: urlText), url.host != nil else { return }
         disconnect()
@@ -84,13 +90,22 @@ final class AudioClient: ObservableObject {
         engine.connect(playerNode, to: engine.mainMixerNode, format: playerFormat)
 
         if recordEnabled {
-            // tap 直接请求 16k 目标格式，由引擎内部完成重采样。
-            // 不要在手写 AVAudioConverter 里做"喂一块就 noDataNow"的实时重采样：
-            // 降采样滤波需要跨多块积累，实测会吞掉约 70% 样本（256kbps 只剩 76kbps）。
-            engine.inputNode.installTap(onBus: 0, bufferSize: 512, format: pcmFormat) {
-                [weak self] buffer, _ in
-                guard let self, let pcm = buffer.int16ChannelData, buffer.frameLength > 0 else { return }
-                let data = Data(bytes: pcm[0], count: Int(buffer.frameLength) * MemoryLayout<Int16>.size)
+            // 输入节点 tap 的格式必须与硬件输入格式（如 48kHz float32 mono）的采样率/通道数
+            // 完全一致，否则 installTap 直接抛 ObjC 异常闪退：
+            //   required condition is false: format.sampleRate == inputHWFormat.sampleRate
+            // 16kHz 目标格式由 AVAudioConverter 重采样获得。
+            let inputFormat = engine.inputNode.outputFormat(forBus: 0)
+            guard inputFormat.sampleRate > 0 else {
+                engine.detach(playerNode)
+                print("audio: input format unavailable")
+                return
+            }
+            engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) {
+                [weak self, targetFormat = self.pcmFormat, box = self.micConverterBox] buffer, _ in
+                guard let self else { return }
+                guard let converted = AudioClient.convert(buffer, to: targetFormat, using: box),
+                      let pcm = converted.int16ChannelData, converted.frameLength > 0 else { return }
+                let data = Data(bytes: pcm[0], count: Int(converted.frameLength) * MemoryLayout<Int16>.size)
                 Task { @MainActor in self.send(data) }
             }
         }
@@ -112,10 +127,48 @@ final class AudioClient: ObservableObject {
         playerNode.stop()
         engine.stop()
         engine.detach(playerNode)
+        micConverterBox.converter = nil
         pendingSends = 0
     }
 
     // MARK: - 收发
+
+    /// 硬件采样率（如 48k float32）重采样到 16k mono s16。tap 回调在音频线程执行，
+    /// 必须保持 nonisolated：只通过参数访问状态（MicConverterBox），不直接读 self 的 MainActor 属性。
+    private nonisolated static func convert(
+        _ buffer: AVAudioPCMBuffer, to target: AVAudioFormat, using box: MicConverterBox
+    ) -> AVAudioPCMBuffer? {
+        let converter: AVAudioConverter
+        if let existing = box.converter, existing.inputFormat == buffer.format {
+            converter = existing
+        } else {
+            guard let created = AVAudioConverter(from: buffer.format, to: target) else { return nil }
+            box.converter = created
+            converter = created
+        }
+        let ratio = target.sampleRate / max(buffer.format.sampleRate, 1)
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024
+        guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
+        var fed = false
+        var error: NSError?
+        // AVAudioConverterInputBlock 签名：(inNumberOfPackets: AVAudioPacketCount,
+        //   ioStatus: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer?
+        // 只有 2 个参数；状态指针在第 2 位，别写成第 1 个（那是 UInt32 包计数）
+        let status = converter.convert(to: out, error: &error) { _, ioStatus in
+            if fed {
+                ioStatus.pointee = .noDataNow
+                return nil
+            }
+            fed = true
+            ioStatus.pointee = .haveData
+            return buffer
+        }
+        // 关键：降采样时"当前块喂完"是常态，convert 返回 .inputRanDry 且 out 里
+        // 已含本块应产出的全部输出（滤波器群延迟除外）。只认 .haveData 会把这些
+        // 部分输出整块丢弃——这正是旧版实测吞掉约 70% 样本（256kbps 剩 76kbps）的原因。
+        guard status == .haveData || status == .inputRanDry, error == nil, out.frameLength > 0 else { return nil }
+        return out
+    }
 
     func send(_ data: Data) {
         guard isConnected, let task else { return }
