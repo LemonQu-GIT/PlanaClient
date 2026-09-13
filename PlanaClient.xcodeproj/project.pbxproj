@@ -17,6 +17,8 @@
 		11AA00000000000000000008 /* Packet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11BB00000000000000000008 /* Packet.swift */; };
 		11AA00000000000000000010 /* StreamClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11BB00000000000000000012 /* StreamClient.swift */; };
 		11AA00000000000000000011 /* StreamPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11BB00000000000000000013 /* StreamPreviewView.swift */; };
+		11AA00000000000000000012 /* TouchRelayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11BB00000000000000000014 /* TouchRelayView.swift */; };
+		11AA00000000000000000013 /* AudioClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11BB00000000000000000015 /* AudioClient.swift */; };
 		11AA00000000000000000009 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 11BB00000000000000000011 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -31,6 +33,8 @@
 		11BB00000000000000000008 /* Packet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Network/Packet.swift; sourceTree = "<group>"; };
 		11BB00000000000000000012 /* StreamClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Network/StreamClient.swift; sourceTree = "<group>"; };
 		11BB00000000000000000013 /* StreamPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AR/StreamPreviewView.swift; sourceTree = "<group>"; };
+		11BB00000000000000000014 /* TouchRelayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Network/TouchRelayView.swift; sourceTree = "<group>"; };
+		11BB00000000000000000015 /* AudioClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Network/AudioClient.swift; sourceTree = "<group>"; };
 		11BB00000000000000000009 /* PlanaClient.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PlanaClient.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		11BB00000000000000000010 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		11BB00000000000000000011 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -68,6 +72,8 @@
 				11BB00000000000000000008 /* Packet.swift */,
 				11BB00000000000000000012 /* StreamClient.swift */,
 				11BB00000000000000000013 /* StreamPreviewView.swift */,
+				11BB00000000000000000014 /* TouchRelayView.swift */,
+				11BB00000000000000000015 /* AudioClient.swift */,
 				11BB00000000000000000010 /* Info.plist */,
 				11BB00000000000000000011 /* Assets.xcassets */,
 			);
@@ -161,6 +167,8 @@
 				11AA00000000000000000008 /* Packet.swift in Sources */,
 				11AA00000000000000000010 /* StreamClient.swift in Sources */,
 				11AA00000000000000000011 /* StreamPreviewView.swift in Sources */,
+				11AA00000000000000000012 /* TouchRelayView.swift in Sources */,
+				11AA00000000000000000013 /* AudioClient.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
