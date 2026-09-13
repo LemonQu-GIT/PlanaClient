@@ -27,11 +27,12 @@ final class AudioClient: ObservableObject {
         let task = URLSession.shared.webSocketTask(with: url)
         self.task = task
         task.resume()
+        isConnected = true
 
+        // 麦克风权限请求（首次会弹窗）与接收循环并行：
+        // isConnected 与收包循环立即生效，引擎就绪前到达的音频直接丢弃（避免弹窗结束后堆积补播）
+        Task { await requestMicPermissionAndStart() }
         Task {
-            await requestMicPermissionAndStart()
-            guard self.task === task else { return }
-            self.isConnected = true
             do {
                 try await receiveLoop(from: task)
             } catch {
@@ -59,6 +60,8 @@ final class AudioClient: ObservableObject {
         if !granted {
             print("audio: microphone permission denied (playback only)")
         }
+        // 弹窗期间连接可能已断开且未重连：此时不再启动引擎空跑
+        guard self.task != nil else { return }
         startEngine(recordEnabled: granted)
     }
 
@@ -97,7 +100,7 @@ final class AudioClient: ObservableObject {
                 guard let converted = AudioClient.convert(buffer, to: targetFormat, using: box),
                       let pcm = converted.int16ChannelData, converted.frameLength > 0 else { return }
                 let data = Data(bytes: pcm[0], count: Int(converted.frameLength) * MemoryLayout<Int16>.size)
-                Task { await self.send(data) }
+                Task { @MainActor in self.send(data) }
             }
         }
         do {
@@ -140,13 +143,15 @@ final class AudioClient: ObservableObject {
         guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
         var fed = false
         var error: NSError?
-        let status = converter.convert(to: out, error: &error) { inputStatus, _ in
+        // AVAudioConverterInputBlock 签名：(inNumberOfPackets, ioStatus, ioData) -> AVAudioBuffer?
+        // 状态指针是第 2 个参数，别写成第 1 个（第 1 个是 AVAudioPacketCount）
+        let status = converter.convert(to: out, error: &error) { _, ioStatus, _ in
             if fed {
-                inputStatus.pointee = .noDataNow
+                ioStatus.pointee = .noDataNow
                 return nil
             }
             fed = true
-            inputStatus.pointee = .haveData
+            ioStatus.pointee = .haveData
             return buffer
         }
         guard status == .haveData, error == nil, out.frameLength > 0 else { return nil }
