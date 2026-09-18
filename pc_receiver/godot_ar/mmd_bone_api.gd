@@ -54,8 +54,18 @@ const HEAD_BONE := "MCH-ROT-neck"
 const HEAD_SYNC_BONES := ["ORG-spine.004", "DEF-spine.004"]
 const HEAD_FORWARD_AXIS := Vector3(0, -1, 0)  # MCH-ROT-neck 局部“脸朝向”轴
 
-# 眼球骨骼
-const EYE_BONES := {"L": "eye.L", "R": "eye.R"}
+# 眼球驱动骨（注意不是 eye.L/R：眼球网格节点刚性挂在 MCH-eye.* 之下，
+# eye.L/R 只是 Blender 里的控制骨，在 Godot 里转动不会带动任何网格）
+const EYE_BONES := {"L": "MCH-eye.L", "R": "MCH-eye.R"}
+# rest 姿势下瞳孔的朝向（模型面朝 +Z，MCH-eye.* 的 rest 全局朝向≈恒等）
+const EYE_REST_FORWARD := Vector3(0, 0, 1)
+
+# 眼睑基骨（眨眼的骨骼摆动 fallback。旧 scene.glb 形态键全空时曾走这条路，
+# 刚体摆动会让眼睑外凸；新 scene.glb 已带 まばたき 真形态键，
+# character_controller 优先用 blend shape 眨眼，仅无键模型才调用 set_blink）。
+# 注意：绕骨骼自身原点（眼角）转会以眼角为铰链甩，盖不住眼球，必须绕眼心摆。
+const LID_UPPER_BONES := {"L": "DEF-lid.T.L", "R": "DEF-lid.T.R"}
+const LID_LOWER_BONES := {"L": "DEF-lid.B.L", "R": "DEF-lid.B.R"}
 
 var skeleton: Skeleton3D
 
@@ -66,7 +76,11 @@ var look_delay := 0.2             # 目标延迟（秒），用历史队列实�
 var max_yaw_deg := 60.0           # 左右摇头最大角度
 var max_pitch_up_deg := 55.0      # 抬头最大角度
 var max_pitch_down_deg := 45.0    # 低头最大角度
-var move_eyes := false            # 是否让眼球额外看向目标（现有控制器没有此行为，默认关闭）
+var move_eyes := false            # 眼球实时追踪目标（无延迟；character_controller 中默认开启）
+var eye_speed := 20.0             # 眼球平滑速度，远大于头部 look_speed，形成“眼先头后”
+var max_eye_angle_deg := 30.0     # 眼球相对头部朝向的最大偏角
+var blink_upper_deg := 45.0       # 完全闭眼时上眼睑下压角（绕模型 +X 轴）
+var blink_lower_deg := -10.0      # 完全闭眼时下眼睑角（负值=上抬）
 
 # 每根骨骼的 rest 姿势缓存（局部四元数 + rest 全局朝向），用于叠加旋转与还原。
 var _rest_local: Dictionary = {}        # idx -> Quaternion（局部 rest）
@@ -81,6 +95,8 @@ var _look_time := 0.0
 var _cur_yaw := 0.0
 var _cur_pitch := 0.0
 var _look_history: Array = []  # [{"time": float, "yaw": float, "pitch": float}]
+var _eye_cur: Dictionary = {}  # side -> Quaternion（眼球当前模型空间朝向）
+var _lid_seg_cache: Dictionary = {}  # 眼睑弧基名 -> 段骨名列表
 
 
 func setup(sk: Skeleton3D) -> void:
@@ -94,6 +110,11 @@ func setup(sk: Skeleton3D) -> void:
 	for i in skeleton.get_bone_count():
 		_rest_local[i] = skeleton.get_bone_rest(i).basis.get_rotation_quaternion()
 		_rest_global_rot[i] = skeleton.get_bone_global_rest(i).basis.get_rotation_quaternion()
+	_eye_cur.clear()
+	for side in EYE_BONES:
+		var e_idx := bone_idx(EYE_BONES[side])
+		if e_idx >= 0:
+			_eye_cur[side] = _rest_global_rot[e_idx]
 	_reset_look_state()
 	print("MMDBoneAPI: 已就绪，共 %d 根骨骼" % skeleton.get_bone_count())
 
@@ -277,18 +298,86 @@ func look_at_point(world_pos: Vector3, delta := 0.016) -> void:
 		if idx >= 0:
 			_set_bone_global_rotation(idx, (rot_delta * _rest_global_rot[idx]).normalized())
 
-	# 可选：眼球额外多转一点看向目标
+	# 可选：眼球实时追踪目标（无延迟，快于头部，头跟上后眼球自动回中）
 	if move_eyes:
-		for side in EYE_BONES:
-			var e_idx := bone_idx(EYE_BONES[side])
-			if e_idx < 0:
-				continue
-			var e_rest: Quaternion = _rest_global_rot[e_idx]
-			var e_fwd := -e_rest * HEAD_FORWARD_AXIS
-			if e_fwd.length_squared() < 0.001:
-				continue
-			var e_delta := Quaternion(e_fwd, tgt).normalized()
-			_set_bone_global_rotation(e_idx, (e_delta * e_rest).normalized())
+		_track_eyes(world_pos, delta, rot_delta)
+
+
+## 眼球实时追踪（每帧调用，由 look_at_point 内部触发）。
+## 眼球网格节点经 MCH-eye.* ← master_eye.* ← ORG-face ← ORG-spine.004 继承头部旋转，
+## 因此以"头部实际转角 head_rot 下的正前方"为基准，向目标方向偏转并限制最大偏角；
+## eye_speed 远大于头部 look_speed，摄像机移动时眼睛先到位、头随后跟上、眼球自动回中。
+func _track_eyes(world_pos: Vector3, delta: float, head_rot: Quaternion) -> void:
+	var max_eye := deg_to_rad(max_eye_angle_deg)
+	var k := 1.0 - exp(-eye_speed * delta)
+	var fwd := (head_rot * EYE_REST_FORWARD).normalized()
+	for side in EYE_BONES:
+		var e_idx := bone_idx(EYE_BONES[side])
+		if e_idx < 0 or not _eye_cur.has(side):
+			continue
+		# 用眼球自身关节位置计算目标方向（近距离时比头骨位置更准）
+		var e_pos := skeleton.to_global(skeleton.get_bone_global_pose(e_idx).origin)
+		var tgt := world_pos - e_pos
+		if tgt.length_squared() < 0.0001:
+			continue
+		tgt = (skeleton.global_transform.basis.inverse() * tgt).normalized()
+		# 基准朝向 = 随头转动后的 rest 朝向；偏转角限制在 max_eye 内
+		var target_global: Quaternion = (head_rot * (_rest_global_rot[e_idx] as Quaternion)).normalized()
+		var dev := fwd.angle_to(tgt)
+		if dev > 0.0001:
+			var full := Quaternion(fwd, tgt)
+			var limited: Quaternion = full if dev <= max_eye else Quaternion.IDENTITY.slerp(full, max_eye / dev)
+			target_global = (limited * target_global).normalized()
+		_eye_cur[side] = (_eye_cur[side] as Quaternion).slerp(target_global, k).normalized()
+		_set_bone_global_rotation(e_idx, _eye_cur[side])
+
+
+## 设置眨眼程度（0=完全睁开，1=完全闭合）。相对 rest 的绝对设置，可每帧驱动。
+## 闭眼 = 整条眼睑弧链绕眼球中心（MCH-eye.* 的 rest 位置）的模型空间 X 轴刚体旋转：
+## 上睑下压、下睑微抬，眼睑缘沿眼球表面下滑合拢。
+## 注意：Rigify 导出把 DEF-lid 链拍平成兄弟骨（.001/.002/.003 不再是 .T.L 的子骨），
+## 必须对每一段单独施加同一个刚体变换，转基骨只会带动眼角一小块。
+func set_blink(amount: float) -> void:
+	if skeleton == null or not is_instance_valid(skeleton):
+		return
+	amount = clampf(amount, 0.0, 1.0)
+	for side in EYE_BONES:
+		var e_idx := bone_idx(EYE_BONES[side])
+		if e_idx < 0:
+			continue
+		var pivot := skeleton.get_bone_global_rest(e_idx).origin
+		var rot_u := deg_to_rad(blink_upper_deg * amount)
+		var rot_l := deg_to_rad(blink_lower_deg * amount)
+		for bn in _lid_segment_names(LID_UPPER_BONES[side]):
+			_swing_lid(bn, pivot, rot_u)
+		for bn in _lid_segment_names(LID_LOWER_BONES[side]):
+			_swing_lid(bn, pivot, rot_l)
+
+
+## 某条眼睑弧链的全部段骨名（base, base.001, ...）。结果缓存。
+func _lid_segment_names(base: String) -> Array:
+	if _lid_seg_cache.has(base):
+		return _lid_seg_cache[base]
+	var out: Array = []
+	for suffix in ["", ".001", ".002", ".003", ".004", ".005"]:
+		if skeleton.find_bone(base + suffix) >= 0:
+			out.append(base + suffix)
+	_lid_seg_cache[base] = out
+	return out
+
+
+## 把某根眼睑骨绕 pivot 点的模型空间 X 轴旋转 angle 弧度（刚体摆动）。
+func _swing_lid(bone_name: String, pivot: Vector3, angle: float) -> void:
+	var idx := bone_idx(bone_name)
+	if idx < 0:
+		return
+	var rest: Transform3D = skeleton.get_bone_global_rest(idx)
+	if is_zero_approx(angle):
+		_set_bone_global_transform(idx, rest)
+		return
+	var pivot_tf := Transform3D(Basis(), pivot)
+	var rot := Transform3D(Basis(Vector3(1, 0, 0), angle), Vector3.ZERO)
+	_set_bone_global_transform(idx, pivot_tf * rot * pivot_tf.inverse() * rest)
 
 
 # ---------------------------------------------------------------- 手指 ----
@@ -348,6 +437,17 @@ func _set_bone_global_rotation(idx: int, target_global: Quaternion) -> void:
 	if parent >= 0:
 		parent_global = skeleton.get_bone_global_pose(parent).basis.get_rotation_quaternion()
 	skeleton.set_bone_pose_rotation(idx, (parent_global.inverse() * target_global).normalized())
+
+
+## 把某根骨骼的“模型空间全局变换”（旋转+位移）直接设为指定值。
+func _set_bone_global_transform(idx: int, xf: Transform3D) -> void:
+	var parent := skeleton.get_bone_parent(idx)
+	var pg := Transform3D()
+	if parent >= 0:
+		pg = skeleton.get_bone_global_pose(parent)
+	var local := pg.inverse() * xf
+	skeleton.set_bone_pose_position(idx, local.origin)
+	skeleton.set_bone_pose_rotation(idx, local.basis.get_rotation_quaternion())
 
 
 ## 把“模型空间目标朝向”写进某根骨骼（与当前姿势按 w 混合）。
