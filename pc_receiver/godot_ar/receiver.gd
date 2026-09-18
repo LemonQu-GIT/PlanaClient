@@ -118,6 +118,9 @@ func _ready() -> void:
 	hand_client = HandClientScript.new()
 	hand_client.setup(hand_overlay, depth_data, virtual_camera, preview_viewport)
 	hand_client.connect_socket()
+	# 摸头互动：把手部关键点世界坐标的获取方式注入角色控制器
+	if character_controller != null:
+		character_controller.hand_points_provider = hand_client.get_world_points
 	frame_publisher.setup(self)
 	frame_publisher.connect_socket()
 	RenderingServer.frame_post_draw.connect(_on_frame_post_draw)

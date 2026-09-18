@@ -16,6 +16,7 @@ var connected := false
 var hand_count := 0
 var landmarks_uv: Array = []     # 每只手：PackedVector2Array（归一化图像坐标）
 var image_size := Vector2.ZERO   # 手部关键点对应的源图像分辨率
+var world_points: Array = []     # 最近一次同步重建出的手部关键点世界坐标（Vector3，已剔除无效点）
 var last_error := ""
 
 var _overlay: Control
@@ -87,19 +88,27 @@ func _consume_packet(packet: PackedByteArray) -> void:
 		_overlay.set_hand_data(prepared, Vector2(w, h))
 
 
-# 把当前手部关键点重建为世界坐标系下的碰撞球，并同步给弹簧骨与布料模拟器
+# 把当前手部关键点重建为世界坐标系下的碰撞球，并同步给弹簧骨与布料模拟器。
+# 重建出的世界坐标点同时存入 world_points，供摸头检测（character_controller）复用。
 func sync_colliders(cloth_simulators: Array, spring_simulator) -> void:
 	var colliders: Array = []
+	world_points.clear()
 	if _depth.has_data and not landmarks_uv.is_empty() and image_size.x > 0.0 and image_size.y > 0.0:
 		for hand in landmarks_uv:
 			for p in hand:
 				var wp := _landmark_to_world(p, image_size)
 				if _is_finite_vec3(wp):
 					colliders.append({"pos": wp, "radius": HAND_COLLIDER_RADIUS})
+					world_points.append(wp)
 	for cloth in cloth_simulators:
 		cloth.hand_colliders = colliders
 	if spring_simulator != null:
 		spring_simulator.hand_colliders = colliders
+
+
+## 供外部（摸头检测）按帧拉取手部关键点世界坐标。
+func get_world_points() -> Array:
+	return world_points
 
 
 # 手部关键点（归一化图像坐标）→ 世界三维点（深度反投影）
