@@ -44,9 +44,6 @@ BGM_PATH = os.environ.get(
 # path -> 48k stereo s16 PCM bytes（编码前缓存）
 BGM_PCM_CACHE = {}
 
-# --- 下行链路诊断：手机音频接入即播 TTS 参考音频（绕过 GPT-SoVITS）---
-REF_AUDIO_PATH = r"F:\planatts\参考音频\NP0035_Work_Talk_5.ogg.wav"
-REF_PLAY_DELAY_SEC = 3.0   # 等 iOS 端音频引擎/权限弹窗就绪后再推流
 BGM_CHUNK_SEC = 0.2                                   # 200ms/块
 BGM_BURST_CHUNKS = 3                                  # 兼容旧配置，整段发送模式不使用
 AUDIO_MESSAGE_CHUNK_BYTES = 128 * 1024                # 网络分块，手机端收到后再整段播放
@@ -55,20 +52,40 @@ FADE_EDGE_MS = 5.0                                    # 段首/段尾淡入淡�
 
 
 def _decode_av(source, sample_rate: int, channels: int = 1) -> bytes:
-    """用 PyAV 解码并重采样成 16bit PCM；上行默认单声道，下行可用双声道。"""
+    """PyAV 解码 -> 原始采样率 mono s16 -> soxr VHQ 重采样 -> 目标采样率 PCM。
+
+    重采样绝不交给 av.AudioResampler（libswresample）：实测它在 44.1k->48k
+    非整数倍转换的瞬态附近引入可闻咔哒声（|dx|>6000 的大跳变 4 -> 14 处，
+    PC 直放同样可闻）；soxr VHQ 与源文件听感一致（大跳变 1 处，即源里原有）。
+    解码阶段 swr 仅做 s16/mono/原采样率的格式归一（对 mono 源数值直通）。
+    声道展开用复制（mono -> stereo），是纯线性操作无伪影。
+    """
     import av
+    import numpy as np
+    import soxr
+
     container = av.open(source)
     try:
-        layout = "stereo" if channels == 2 else "mono"
+        src_rate = container.streams.audio[0].codec_context.sample_rate
         resampler = av.AudioResampler(
-            format="s16", layout=layout, rate=sample_rate)
+            format="s16", layout="mono", rate=src_rate)
         chunks = []
         for frame in container.decode(audio=0):
             for out in resampler.resample(frame):
                 chunks.append(bytes(out.planes[0]))
-        return b"".join(chunks)
     finally:
         container.close()
+    mono = np.frombuffer(b"".join(chunks), dtype=np.int16)
+    if src_rate != sample_rate:
+        data = mono.astype(np.float32) / 32768.0
+        data = soxr.resample(data, src_rate, sample_rate, quality="VHQ")
+        mono = np.clip(data * 32768.0, -32768, 32767).astype(np.int16)
+    if channels == 2:
+        stereo = np.empty(len(mono) * 2, dtype=np.int16)
+        stereo[0::2] = mono
+        stereo[1::2] = mono
+        return stereo.tobytes()
+    return mono.tobytes()
 
 
 def _decode_audio_to_pcm16(path: str, sample_rate: int, channels: int = 1) -> bytes:
@@ -289,54 +306,11 @@ async def _bgm_stream_task(websocket) -> None:
         print("bgm streaming finished")
 
 
-def _synth_tone_pcm(seconds: float = 6.0, freq: float = 440.0,
-                    amplitude: float = 0.3) -> bytes:
-    """合成纯正弦测试音（诊断用）：不含任何瞬态内容，若它在手机上也出现
-    咔哒声，问题必在手机端渲染/会话；若干净，则咔哒声来自音频内容本身。"""
-    import numpy as np
-
-    n = np.arange(int(BGM_SAMPLE_RATE * seconds))
-    v = (amplitude * 32767.0
-         * np.sin(2 * np.pi * freq * n / BGM_SAMPLE_RATE)).astype(np.int16)
-    stereo = np.empty(len(v) * 2, dtype=np.int16)
-    stereo[0::2] = v
-    stereo[1::2] = v
-    return stereo.tobytes()
-
-
-async def _ref_audio_stream_task(websocket) -> None:
-    """手机音频接入后依次播放：参考音频（真实内容）+ 合成正弦（链路对照）。"""
-    await asyncio.sleep(REF_PLAY_DELAY_SEC)
-    try:
-        if REF_AUDIO_PATH not in BGM_PCM_CACHE:
-            BGM_PCM_CACHE[REF_AUDIO_PATH] = await asyncio.to_thread(
-                _decode_audio_to_pcm16, REF_AUDIO_PATH, BGM_SAMPLE_RATE, 2)
-        pcm = BGM_PCM_CACHE[REF_AUDIO_PATH]
-    except Exception as error:
-        print(f"ref audio decode failed ({REF_AUDIO_PATH}): {error}")
-        return
-
-    ok = await _pcm_stream_task(
-        websocket, pcm, f"ref-audio({os.path.basename(REF_AUDIO_PATH)})", None)
-    if ok:
-        print("ref audio streaming finished")
-
-    # 对照组：纯 440Hz 正弦。参考音频有咔哒声而正弦没有 -> 咔哒声来自参考
-    # 文件内容（已检出 31 处硬跳变）；正弦也有 -> 手机端渲染/会话问题。
-    await asyncio.sleep(1.0)
-    if websocket not in AUDIO_PHONES:
-        return
-    tone = await asyncio.to_thread(_synth_tone_pcm, 6.0)
-    await _pcm_stream_task(websocket, tone, "diag-tone(440Hz)", None)
-
-
 async def _handle_audio_phone(websocket) -> None:
-    """iPhone 音频端点（/audio）：上行麦克风 PCM -> Whisper 转写打印；下行诊断参考音频。"""
+    """iPhone 音频端点（/audio）：上行麦克风 PCM -> Whisper 转写打印。"""
     print("phone audio connected")
     AUDIO_PHONES.add(websocket)
     _ensure_asr_thread()
-    # 诊断：手机接入后播放 TTS 参考音频（绕过 GPT-SoVITS）
-    ref_task = asyncio.create_task(_ref_audio_stream_task(websocket))
     try:
         async for message in websocket:
             if isinstance(message, str) and message == "audio_ok":
@@ -356,7 +330,6 @@ async def _handle_audio_phone(websocket) -> None:
     except ConnectionClosed as error:
         print(f"phone audio closed: code={error.code}")
     finally:
-        ref_task.cancel()
         AUDIO_PHONES.discard(websocket)
         AUDIO_ASR_MUTED.discard(websocket)
         ack = AUDIO_ACKS.pop(websocket, None)
