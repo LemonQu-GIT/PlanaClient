@@ -20,6 +20,7 @@ import random
 from relay import audio_relay, control_channel, tts_client
 
 SPEAK_INTERVAL_SEC = 15.0   # 每次问候的间隔
+SPEAK_LOOP_ENABLED = False  # 诊断参考音频期间暂停问候循环（True 恢复）
 LIP_SHAPE = "あ"            # 口型形态键（张嘴，expression_catalog.gd 中的真键）
 LIP_MAX = 0.6               # 口型强度上限
 LIP_GAIN = 4.0              # RMS -> 表情值的增益（语音块 RMS 通常 0.02~0.25）
@@ -74,6 +75,9 @@ async def _speak_once() -> None:
 
 async def ai_main() -> None:
     """AI 主循环入口（当前：每 10s 随机日语问候 + 口型）。"""
+    if not SPEAK_LOOP_ENABLED:
+        print("ai_main: greeting loop disabled (diagnostic mode)")
+        return
     print(f"ai_main: speech loop started (every {SPEAK_INTERVAL_SEC:.0f}s, "
           f"lip '{LIP_SHAPE}' 0~{LIP_MAX})")
     while True:

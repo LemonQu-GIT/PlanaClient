@@ -14,8 +14,9 @@ from websockets.exceptions import ConnectionClosed
 # 上行（iPhone 麦克风，16kHz）：PCM 攒进 ASR 缓冲（有界，超限丢最旧保证实时性），
 #   后台线程每攒够 PLANA_ASR_WINDOW 秒就用 openai-whisper 转写一次并打印到控制台；
 #   切段时在切点附近找最安静的 20ms 下刀，避免截断词语；按 no_speech_prob 过滤幻觉。
-# 下行（测试音频，AAC/M4A）：PC 内部处理为 48kHz/16bit/双声道 PCM 后编码，
-#   分块发给 iPhone，手机收齐后交给 AVAudioPlayer 原生解码播放。
+# 下行（TTS/测试音频，48kHz/16bit/双声道 PCM）：整段分块发给 iPhone，手机
+#   收齐后经 AVAudioEngine 一次排入播放。局域网带宽充裕（约 1.5Mbps，仅为
+#   视频流的几十分之一），不做有损压缩——少一层编解码就少一类音质问题。
 
 AUDIO_SAMPLE_RATE = int(os.environ.get("PLANA_AUDIO_SR", "16000"))
 AUDIO_PHONES = set()                                  # 在线的 iPhone 音频连接
@@ -36,18 +37,21 @@ ASR_LOCK = threading.Lock()
 ASR_THREAD = {"started": False}
 
 # --- PC -> iPhone 测试音频 ---
-# 下行编码为 AAC，目标 128 kbps；PCM 只存在于 PC 编码前，不再作为网络格式。
+# 下行直接发 48kHz/16bit/stereo PCM（约 1.5Mbps），局域网带宽可忽略。
 BGM_SAMPLE_RATE = int(os.environ.get("PLANA_BGM_SR", "48000"))
 BGM_PATH = os.environ.get(
     "PLANA_BGM_PATH", r"C:\Users\lemon\Desktop\BGM\優しさの記憶.m4a")
 # path -> 48k stereo s16 PCM bytes（编码前缓存）
 BGM_PCM_CACHE = {}
+
+# --- 下行链路诊断：手机音频接入即播 TTS 参考音频（绕过 GPT-SoVITS）---
+REF_AUDIO_PATH = r"F:\planatts\参考音频\NP0035_Work_Talk_5.ogg.wav"
+REF_PLAY_DELAY_SEC = 3.0   # 等 iOS 端音频引擎/权限弹窗就绪后再推流
 BGM_CHUNK_SEC = 0.2                                   # 200ms/块
 BGM_BURST_CHUNKS = 3                                  # 兼容旧配置，整段发送模式不使用
 AUDIO_MESSAGE_CHUNK_BYTES = 128 * 1024                # 网络分块，手机端收到后再整段播放
 PCM_CHANNELS = 2
-PCM_DEC_CLICK_MS = 5.0
-AAC_BIT_RATE = 128_000
+FADE_EDGE_MS = 5.0                                    # 段首/段尾淡入淡出时长
 
 
 def _decode_av(source, sample_rate: int, channels: int = 1) -> bytes:
@@ -77,91 +81,34 @@ def decode_audio_bytes_to_pcm16(source, sample_rate: int, channels: int = 1) -> 
     return _decode_av(source, sample_rate, channels)
 
 
-def _remove_pcm_clicks(pcm: bytes, sample_rate: int,
-                       channels: int = PCM_CHANNELS) -> bytes:
-    """在近静音与有声的硬切边界加短余弦淡入/淡出，避免可听的点击声。"""
+def _fade_edges(pcm: bytes, sample_rate: int, channels: int = PCM_CHANNELS,
+                fade_ms: float = FADE_EDGE_MS) -> bytes:
+    """段首/段尾短余弦淡入淡出，避免整段 PCM 在非零振幅处硬起硬止的点击声。
+
+    只处理首尾：整段传输模式下中途没有切点。旧版 _remove_pcm_clicks 的
+    静音/有声边沿检测（按"单样本"能量从 <=128 跳到 >=512 判定）在真实
+    语音上每秒触发上千次（摩擦音与零交叉附近的高斜率样本），等效于对
+    整段音频做 kHz 级幅度调制——实测参考音频 9.9s 触发 11292 次，是
+    下行音质"很糟糕"的主要来源，已删除。
+    """
     import array
     import math
 
-    bytes_per_sample = 2
-    frame_bytes = bytes_per_sample * channels
+    frame_bytes = 2 * channels
     if len(pcm) < frame_bytes * 2:
         return pcm
     samples = array.array("h")
     samples.frombytes(pcm[:len(pcm) - len(pcm) % frame_bytes])
     frame_count = len(samples) // channels
-    window = max(1, int(sample_rate * PCM_DEC_CLICK_MS / 1000.0))
-    quiet_level = 128
-    voiced_level = 512
-    energy = [max(abs(samples[index * channels + channel])
-                  for channel in range(channels)) for index in range(frame_count)]
-    envelope = [1.0] * frame_count
-
-    # TTS 片段首尾也可能不是零交叉点，先做固定短淡入/淡出。
-    fade_frames = min(window, frame_count // 2)
-    for frame in range(fade_frames):
-        phase = (frame + 1) / fade_frames
-        envelope[frame] = min(envelope[frame],
-                              0.5 - 0.5 * math.cos(math.pi * phase))
-        envelope[frame_count - 1 - frame] = min(
-            envelope[frame_count - 1 - frame],
-            0.5 - 0.5 * math.cos(math.pi * phase))
-
-    for index in range(1, frame_count):
-        rising = energy[index -
-                        1] <= quiet_level and energy[index] >= voiced_level
-        falling = energy[index -
-                         1] >= voiced_level and energy[index] <= quiet_level
-        if rising:
-            end = min(frame_count, index + window)
-            for frame in range(index, end):
-                phase = (frame - index + 1) / (end - index)
-                envelope[frame] = min(envelope[frame],
-                                      0.5 - 0.5 * math.cos(math.pi * phase))
-        elif falling:
-            start = max(0, index - window)
-            for frame in range(start, index):
-                phase = (frame - start + 1) / (index - start)
-                envelope[frame] = min(envelope[frame],
-                                      0.5 + 0.5 * math.cos(math.pi * phase))
-
-    for frame, gain in enumerate(envelope):
-        if gain >= 0.999:
-            continue
-        base = frame * channels
+    fade = min(max(1, int(sample_rate * fade_ms / 1000.0)), frame_count // 2)
+    for i in range(fade):
+        gain = 0.5 - 0.5 * math.cos(math.pi * (i + 1) / fade)
         for channel in range(channels):
-            samples[base + channel] = int(samples[base + channel] * gain)
+            head = i * channels + channel
+            samples[head] = int(samples[head] * gain)
+            tail = (frame_count - 1 - i) * channels + channel
+            samples[tail] = int(samples[tail] * gain)
     return samples.tobytes()
-
-
-def _encode_pcm_to_m4a(pcm: bytes, sample_rate: int,
-                       channels: int = PCM_CHANNELS) -> bytes:
-    """将 s16 PCM 编码为 AAC/M4A，交给 iOS 原生播放器解码。"""
-    import av
-    import io
-    import numpy as np
-    from av.audio.frame import AudioFrame
-
-    frame_bytes = 2 * channels
-    usable = len(pcm) - len(pcm) % frame_bytes
-    samples = np.frombuffer(pcm[:usable], dtype=np.int16)
-    layout = "stereo" if channels == 2 else "mono"
-    output = io.BytesIO()
-    container = av.open(output, mode="w", format="mp4")
-    try:
-        stream = container.add_stream("aac", rate=sample_rate)
-        stream.layout = layout
-        stream.bit_rate = AAC_BIT_RATE
-        frame = AudioFrame.from_ndarray(
-            samples.reshape(1, -1), format="s16", layout=layout)
-        frame.sample_rate = sample_rate
-        for packet in stream.encode(frame):
-            container.mux(packet)
-        for packet in stream.encode():
-            container.mux(packet)
-    finally:
-        container.close()
-    return output.getvalue()
 
 
 def _ensure_asr_thread() -> None:
@@ -260,17 +207,15 @@ def _rms(chunk: bytes) -> float:
 
 async def _pcm_stream_task(websocket, pcm: bytes, label: str,
                            volume_callback=None) -> bool:
-    """把 PCM 编码成 M4A 后分成小消息发给手机，手机收齐后原生解码播放。
+    """把一段 48k s16 stereo PCM 分块发给手机，手机收齐后一次排入播放器。
 
-    手机完整收到并排入播放器后回 audio_ok。这样网络包边界不会再成为播放
-    边界，播放器也不会在下一段 PCM 到达前出现短暂断粮。
+    手机完整收到并排入播放器后回 audio_ok。整段发送 + 整段排入，
+    网络包边界不会成为播放边界。
     """
-    pcm = _remove_pcm_clicks(pcm, BGM_SAMPLE_RATE)
-    compressed = await asyncio.to_thread(
-        _encode_pcm_to_m4a, pcm, BGM_SAMPLE_RATE, PCM_CHANNELS)
+    pcm = _fade_edges(pcm, BGM_SAMPLE_RATE)
     bytes_per_frame = 2 * 2  # s16 * stereo channels
     duration = len(pcm) / bytes_per_frame / BGM_SAMPLE_RATE
-    print(f"{label} sending AAC/M4A: {duration:.1f}s, {len(compressed) / 1024:.0f} KB")
+    print(f"{label} sending PCM: {duration:.1f}s, {len(pcm) / 1024:.0f} KB")
     loop = asyncio.get_running_loop()
     if websocket not in AUDIO_PHONES:
         return False
@@ -280,10 +225,10 @@ async def _pcm_stream_task(websocket, pcm: bytes, label: str,
     with ASR_LOCK:
         ASR_BUFFER.clear()
     try:
-        await websocket.send(f"audio_begin_m4a:{len(compressed)}")
-        for offset in range(0, len(compressed), AUDIO_MESSAGE_CHUNK_BYTES):
-            await websocket.send(compressed[offset:offset + AUDIO_MESSAGE_CHUNK_BYTES])
-        AUDIO_STATS["down_bytes"] += len(compressed)
+        await websocket.send(f"audio_begin:{len(pcm)}")
+        for offset in range(0, len(pcm), AUDIO_MESSAGE_CHUNK_BYTES):
+            await websocket.send(pcm[offset:offset + AUDIO_MESSAGE_CHUNK_BYTES])
+        AUDIO_STATS["down_bytes"] += len(pcm)
         await asyncio.wait_for(ack, timeout=max(5.0, duration + 2.0))
     except asyncio.CancelledError:
         AUDIO_ASR_MUTED.discard(websocket)
@@ -344,12 +289,54 @@ async def _bgm_stream_task(websocket) -> None:
         print("bgm streaming finished")
 
 
+def _synth_tone_pcm(seconds: float = 6.0, freq: float = 440.0,
+                    amplitude: float = 0.3) -> bytes:
+    """合成纯正弦测试音（诊断用）：不含任何瞬态内容，若它在手机上也出现
+    咔哒声，问题必在手机端渲染/会话；若干净，则咔哒声来自音频内容本身。"""
+    import numpy as np
+
+    n = np.arange(int(BGM_SAMPLE_RATE * seconds))
+    v = (amplitude * 32767.0
+         * np.sin(2 * np.pi * freq * n / BGM_SAMPLE_RATE)).astype(np.int16)
+    stereo = np.empty(len(v) * 2, dtype=np.int16)
+    stereo[0::2] = v
+    stereo[1::2] = v
+    return stereo.tobytes()
+
+
+async def _ref_audio_stream_task(websocket) -> None:
+    """手机音频接入后依次播放：参考音频（真实内容）+ 合成正弦（链路对照）。"""
+    await asyncio.sleep(REF_PLAY_DELAY_SEC)
+    try:
+        if REF_AUDIO_PATH not in BGM_PCM_CACHE:
+            BGM_PCM_CACHE[REF_AUDIO_PATH] = await asyncio.to_thread(
+                _decode_audio_to_pcm16, REF_AUDIO_PATH, BGM_SAMPLE_RATE, 2)
+        pcm = BGM_PCM_CACHE[REF_AUDIO_PATH]
+    except Exception as error:
+        print(f"ref audio decode failed ({REF_AUDIO_PATH}): {error}")
+        return
+
+    ok = await _pcm_stream_task(
+        websocket, pcm, f"ref-audio({os.path.basename(REF_AUDIO_PATH)})", None)
+    if ok:
+        print("ref audio streaming finished")
+
+    # 对照组：纯 440Hz 正弦。参考音频有咔哒声而正弦没有 -> 咔哒声来自参考
+    # 文件内容（已检出 31 处硬跳变）；正弦也有 -> 手机端渲染/会话问题。
+    await asyncio.sleep(1.0)
+    if websocket not in AUDIO_PHONES:
+        return
+    tone = await asyncio.to_thread(_synth_tone_pcm, 6.0)
+    await _pcm_stream_task(websocket, tone, "diag-tone(440Hz)", None)
+
+
 async def _handle_audio_phone(websocket) -> None:
-    """iPhone 音频端点（/audio）：上行麦克风 PCM -> Whisper 转写打印；下行 BGM 测试音。"""
+    """iPhone 音频端点（/audio）：上行麦克风 PCM -> Whisper 转写打印；下行诊断参考音频。"""
     print("phone audio connected")
     AUDIO_PHONES.add(websocket)
     _ensure_asr_thread()
-    # bgm_task = asyncio.create_task(_bgm_stream_task(websocket))
+    # 诊断：手机接入后播放 TTS 参考音频（绕过 GPT-SoVITS）
+    ref_task = asyncio.create_task(_ref_audio_stream_task(websocket))
     try:
         async for message in websocket:
             if isinstance(message, str) and message == "audio_ok":
@@ -369,7 +356,7 @@ async def _handle_audio_phone(websocket) -> None:
     except ConnectionClosed as error:
         print(f"phone audio closed: code={error.code}")
     finally:
-        # bgm_task.cancel()
+        ref_task.cancel()
         AUDIO_PHONES.discard(websocket)
         AUDIO_ASR_MUTED.discard(websocket)
         ack = AUDIO_ACKS.pop(websocket, None)

@@ -1,10 +1,11 @@
 import Foundation
 import AVFoundation
 
-/// 音频对讲：麦克风上行 16kHz mono（PC 端 Whisper 转写），PC 下行音频 48kHz stereo（播放）。
+/// 音频对讲：麦克风上行 16kHz mono（PC 端 Whisper 转写）；下行 48kHz stereo
+/// s16 PCM 整段接收（audio_begin: 声明总字节数），收齐后经 AVAudioEngine 播放。
 /// 与传感器/回传使用独立的 WebSocket 连接，小音频包不会被大 JPEG 帧阻塞。
 @MainActor
-final class AudioClient: NSObject, ObservableObject, AVAudioPlayerDelegate {
+final class AudioClient: ObservableObject {
     @Published private(set) var isConnected = false
 
     private var task: URLSessionWebSocketTask?
@@ -22,8 +23,6 @@ final class AudioClient: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private var playbackActive = false
     private var incomingAudio = Data()
     private var incomingAudioExpectedBytes = 0
-    private var incomingAudioIsM4A = false
-    private var compressedPlayer: AVAudioPlayer?
     private var engineRunning = false
     private var pendingSends = 0
 
@@ -82,9 +81,11 @@ final class AudioClient: NSObject, ObservableObject, AVAudioPlayerDelegate {
         let session = AVAudioSession.sharedInstance()
         do {
             if recordEnabled {
-                // default 避免 voiceChat 把下行 TTS 限制到语音带宽并产生额外处理。
+                // default 避免 voiceChat 把下行语音限制到语音带宽并产生额外处理。
+                // allowBluetoothA2DP：蓝牙时输出走高音质 A2DP（麦克风回落到手机内置）；
+                // 不用 .allowBluetooth，否则 playAndRecord 会切到 HFP 通话音质。
                 try session.setCategory(.playAndRecord, mode: .default,
-                                        options: [.defaultToSpeaker, .allowBluetooth])
+                                        options: [.defaultToSpeaker, .allowBluetoothA2DP])
             } else {
                 try session.setCategory(.playback, mode: .default)
             }
@@ -139,11 +140,8 @@ final class AudioClient: NSObject, ObservableObject, AVAudioPlayerDelegate {
         pendingPlaybackFrames = 0
         playbackStarted = false
         playbackActive = false
-        compressedPlayer?.stop()
-        compressedPlayer = nil
         incomingAudio.removeAll(keepingCapacity: false)
         incomingAudioExpectedBytes = 0
-        incomingAudioIsM4A = false
         engine.inputNode.removeTap(onBus: 0)
         playerNode.stop()
         engine.stop()
@@ -219,19 +217,9 @@ final class AudioClient: NSObject, ObservableObject, AVAudioPlayerDelegate {
     }
 
     private func beginIncomingAudio(_ text: String) {
-        let m4aPrefix = "audio_begin_m4a:"
-        let pcmPrefix = "audio_begin:"
-        let prefix: String
-        if text.hasPrefix(m4aPrefix) {
-            prefix = m4aPrefix
-            incomingAudioIsM4A = true
-        } else if text.hasPrefix(pcmPrefix) {
-            prefix = pcmPrefix
-            incomingAudioIsM4A = false
-        } else {
-            return
-        }
-        guard let expected = Int(text.dropFirst(prefix.count)), expected > 0 else { return }
+        guard text.hasPrefix("audio_begin:"),
+              let expected = Int(text.dropFirst("audio_begin:".count)),
+              expected > 0 else { return }
         incomingAudio.removeAll(keepingCapacity: true)
         incomingAudioExpectedBytes = expected
         incomingAudio.reserveCapacity(expected)
@@ -239,7 +227,9 @@ final class AudioClient: NSObject, ObservableObject, AVAudioPlayerDelegate {
 
     private func receiveAudioChunk(_ data: Data) {
         guard incomingAudioExpectedBytes > 0 else {
-            schedulePlayback(data)
+            // 没有合法 audio_begin 头就到达的二进制数据一律丢弃：
+            // 旧版会把它当 PCM 播出，产生满音量噪音。
+            print("audio: stray binary chunk dropped (\(data.count)B)")
             return
         }
         incomingAudio.append(data)
@@ -247,38 +237,7 @@ final class AudioClient: NSObject, ObservableObject, AVAudioPlayerDelegate {
         let completeAudio = incomingAudio.prefix(incomingAudioExpectedBytes)
         incomingAudio.removeAll(keepingCapacity: true)
         incomingAudioExpectedBytes = 0
-        if incomingAudioIsM4A {
-            scheduleCompressedPlayback(Data(completeAudio))
-        } else {
-            schedulePlayback(Data(completeAudio))
-        }
-    }
-
-    private func scheduleCompressedPlayback(_ data: Data) {
-        guard engineRunning else { return }
-        do {
-            let player = try AVAudioPlayer(data: data)
-            player.delegate = self
-            player.volume = 1.0
-            guard player.prepareToPlay(), player.play() else {
-                print("audio: compressed playback failed to start")
-                return
-            }
-            compressedPlayer?.stop()
-            compressedPlayer = player
-            playbackActive = true
-            sendPlaybackAck()
-        } catch {
-            print("audio: compressed audio decode failed: \(error.localizedDescription)")
-        }
-    }
-
-    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        Task { @MainActor [weak self] in
-            guard let self, self.compressedPlayer === player else { return }
-            self.playbackActive = false
-            self.compressedPlayer = nil
-        }
+        schedulePlayback(Data(completeAudio))
     }
 
     private func schedulePlayback(_ data: Data) {
