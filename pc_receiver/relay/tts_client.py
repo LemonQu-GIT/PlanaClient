@@ -18,21 +18,23 @@ from relay.audio_relay import decode_audio_bytes_to_pcm16
 # 置空环境变量 PLANA_TTS_GPT_MODEL / PLANA_TTS_SOVITS_MODEL 可关闭热加载。
 # server.py 侧看到 "tts: gpt/sovits weights loaded: ..." 即热加载成功。
 
-TTS_API_BASE = os.environ.get("PLANA_TTS_API", "http://127.0.0.1:9880").rstrip("/")
+TTS_API_BASE = os.environ.get(
+    "PLANA_TTS_API", "http://127.0.0.1:9880").rstrip("/")
 TTS_REF_AUDIO = os.environ.get(
     "PLANA_TTS_REF_AUDIO", r"F:\planatts\参考音频\NP0035_Work_Talk_5.ogg.wav")
 TTS_REF_TEXT = os.environ.get(
     "PLANA_TTS_REF_TEXT",
     "理解しました。 先生は今、 特にやるべきことがないのですね。 暇なのですね。")
 TTS_TEXT_LANG = os.environ.get("PLANA_TTS_LANG", "ja")
-TTS_GPT_MODEL = os.environ.get("PLANA_TTS_GPT_MODEL", "GPT_weights_v2/Plana-e15.ckpt")
+TTS_GPT_MODEL = os.environ.get(
+    "PLANA_TTS_GPT_MODEL", "GPT_weights_v2/Plana-e15.ckpt")
 TTS_SOVITS_MODEL = os.environ.get(
     "PLANA_TTS_SOVITS_MODEL", "SoVITS_weights_v2/Plana_e16_s208.pth")
 TTS_REQUEST_TIMEOUT = float(os.environ.get("PLANA_TTS_TIMEOUT", "120"))
 
 # SPEECH_SAMPLE_RATE：解码后推给手机的采样率，必须与 audio_relay 的 BGM_SAMPLE_RATE
 # 一致（iPhone 端 AudioClient.playerFormat 与此对应）。
-SPEECH_SAMPLE_RATE = int(os.environ.get("PLANA_BGM_SR", "24000"))
+SPEECH_SAMPLE_RATE = int(os.environ.get("PLANA_BGM_SR", "48000"))
 
 _weights_loaded = False
 
@@ -59,12 +61,14 @@ def _ensure_weights() -> None:
         if not model_path:
             continue
         try:
-            status, body = _http_get(endpoint, {"weights_path": model_path}, 60.0)
+            status, body = _http_get(
+                endpoint, {"weights_path": model_path}, 60.0)
             message = body[:200].decode("utf-8", errors="replace")
             if status == 200:
                 print(f"tts: {label} weights loaded: {model_path}")
             else:
-                print(f"tts: {label} weights request failed (status={status}): {message}")
+                print(
+                    f"tts: {label} weights request failed (status={status}): {message}")
         except Exception as error:
             print(f"tts: {label} weights request failed: {error}")
 
@@ -83,7 +87,8 @@ def _synthesize_sync(text: str) -> bytes:
     }
     status, body = _http_get("/tts", params, TTS_REQUEST_TIMEOUT)
     if status != 200:
-        raise RuntimeError(f"tts api status={status}: {body[:300].decode('utf-8', errors='replace')}")
+        raise RuntimeError(
+            f"tts api status={status}: {body[:300].decode('utf-8', errors='replace')}")
     return body
 
 

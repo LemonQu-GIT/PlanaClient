@@ -33,12 +33,12 @@ ASR_LOCK = threading.Lock()
 ASR_THREAD = {"started": False}
 
 # --- PC -> iPhone 测试音频 ---
-# 下行单独用更高采样率（音乐 16k 会明显发闷）；24k = 384 kbps，带宽仍可忽略。
+# 下行使用 48kHz/16bit/mono PCM = 768 kbps，保留 TTS 高频，局域网带宽可承受。
 # iPhone 端 AudioClient.playerFormat 与此对应，两端必须一致。
-BGM_SAMPLE_RATE = int(os.environ.get("PLANA_BGM_SR", "24000"))
+BGM_SAMPLE_RATE = int(os.environ.get("PLANA_BGM_SR", "48000"))
 BGM_PATH = os.environ.get(
     "PLANA_BGM_PATH", r"C:\Users\lemon\Desktop\BGM\優しさの記憶.m4a")
-# path -> 24k mono s16 PCM bytes
+# path -> 48k mono s16 PCM bytes
 BGM_PCM_CACHE = {}
 BGM_CHUNK_SEC = 0.2                                   # 200ms/块
 BGM_BURST_CHUNKS = 3                                  # 开头先突发 600ms，在手机端建立抖动缓冲
