@@ -12,8 +12,13 @@ final class AudioClient: ObservableObject {
     private let playerNode = AVAudioPlayerNode()
     // 上行（麦克风→PC）16kHz mono s16：与 server.py 的 ASR 采样率对应
     private let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
-    // 下行（PC→扬声器）24kHz mono s16：与 server.py 的 BGM_SAMPLE_RATE 对应，音乐 16k 会发闷
-    private let playerFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24000, channels: 1, interleaved: true)!
+    // 下行（PC→扬声器）48kHz mono s16：与 server.py 的 BGM_SAMPLE_RATE 对应
+    private let playerFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 1, interleaved: true)!
+    private let playbackPrefetchFrames: AVAudioFrameCount = 38400 // 0.8s @ 48kHz
+    private var pendingPlayback: [AVAudioPCMBuffer] = []
+    private var pendingPlaybackFrames: AVAudioFrameCount = 0
+    private var playbackStarted = false
+    private var playbackStartTask: Task<Void, Never>?
     private var engineRunning = false
     private var pendingSends = 0
 
@@ -72,8 +77,8 @@ final class AudioClient: ObservableObject {
         let session = AVAudioSession.sharedInstance()
         do {
             if recordEnabled {
-                // playAndRecord + voiceChat：开启回声消除，iPhone 扬声器的声音不会回灌进麦克风
-                try session.setCategory(.playAndRecord, mode: .voiceChat,
+                // default 避免 voiceChat 把下行 TTS 限制到语音带宽并产生额外处理。
+                try session.setCategory(.playAndRecord, mode: .default,
                                         options: [.defaultToSpeaker, .allowBluetooth])
             } else {
                 try session.setCategory(.playback, mode: .default)
@@ -123,6 +128,11 @@ final class AudioClient: ObservableObject {
     private func stopEngine() {
         guard engineRunning else { return }
         engineRunning = false
+        playbackStartTask?.cancel()
+        playbackStartTask = nil
+        pendingPlayback.removeAll(keepingCapacity: false)
+        pendingPlaybackFrames = 0
+        playbackStarted = false
         engine.inputNode.removeTap(onBus: 0)
         playerNode.stop()
         engine.stop()
@@ -203,6 +213,33 @@ final class AudioClient: ObservableObject {
             buffer.int16ChannelData![0].update(
                 from: base.assumingMemoryBound(to: Int16.self), count: frames)
         }
-        playerNode.scheduleBuffer(buffer)
+        if playbackStarted {
+            playerNode.scheduleBuffer(buffer)
+            return
+        }
+
+        pendingPlayback.append(buffer)
+        pendingPlaybackFrames += buffer.frameLength
+        if pendingPlaybackFrames >= playbackPrefetchFrames {
+            startPendingPlayback()
+        } else if playbackStartTask == nil {
+            // 短 TTS 也不能永久等不到完整预缓冲。
+            playbackStartTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !Task.isCancelled else { return }
+                self?.startPendingPlayback()
+            }
+        }
+    }
+
+    private func startPendingPlayback() {
+        playbackStartTask = nil
+        guard !playbackStarted, !pendingPlayback.isEmpty else { return }
+        playbackStarted = true
+        for buffer in pendingPlayback {
+            playerNode.scheduleBuffer(buffer)
+        }
+        pendingPlayback.removeAll(keepingCapacity: true)
+        pendingPlaybackFrames = 0
     }
 }
