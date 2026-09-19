@@ -6,6 +6,7 @@ extends Control
 #   pose_tracker.gd     ARKit 位姿坐标系转换与积分
 #   sensor_client.gd    /sensor 传感器 WebSocket（图像/深度/位姿原始帧）
 #   hand_client.gd      手部追踪 WebSocket + 手部碰撞球同步
+#   control_client.gd   /control 控制 WebSocket（Python 下发表情等指令）
 #   frame_publisher.gd  渲染画面 JPEG 回传
 #   model_stage.gd      模型加载/等比缩放/变换/地面阴影/Halo 浮动
 #   occlusion_manager.gd 深度遮挡材质与深度纹理
@@ -19,6 +20,7 @@ const SPRING_BONES_SCRIPT := preload("res://spring_bones.gd")
 # 拆分出的模块（preload 引用，避免依赖 class_name 全局缓存）
 const SensorClientScript := preload("res://sensor_client.gd")
 const HandClientScript := preload("res://hand_client.gd")
+const ControlClientScript := preload("res://control_client.gd")
 const FramePublisherScript := preload("res://frame_publisher.gd")
 const DepthDataScript := preload("res://depth_data.gd")
 const PoseTrackerScript := preload("res://pose_tracker.gd")
@@ -62,6 +64,7 @@ const CLOTH_TASKS := [
 # 模块实例
 var sensor_client := SensorClientScript.new()
 var hand_client: HandClientScript
+var control_client := ControlClientScript.new()
 var frame_publisher := FramePublisherScript.new()
 var depth_data := DepthDataScript.new()
 var pose_tracker := PoseTrackerScript.new()
@@ -115,6 +118,8 @@ func _ready() -> void:
 	sensor_client.frame_received.connect(_on_sensor_frame)
 	sensor_client.touch_received.connect(_on_touch_message)
 	sensor_client.connect_socket()
+	control_client.command_received.connect(_on_control_command)
+	control_client.connect_socket()
 	hand_client = HandClientScript.new()
 	hand_client.setup(hand_overlay, depth_data, virtual_camera, preview_viewport)
 	hand_client.connect_socket()
@@ -275,6 +280,7 @@ func _process(delta: float) -> void:
 		ambient_estimator.source_image = latest_image
 		ambient_estimator.update(delta)
 	sensor_client.poll()
+	control_client.poll(delta)
 	if not pose_tracker.has_pose:
 		_update_editor_camera()
 	elif pan_dragging or not ground_y_ready:
@@ -449,6 +455,26 @@ func _apply_pan_motion(relative: Vector2) -> void:
 	# 垂直拖拽控制前后（主要），水平拖拽控制左右（辅助）
 	var offset := fwd * (-relative.y) * DRAG_FORWARD_SPEED + right * relative.x * DRAG_LATERAL_SPEED
 	model_stage.set_model_position(model_stage.model_position + offset)
+
+
+# ---------- Python 控制通道：表情等指令（/control，见 control_client.gd） ----------
+
+func _on_control_command(message: Dictionary) -> void:
+	match str(message.get("type", "")):
+		"set_expression":
+			if character_controller == null:
+				return
+			var shape := str(message.get("shape", ""))
+			# duration > 0 时 Godot 端按秒数渐变；返回命中网格数供 Python 端排查键名
+			var targets: int = character_controller.set_expression(
+				shape, float(message.get("value", 0.0)), float(message.get("duration", 0.0)))
+			control_client.send_message({
+				"type": "set_expression_result",
+				"shape": shape,
+				"targets": targets,
+			})
+		_:
+			print("receiver: 未知控制命令 type=%s" % str(message.get("type", "")))
 
 
 func _update_editor_camera() -> void:

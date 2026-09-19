@@ -1,0 +1,121 @@
+import asyncio
+import json
+
+from websockets.exceptions import ConnectionClosed
+
+# 控制通道（/control）：Python -> Godot 的低频指令总线，与传感器/回传流独立。
+#
+#   - Godot（control_client.gd）常驻接入本端点收命令，断线自动重连；
+#   - AI 主逻辑循环（之后接入 server 进程）直接 await 本模块的协程 API；
+#     在普通线程里（如 ASR 线程）则用 *_threadsafe 入口提交到事件循环；
+#   - Godot 上报的事件/结果交给 on_message 注册的处理器；
+#   - 外部客户端（send_expression.py 手动测试脚本）也可接入：任何一个控制
+#     客户端发来的 JSON 都会转发给其余客户端，手动脚本与 Godot 同总线互通。
+#
+# 消息统一为 JSON 文本，命令形如：
+#   {"type": "set_expression", "shape": "なごみ", "value": 1.0, "duration": 0.5}
+
+CONTROL_CLIENTS = set()      # 在线的控制端连接（Godot、手动测试脚本）
+_MAIN_LOOP = None            # 事件循环引用，供线程侧 API run_coroutine_threadsafe 使用
+_MESSAGE_HANDLERS = []       # 控制客户端上报消息的处理器（同步回调或返回协程）
+
+
+def set_main_loop(loop) -> None:
+    """server 启动时记录事件循环，线程侧 API 依赖它。"""
+    global _MAIN_LOOP
+    _MAIN_LOOP = loop
+
+
+def on_message(handler) -> None:
+    """注册控制客户端上报消息的处理器 handler(dict)；返回协程会被自动调度。"""
+    _MESSAGE_HANDLERS.append(handler)
+
+
+async def send_command(command: dict, exclude=None) -> int:
+    """广播一条 JSON 命令给所有控制客户端，返回送达数量（0 = 没有接入方）。"""
+    if not CONTROL_CLIENTS:
+        return 0
+    message = json.dumps(command, ensure_ascii=False)
+    sent = 0
+    for client in list(CONTROL_CLIENTS):
+        if client is exclude:
+            continue
+        try:
+            await client.send(message)
+            sent += 1
+        except ConnectionClosed:
+            pass
+    return sent
+
+
+async def set_expression(shape_name: str, value: float, duration: float = 0.0) -> int:
+    """控制角色表情：把形态键 shape_name 设到 value（值域 [0,1]，>1 会失真）。
+    duration > 0 时 Godot 端在该秒数内平滑渐变（character_controller.set_expression）；
+    duration = 0 时立即生效。返回送达数量，0 表示 Godot 未接入。"""
+    command = {
+        "type": "set_expression",
+        "shape": str(shape_name),
+        "value": max(0.0, min(float(value), 1.0)),
+        "duration": max(0.0, float(duration)),
+    }
+    return await send_command(command)
+
+
+def set_expression_threadsafe(shape_name: str, value: float, duration: float = 0.0):
+    """线程侧入口（如 ASR/AI 线程调用）：把 set_expression 提交到服务器事件循环。
+    返回 concurrent.futures.Future，不关心结果可以不等待。"""
+    if _MAIN_LOOP is None:
+        raise RuntimeError("control channel not started (server not running)")
+    return asyncio.run_coroutine_threadsafe(
+        set_expression(shape_name, value, duration), _MAIN_LOOP)
+
+
+async def _handle_control_client(websocket) -> None:
+    """控制通道端点（/control）：Godot 或手动测试客户端。"""
+    print("control client connected")
+    CONTROL_CLIENTS.add(websocket)
+    try:
+        async for message in websocket:
+            if isinstance(message, str):
+                _dispatch_control_message(message, websocket)
+    except ConnectionClosed:
+        pass
+    finally:
+        CONTROL_CLIENTS.discard(websocket)
+        print(f"control client disconnected (total={len(CONTROL_CLIENTS)})")
+
+
+def _dispatch_control_message(message: str, sender) -> None:
+    """收到某个控制客户端的消息：交给处理器（Godot 上报的结果/事件），
+    并转发给其余控制客户端（手动测试脚本 -> Godot 的通路）。"""
+    try:
+        payload = json.loads(message)
+    except ValueError:
+        print("control text:", message)
+        return
+    if not isinstance(payload, dict):
+        return
+    for handler in _MESSAGE_HANDLERS:
+        try:
+            result = handler(payload)
+        except Exception as error:
+            print(f"control handler error: {error}")
+            continue
+        if asyncio.iscoroutine(result):
+            asyncio.create_task(result)
+    if len(CONTROL_CLIENTS) > 1:
+        asyncio.create_task(send_command(payload, exclude=sender))
+
+
+def _default_handler(payload: dict) -> None:
+    """内置的最简回报打印：让手动测试/AI 调试能直接看到 Godot 的执行结果。"""
+    if payload.get("type") == "set_expression_result":
+        shape = payload.get("shape", "?")
+        targets = payload.get("targets", 0)
+        if targets:
+            print(f"expression '{shape}' applied to {targets} mesh(es)")
+        else:
+            print(f"expression '{shape}': 模型没有该形态键")
+
+
+on_message(_default_handler)

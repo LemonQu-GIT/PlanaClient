@@ -31,7 +31,7 @@ const KEYS := [
 	{"name": "ぐるぐる目", "max_delta": 0.06529, "on": "Face,eye L,eye R", "note": "晕圈眼（眼中圈圈）"},
 	{"name": "しいたけ", "max_delta": 0.06500, "on": "eye L,eye R", "note": "瞳孔香菇（瞳孔缩成一点）"},
 	{"name": "ハイライト消し", "max_delta": 0.06500, "on": "eye L,eye R", "note": "眼高光消除"},
-	{"name": "star eyes", "max_delta": 0.06333, "on": "star eyes L,star eyes R", "note": "星形眼（星星高光）"},
+	{"name": "star eyes", "max_delta": 0.06333, "on": "star eyes L,star eyes R", "note": "星形眼（星星高光）✔"},
 	{"name": "expr wet 1", "max_delta": 0.06263, "on": "Face", "note": "眼睛湿润 1（高光层）"},
 	{"name": "tears", "max_delta": 0.06120, "on": "Face", "note": "眼泪（大颗）"},
 	{"name": "歯ON", "max_delta": 0.06056, "on": "Face", "note": "显示牙齿（张嘴露出）"},

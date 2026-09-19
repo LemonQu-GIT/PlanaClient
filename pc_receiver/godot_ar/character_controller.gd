@@ -7,6 +7,9 @@ extends Node3D
 ##   4. 摸头互动——手部关键点（receiver 注入 hand_client.get_world_points）接近
 ##      头部球体并保持一小段时间时，表情渐变到 笑い；手离开后渐变回 0。
 ##      摸头期间（表情强度上来后）暂停随机眨眼，避免眯眼状态上再叠闭眼。
+##   5. 远程表情控制——Python 控制通道（control_client.gd → receiver.gd）下发
+##      set_expression（可带渐变时长），供 AI 主循环驱动表情。摸头期间
+##      笑い 被临时占用，摸头结束后按远程设置的基准值自动恢复。
 ## 本节点只负责持有 API 实例、参数与各状态机，每帧转发调用。
 
 # 骨骼动作 API（转头、姿势、手指等统一由它实现）
@@ -77,6 +80,13 @@ var _blink_t := 0.0
 var _next_blink := 2.0
 var _blink_phase := -1.0                    # <0 = 等待下次眨眼
 
+# 远程表情渐变状态：shape 名 -> {"from": float, "to": float, "t": float, "dur": float}
+# 注意：眨眼仍每帧直接驱动 まばたき，对该键的远程渐变会被覆盖；
+# 摸头只在摸头期间临时占用 笑い，结束后自动恢复远程基准值（见 _process_petting）。
+var _transitions: Dictionary = {}
+# 远程表情基准值（set_expression 记录）：摸头占用 笑い 结束后按它恢复
+var _remote_expressions: Dictionary = {}
+
 
 func setup(sk: Skeleton3D, cam: Camera3D) -> void:
 	skeleton = sk
@@ -104,7 +114,7 @@ func setup(sk: Skeleton3D, cam: Camera3D) -> void:
 		push_warning("character_controller: 模型没有 %s 形态键，摸头表情无效" % PET_SHAPE)
 
 
-# 每帧入口：头部延迟转头 + 眼球实时追踪 + 随机眨眼
+# 每帧入口：头部延迟转头 + 眼球实时追踪 + 随机眨眼 + 表情渐变
 func process_character(delta: float) -> void:
 	if skeleton == null or not is_instance_valid(skeleton):
 		return
@@ -112,14 +122,66 @@ func process_character(delta: float) -> void:
 		api.look_at_point(camera.global_position, delta)
 	_process_petting(delta)
 	_process_blink(delta)
+	_process_expressions(delta)
 
 
-## 通用表情接口：设置一个形态键的强度（0=原样，1=完全变形）。
+## 通用表情接口（远程/AI 入口）：设置一个形态键的强度（0=原样，1=完全变形）。
 ## 所有含该 blend shape 的 MeshInstance3D 都会被设置（含配饰上的空壳键，无副作用）。
-func set_expression(shape_name: String, value: float) -> void:
+## duration > 0 时从当前值线性渐变到目标值（每帧在 _process_expressions 推进），
+## 渐变途中再次调用会从当前插值位置重新出发；duration = 0 时立即生效。
+## 请求值会记入 _remote_expressions 作为基准：摸头期间 笑い 被临时占用，
+## 摸头结束后按该基准自动恢复。返回值：命中网格数量（0 = 模型没有该键）。
+func set_expression(shape_name: String, value: float, duration: float = 0.0) -> int:
 	var targets := _expression_targets(shape_name)
-	for pair in targets:
+	_remote_expressions[shape_name] = value
+	if duration <= 0.0:
+		_transitions.erase(shape_name)
+		for pair in targets:
+			(pair[0] as MeshInstance3D).set_blend_shape_value(pair[1], value)
+		return targets.size()
+	_transitions[shape_name] = {
+		"from": _current_expression_value(shape_name, targets),
+		"to": value,
+		"t": 0.0,
+		"dur": duration,
+	}
+	return targets.size()
+
+
+## 直接写入一个形态键（本地系统用，如摸头）：不记远程基准、不碰渐变状态。
+func _apply_expression(shape_name: String, value: float) -> void:
+	for pair in _expression_targets(shape_name):
 		(pair[0] as MeshInstance3D).set_blend_shape_value(pair[1], value)
+
+
+## 每帧推进表情渐变：线性插值 from -> to，到达目标后移除（值保持不再改写）。
+func _process_expressions(delta: float) -> void:
+	if _transitions.is_empty():
+		return
+	var done: Array = []
+	for shape_name in _transitions:
+		var tr: Dictionary = _transitions[shape_name]
+		tr["t"] = float(tr["t"]) + delta
+		var k := clampf(float(tr["t"]) / maxf(float(tr["dur"]), 0.0001), 0.0, 1.0)
+		var value := lerpf(float(tr["from"]), float(tr["to"]), k)
+		for pair in _expression_targets(shape_name):
+			(pair[0] as MeshInstance3D).set_blend_shape_value(pair[1], value)
+		if k >= 1.0:
+			done.append(shape_name)
+	for shape_name in done:
+		_transitions.erase(shape_name)
+
+
+## 形态键当前实际值：渐变中取插值当前位置，否则取首个命中网格的现值（无键视为 0）。
+func _current_expression_value(shape_name: String, targets: Array) -> float:
+	if _transitions.has(shape_name):
+		var tr: Dictionary = _transitions[shape_name]
+		var k := clampf(float(tr["t"]) / maxf(float(tr["dur"]), 0.0001), 0.0, 1.0)
+		return lerpf(float(tr["from"]), float(tr["to"]), k)
+	if targets.is_empty():
+		return 0.0
+	var pair: Array = targets[0]
+	return (pair[0] as MeshInstance3D).get_blend_shape_value(pair[1])
 
 
 ## 摸头互动：手部关键点接近头部球体 → 表情渐入 PET_SHAPE，手离开后渐出回 0。
@@ -145,13 +207,29 @@ func _process_petting(delta: float) -> void:
 				print("character_controller: 摸头开始")
 		else:
 			_pet_contact_t = 0.0
-	# 表情线性渐变：渐入/渐出各按固定时长，到端点后保持
+	# 表情线性渐变：渐入/渐出各按固定时长，到端点后保持。
+	# 完全空闲（没在摸头、强度已归零）时不再每帧改写 笑い，否则远程表情
+	# 永远会被压成 0；摸头占用结束后，按远程基准值把表情渐变回来。
 	var step := delta / (pet_fade_in_time if touching else pet_fade_out_time)
+	var fading := touching or _pet_strength > 0.0
 	if touching:
 		_pet_strength = minf(_pet_strength + step, 1.0)
+		if _transitions.has(PET_SHAPE):
+			_transitions.erase(PET_SHAPE)  # 摸头占用期间停掉远程渐变，避免双写
 	else:
 		_pet_strength = maxf(_pet_strength - step, 0.0)
-	set_expression(PET_SHAPE, _pet_strength)
+	if fading:
+		_apply_expression(PET_SHAPE, _pet_strength)
+	if not touching and _pet_strength <= 0.0 and not _transitions.has(PET_SHAPE):
+		var remote_value: float = float(_remote_expressions.get(PET_SHAPE, 0.0))
+		var current := _current_expression_value(PET_SHAPE, _expression_targets(PET_SHAPE))
+		if remote_value > 0.0 and absf(current - remote_value) > 0.001:
+			_transitions[PET_SHAPE] = {
+				"from": current,
+				"to": remote_value,
+				"t": 0.0,
+				"dur": pet_fade_out_time,
+			}
 
 
 ## 头部球体 [中心(世界坐标), 半径(米)]。
