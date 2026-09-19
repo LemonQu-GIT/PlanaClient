@@ -4,7 +4,7 @@ import AVFoundation
 /// 音频对讲：麦克风上行 16kHz mono（PC 端 Whisper 转写），PC 下行音频 48kHz stereo（播放）。
 /// 与传感器/回传使用独立的 WebSocket 连接，小音频包不会被大 JPEG 帧阻塞。
 @MainActor
-final class AudioClient: ObservableObject {
+final class AudioClient: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var isConnected = false
 
     private var task: URLSessionWebSocketTask?
@@ -22,6 +22,8 @@ final class AudioClient: ObservableObject {
     private var playbackActive = false
     private var incomingAudio = Data()
     private var incomingAudioExpectedBytes = 0
+    private var incomingAudioIsM4A = false
+    private var compressedPlayer: AVAudioPlayer?
     private var engineRunning = false
     private var pendingSends = 0
 
@@ -137,8 +139,11 @@ final class AudioClient: ObservableObject {
         pendingPlaybackFrames = 0
         playbackStarted = false
         playbackActive = false
+        compressedPlayer?.stop()
+        compressedPlayer = nil
         incomingAudio.removeAll(keepingCapacity: false)
         incomingAudioExpectedBytes = 0
+        incomingAudioIsM4A = false
         engine.inputNode.removeTap(onBus: 0)
         playerNode.stop()
         engine.stop()
@@ -214,9 +219,19 @@ final class AudioClient: ObservableObject {
     }
 
     private func beginIncomingAudio(_ text: String) {
-        let prefix = "audio_begin:"
-        guard text.hasPrefix(prefix),
-              let expected = Int(text.dropFirst(prefix.count)), expected > 0 else { return }
+        let m4aPrefix = "audio_begin_m4a:"
+        let pcmPrefix = "audio_begin:"
+        let prefix: String
+        if text.hasPrefix(m4aPrefix) {
+            prefix = m4aPrefix
+            incomingAudioIsM4A = true
+        } else if text.hasPrefix(pcmPrefix) {
+            prefix = pcmPrefix
+            incomingAudioIsM4A = false
+        } else {
+            return
+        }
+        guard let expected = Int(text.dropFirst(prefix.count)), expected > 0 else { return }
         incomingAudio.removeAll(keepingCapacity: true)
         incomingAudioExpectedBytes = expected
         incomingAudio.reserveCapacity(expected)
@@ -232,7 +247,38 @@ final class AudioClient: ObservableObject {
         let completeAudio = incomingAudio.prefix(incomingAudioExpectedBytes)
         incomingAudio.removeAll(keepingCapacity: true)
         incomingAudioExpectedBytes = 0
-        schedulePlayback(Data(completeAudio))
+        if incomingAudioIsM4A {
+            scheduleCompressedPlayback(Data(completeAudio))
+        } else {
+            schedulePlayback(Data(completeAudio))
+        }
+    }
+
+    private func scheduleCompressedPlayback(_ data: Data) {
+        guard engineRunning else { return }
+        do {
+            let player = try AVAudioPlayer(data: data)
+            player.delegate = self
+            player.volume = 1.0
+            guard player.prepareToPlay(), player.play() else {
+                print("audio: compressed playback failed to start")
+                return
+            }
+            compressedPlayer?.stop()
+            compressedPlayer = player
+            playbackActive = true
+            sendPlaybackAck()
+        } catch {
+            print("audio: compressed audio decode failed: \(error.localizedDescription)")
+        }
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            guard let self, self.compressedPlayer === player else { return }
+            self.playbackActive = false
+            self.compressedPlayer = nil
+        }
     }
 
     private func schedulePlayback(_ data: Data) {
