@@ -1,7 +1,7 @@
 import Foundation
 import AVFoundation
 
-/// 音频对讲：麦克风上行 16kHz（PC 端 Whisper 转写），PC 下行音频 24kHz（播放）。
+/// 音频对讲：麦克风上行 16kHz mono（PC 端 Whisper 转写），PC 下行音频 48kHz stereo（播放）。
 /// 与传感器/回传使用独立的 WebSocket 连接，小音频包不会被大 JPEG 帧阻塞。
 @MainActor
 final class AudioClient: ObservableObject {
@@ -12,13 +12,14 @@ final class AudioClient: ObservableObject {
     private let playerNode = AVAudioPlayerNode()
     // 上行（麦克风→PC）16kHz mono s16：与 server.py 的 ASR 采样率对应
     private let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
-    // 下行（PC→扬声器）48kHz mono s16：与 server.py 的 BGM_SAMPLE_RATE 对应
-    private let playerFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 1, interleaved: true)!
+    // 下行（PC→扬声器）48kHz stereo s16：与 server.py 的 BGM_SAMPLE_RATE 对应
+    private let playerFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 2, interleaved: true)!
     private let playbackPrefetchFrames: AVAudioFrameCount = 38400 // 0.8s @ 48kHz
     private var pendingPlayback: [AVAudioPCMBuffer] = []
     private var pendingPlaybackFrames: AVAudioFrameCount = 0
     private var playbackStarted = false
     private var playbackStartTask: Task<Void, Never>?
+    private var playbackActive = false
     private var engineRunning = false
     private var pendingSends = 0
 
@@ -91,7 +92,7 @@ final class AudioClient: ObservableObject {
         }
 
         engine.attach(playerNode)
-        // 24k int16 输入给播放节点，引擎会自动重采样到硬件输出格式
+        // 48k int16 输入给播放节点，引擎会自动适配硬件输出格式
         engine.connect(playerNode, to: engine.mainMixerNode, format: playerFormat)
 
         if recordEnabled {
@@ -133,6 +134,7 @@ final class AudioClient: ObservableObject {
         pendingPlayback.removeAll(keepingCapacity: false)
         pendingPlaybackFrames = 0
         playbackStarted = false
+        playbackActive = false
         engine.inputNode.removeTap(onBus: 0)
         playerNode.stop()
         engine.stop()
@@ -181,7 +183,7 @@ final class AudioClient: ObservableObject {
     }
 
     func send(_ data: Data) {
-        guard isConnected, let task else { return }
+        guard isConnected, !playbackActive, let task else { return }
         // 网络跟不上就丢新块：最多积压 8 块（32ms/块 ≈ 256ms），绝不反压采集线程
         guard pendingSends < 8 else { return }
         pendingSends += 1
@@ -204,17 +206,20 @@ final class AudioClient: ObservableObject {
 
     private func schedulePlayback(_ data: Data) {
         guard engineRunning else { return }
-        let frames = data.count / MemoryLayout<Int16>.size
+        let bytesPerFrame = MemoryLayout<Int16>.size * 2
+        let frames = data.count / bytesPerFrame
+        let samples = data.count / MemoryLayout<Int16>.size
         guard frames > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: playerFormat, frameCapacity: AVAudioFrameCount(frames)) else { return }
         buffer.frameLength = AVAudioFrameCount(frames)
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             buffer.int16ChannelData![0].update(
-                from: base.assumingMemoryBound(to: Int16.self), count: frames)
+                from: base.assumingMemoryBound(to: Int16.self), count: samples)
         }
         if playbackStarted {
-            playerNode.scheduleBuffer(buffer)
+            scheduleBufferForPlayback(buffer)
+            sendPlaybackAck()
             return
         }
 
@@ -237,9 +242,29 @@ final class AudioClient: ObservableObject {
         guard !playbackStarted, !pendingPlayback.isEmpty else { return }
         playbackStarted = true
         for buffer in pendingPlayback {
-            playerNode.scheduleBuffer(buffer)
+            scheduleBufferForPlayback(buffer)
         }
+        sendPlaybackAck()
         pendingPlayback.removeAll(keepingCapacity: true)
         pendingPlaybackFrames = 0
+    }
+
+    private func scheduleBufferForPlayback(_ buffer: AVAudioPCMBuffer) {
+        playbackActive = true
+        playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) {
+            [weak self] _ in
+            Task { @MainActor in
+                self?.playbackActive = false
+            }
+        }
+    }
+
+    private func sendPlaybackAck() {
+        guard let task else { return }
+        task.send(.string("audio_ok")) { error in
+            if let error {
+                print("audio: playback ack failed: \(error.localizedDescription)")
+            }
+        }
     }
 }

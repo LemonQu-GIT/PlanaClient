@@ -6,7 +6,7 @@ import urllib.request
 
 from relay.audio_relay import decode_audio_bytes_to_pcm16
 
-# GPT-SoVITS api_v2 客户端：合成日语语音 -> 内存 WAV -> 解码成 24k s16 mono PCM。
+# GPT-SoVITS api_v2 客户端：合成日语语音 -> 内存 WAV -> 解码成 48k s16 stereo PCM。
 #
 # API 服务器由用户自行启动（本模块只做 HTTP 调用）。注意：v2pro_250612 版
 # api_v2.py 只接受 -c/-a/-p 三个参数（没有旧版的 -g/-s），Plana 权重由本模块
@@ -95,11 +95,11 @@ def _synthesize_sync(text: str) -> bytes:
 def _decode_wav_sync(wav_bytes: bytes) -> bytes:
     """API 返回的 WAV（通常 32k 单声道）解码成 SPEECH_SAMPLE_RATE s16 mono。"""
     container = io.BytesIO(wav_bytes)
-    return decode_audio_bytes_to_pcm16(container, SPEECH_SAMPLE_RATE)
+    return decode_audio_bytes_to_pcm16(container, SPEECH_SAMPLE_RATE, 2)
 
 
 async def synthesize_pcm(text: str) -> bytes | None:
-    """合成一段语音并解码成 PCM（24k s16 mono）。失败时打印原因并返回 None。"""
+    """合成一段语音并解码成 PCM（48k s16 stereo）。失败时打印原因并返回 None。"""
     try:
         wav_bytes = await asyncio.to_thread(_synthesize_sync, text)
         return await asyncio.to_thread(_decode_wav_sync, wav_bytes)

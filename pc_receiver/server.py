@@ -5,7 +5,7 @@ import websockets
 
 from ai_main import ai_main
 from relay import control_channel
-from relay.audio_relay import _handle_audio_phone
+from relay.audio_relay import _bgm_stream_task, _handle_audio_phone
 from relay.sensor_relay import _handle_sensor_producer, _handle_sensor_subscriber
 from relay.stats import _stats_task
 from relay.stream_relay import _handle_stream_producer, _handle_stream_subscriber
@@ -38,6 +38,7 @@ async def handle(websocket):
     elif path.endswith("/phone"):
         await _handle_sensor_producer(websocket)
     elif path.endswith("/audio"):
+        # await _bgm_stream_task(websocket)  # 先发一段测试音频，建立抖动缓冲
         await _handle_audio_phone(websocket)
     elif path.endswith("/control"):
         await control_channel._handle_control_client(websocket)

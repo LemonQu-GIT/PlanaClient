@@ -14,11 +14,14 @@ from websockets.exceptions import ConnectionClosed
 # 上行（iPhone 麦克风，16kHz）：PCM 攒进 ASR 缓冲（有界，超限丢最旧保证实时性），
 #   后台线程每攒够 PLANA_ASR_WINDOW 秒就用 openai-whisper 转写一次并打印到控制台；
 #   切段时在切点附近找最安静的 20ms 下刀，避免截断词语；按 no_speech_prob 过滤幻觉。
-# 下行（测试音频，24kHz）：手机音频接入后，把 PLANA_BGM_PATH 指定的文件解码成
-#   24kHz/16bit/单声道 PCM，绝对时钟定速 + 开头 600ms 突发，流式发给 iPhone 播放。
+# 下行（测试音频，48kHz）：手机音频接入后，把 PLANA_BGM_PATH 指定的文件解码成
+#   48kHz/16bit/双声道 PCM，整段发给 iPhone 播放。
 
 AUDIO_SAMPLE_RATE = int(os.environ.get("PLANA_AUDIO_SR", "16000"))
 AUDIO_PHONES = set()                                  # 在线的 iPhone 音频连接
+# websocket -> 当前整段音频确认 Future
+AUDIO_ACKS = {}
+AUDIO_ASR_MUTED = set()                               # 下行播放期间屏蔽回声上行
 AUDIO_STATS = {"up_bytes": 0, "down_bytes": 0, "t0": time.monotonic()}
 
 # --- Whisper 实时转写 ---
@@ -33,24 +36,25 @@ ASR_LOCK = threading.Lock()
 ASR_THREAD = {"started": False}
 
 # --- PC -> iPhone 测试音频 ---
-# 下行使用 48kHz/16bit/mono PCM = 768 kbps，保留 TTS 高频，局域网带宽可承受。
+# 下行使用 48kHz/16bit/stereo PCM = 1536 kbps，保留 TTS 高频和左右声道。
 # iPhone 端 AudioClient.playerFormat 与此对应，两端必须一致。
 BGM_SAMPLE_RATE = int(os.environ.get("PLANA_BGM_SR", "48000"))
 BGM_PATH = os.environ.get(
     "PLANA_BGM_PATH", r"C:\Users\lemon\Desktop\BGM\優しさの記憶.m4a")
-# path -> 48k mono s16 PCM bytes
+# path -> 48k stereo s16 PCM bytes
 BGM_PCM_CACHE = {}
 BGM_CHUNK_SEC = 0.2                                   # 200ms/块
-BGM_BURST_CHUNKS = 3                                  # 开头先突发 600ms，在手机端建立抖动缓冲
+BGM_BURST_CHUNKS = 3                                  # 兼容旧配置，整段发送模式不使用
 
 
-def _decode_av(source, sample_rate: int) -> bytes:
-    """用 PyAV 把音频源（文件路径或可读 buffer）解码重采样成 16bit 单声道 PCM。"""
+def _decode_av(source, sample_rate: int, channels: int = 1) -> bytes:
+    """用 PyAV 解码并重采样成 16bit PCM；上行默认单声道，下行可用双声道。"""
     import av
     container = av.open(source)
     try:
+        layout = "stereo" if channels == 2 else "mono"
         resampler = av.AudioResampler(
-            format="s16", layout="mono", rate=sample_rate)
+            format="s16", layout=layout, rate=sample_rate)
         chunks = []
         for frame in container.decode(audio=0):
             for out in resampler.resample(frame):
@@ -60,14 +64,14 @@ def _decode_av(source, sample_rate: int) -> bytes:
         container.close()
 
 
-def _decode_audio_to_pcm16(path: str, sample_rate: int) -> bytes:
-    """用 PyAV 把任意音频文件（m4a/mp3/wav...）解码成指定采样率的 16bit 单声道 PCM。"""
-    return _decode_av(path, sample_rate)
+def _decode_audio_to_pcm16(path: str, sample_rate: int, channels: int = 1) -> bytes:
+    """用 PyAV 把任意音频文件解码成指定采样率和声道数的 16bit PCM。"""
+    return _decode_av(path, sample_rate, channels)
 
 
-def decode_audio_bytes_to_pcm16(source, sample_rate: int) -> bytes:
-    """内存音频（wav/mp3 字节流或可读 buffer）-> 指定采样率的 16bit 单声道 PCM。"""
-    return _decode_av(source, sample_rate)
+def decode_audio_bytes_to_pcm16(source, sample_rate: int, channels: int = 1) -> bytes:
+    """内存音频 -> 指定采样率和声道数的 16bit PCM。"""
+    return _decode_av(source, sample_rate, channels)
 
 
 def _ensure_asr_thread() -> None:
@@ -166,47 +170,55 @@ def _rms(chunk: bytes) -> float:
 
 async def _pcm_stream_task(websocket, pcm: bytes, label: str,
                            volume_callback=None) -> bool:
-    """把一段 24k s16 mono PCM 按实时节奏发给一台手机。
+    """把一整段 PCM 作为一个 WebSocket binary message 发给一台手机。
 
-    节奏用绝对时钟推进（next_t += 0.2），而不是每轮固定 sleep(0.2)：
-    后者每轮的开销会累计漂移，实际速率永远略慢于实时，手机端缓冲越放越空，
-    表现为越听越卡。开头先不发 sleep 连发 600ms，在手机播放队列里预置抖动缓冲，
-    之后 WiFi 的几十毫秒抖动都被这份缓冲吸收，不会再出现空拍。
-
-    volume_callback: async callable(rms 0..1)，每发一块回调一次（驱动口型等）；
-    连接中途断开返回 False，完整发完返回 True。"""
-    chunk = int(BGM_SAMPLE_RATE * 2 * BGM_CHUNK_SEC)     # 200ms @ 24k s16 mono
-    duration = len(pcm) / 2 / BGM_SAMPLE_RATE
-    print(f"{label} streaming to phone: {duration:.1f}s, {BGM_SAMPLE_RATE} Hz")
+    手机完整收到并排入播放器后回 audio_ok。这样网络包边界不会再成为播放
+    边界，播放器也不会在下一段 PCM 到达前出现短暂断粮。
+    """
+    bytes_per_frame = 2 * 2  # s16 * stereo channels
+    duration = len(pcm) / bytes_per_frame / BGM_SAMPLE_RATE
+    print(f"{label} sending whole audio: {duration:.1f}s, {BGM_SAMPLE_RATE} Hz")
     loop = asyncio.get_running_loop()
-    next_t = loop.time()
-    sent_chunks = 0
-    for offset in range(0, len(pcm), chunk):
-        if websocket not in AUDIO_PHONES:
-            return False
-        piece = pcm[offset:offset + chunk]
-        try:
-            await websocket.send(piece)
-        except Exception:
-            return False
-        AUDIO_STATS["down_bytes"] += len(piece)
-        if volume_callback is not None:
+    if websocket not in AUDIO_PHONES:
+        return False
+    ack = loop.create_future()
+    AUDIO_ACKS[websocket] = ack
+    AUDIO_ASR_MUTED.add(websocket)
+    with ASR_LOCK:
+        ASR_BUFFER.clear()
+    try:
+        await websocket.send(pcm)
+        AUDIO_STATS["down_bytes"] += len(pcm)
+        await asyncio.wait_for(ack, timeout=max(5.0, duration + 2.0))
+    except Exception:
+        AUDIO_ASR_MUTED.discard(websocket)
+        return False
+    finally:
+        if AUDIO_ACKS.get(websocket) is ack:
+            AUDIO_ACKS.pop(websocket, None)
+
+    # 音频已在手机端排队后，再按音频时钟驱动口型，避免回调瞬间连发。
+    if volume_callback is not None:
+        chunk = int(BGM_SAMPLE_RATE * bytes_per_frame * BGM_CHUNK_SEC)
+        next_t = loop.time()
+        for offset in range(0, len(pcm), chunk):
             try:
-                await volume_callback(_rms(piece))
+                await volume_callback(_rms(pcm[offset:offset + chunk]))
             except Exception as error:
                 print(f"{label} volume callback error: {error}")
-        sent_chunks += 1
-        if sent_chunks > BGM_BURST_CHUNKS:
             next_t += BGM_CHUNK_SEC
             delay = next_t - loop.time()
             if delay > 0:
                 await asyncio.sleep(delay)
+    else:
+        await asyncio.sleep(duration)
+    AUDIO_ASR_MUTED.discard(websocket)
     return True
 
 
 async def stream_pcm_to_phones(pcm: bytes, label: str = "audio",
                                volume_callback=None) -> int:
-    """把一段 24k s16 mono PCM 推给当前所有在线手机（每台独立定时推流），
+    """把一段 48k s16 stereo PCM 整段推给当前所有在线手机，
     返回完整送达的连接数（0 = 手机音频未接入 /audio）。
     volume_callback 每块回调一次 RMS 音量（按连接各回调一次，通常只有一台手机）。"""
     tasks = [asyncio.create_task(_pcm_stream_task(ws, pcm, label, volume_callback))
@@ -222,7 +234,7 @@ async def _bgm_stream_task(websocket) -> None:
     try:
         if BGM_PATH not in BGM_PCM_CACHE:
             BGM_PCM_CACHE[BGM_PATH] = await asyncio.to_thread(
-                _decode_audio_to_pcm16, BGM_PATH, BGM_SAMPLE_RATE)
+                _decode_audio_to_pcm16, BGM_PATH, BGM_SAMPLE_RATE, 2)
         pcm = BGM_PCM_CACHE[BGM_PATH]
     except Exception as error:
         print(f"bgm decode failed ({BGM_PATH}): {error}")
@@ -242,7 +254,13 @@ async def _handle_audio_phone(websocket) -> None:
     # bgm_task = asyncio.create_task(_bgm_stream_task(websocket))
     try:
         async for message in websocket:
-            if isinstance(message, bytes) and message:
+            if isinstance(message, str) and message == "audio_ok":
+                ack = AUDIO_ACKS.get(websocket)
+                if ack is not None and not ack.done():
+                    ack.set_result(True)
+            elif isinstance(message, bytes) and message:
+                if websocket in AUDIO_ASR_MUTED:
+                    continue
                 with ASR_LOCK:
                     ASR_BUFFER.extend(message)
                     # 转写跟不上时丢最旧的，保证永远处理"现在"说的话而不是积压
@@ -255,4 +273,8 @@ async def _handle_audio_phone(websocket) -> None:
     finally:
         # bgm_task.cancel()
         AUDIO_PHONES.discard(websocket)
+        AUDIO_ASR_MUTED.discard(websocket)
+        ack = AUDIO_ACKS.pop(websocket, None)
+        if ack is not None and not ack.done():
+            ack.cancel()
         print("phone audio disconnected")
