@@ -23,8 +23,8 @@ SPEAK_INTERVAL_SEC = 15.0   # 每次问候的间隔
 LIP_SHAPE = "あ"            # 口型形态键（张嘴，expression_catalog.gd 中的真键）
 LIP_MAX = 0.6               # 口型强度上限
 LIP_GAIN = 4.0              # RMS -> 表情值的增益（语音块 RMS 通常 0.02~0.25）
-LIP_SMOOTH = 0.9            # 每块（200ms）向目标值趋近的比例，平滑口型
-LIP_RELEASE_SEC = 0.1       # 说完后台嘴的渐变时长
+LIP_SMOOTH = 1.0            # 每块（200ms）向目标值趋近的比例，平滑口型
+LIP_RELEASE_SEC = 0.0       # 说完后台嘴的渐变时长
 
 GREETINGS = [
     "おはようございます、先生！今日もよろしくお願いしますね。",
