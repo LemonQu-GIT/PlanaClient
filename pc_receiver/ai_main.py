@@ -1,14 +1,14 @@
 """AI 主逻辑循环入口（必须跑在 server 进程内，server.py 启动时自动拉起）。
 
 当前循环：每 10 秒随机挑一句日语问候 -> GPT-SoVITS api_v2 合成语音 ->
-按实时节奏推流到手机（/audio 下行，同 BGM 链路的 24k s16 mono PCM），
+把完整语音发送到手机（/audio 下行，48k s16 stereo PCM；手机收齐后一次播放），
 推流过程中按每块音频的 RMS 音量实时驱动 "あ" 口型（0~0.5，指数平滑），
 说完渐变回 0。
 
 GPT-SoVITS API 服务器由用户自行启动（推荐命令见 relay/tts_client.py 文件头）。
 
 之后接入真正的 AI：改写 ai_main() 的循环体即可，可用接口：
-    tts_client.synthesize_pcm(text)                     # 合成语音（24k s16 mono）
+    tts_client.synthesize_pcm(text)                     # 合成语音（48k s16 stereo）
     audio_relay.stream_pcm_to_phones(pcm, label, cb)    # 推流到手机（cb 收每块 RMS）
     control_channel.set_expression(shape, value, dur)   # 表情控制
     control_channel.on_message(handler)                 # 收 Godot 上报

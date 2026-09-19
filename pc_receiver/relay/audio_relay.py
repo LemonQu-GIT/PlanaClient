@@ -45,6 +45,7 @@ BGM_PATH = os.environ.get(
 BGM_PCM_CACHE = {}
 BGM_CHUNK_SEC = 0.2                                   # 200ms/块
 BGM_BURST_CHUNKS = 3                                  # 兼容旧配置，整段发送模式不使用
+AUDIO_MESSAGE_CHUNK_BYTES = 128 * 1024                # 网络分块，手机端收到后再整段播放
 
 
 def _decode_av(source, sample_rate: int, channels: int = 1) -> bytes:
@@ -170,7 +171,7 @@ def _rms(chunk: bytes) -> float:
 
 async def _pcm_stream_task(websocket, pcm: bytes, label: str,
                            volume_callback=None) -> bool:
-    """把一整段 PCM 作为一个 WebSocket binary message 发给一台手机。
+    """把一整段 PCM 分成小消息发给手机，手机收齐后作为一个 buffer 播放。
 
     手机完整收到并排入播放器后回 audio_ok。这样网络包边界不会再成为播放
     边界，播放器也不会在下一段 PCM 到达前出现短暂断粮。
@@ -187,9 +188,14 @@ async def _pcm_stream_task(websocket, pcm: bytes, label: str,
     with ASR_LOCK:
         ASR_BUFFER.clear()
     try:
-        await websocket.send(pcm)
+        await websocket.send(f"audio_begin:{len(pcm)}")
+        for offset in range(0, len(pcm), AUDIO_MESSAGE_CHUNK_BYTES):
+            await websocket.send(pcm[offset:offset + AUDIO_MESSAGE_CHUNK_BYTES])
         AUDIO_STATS["down_bytes"] += len(pcm)
         await asyncio.wait_for(ack, timeout=max(5.0, duration + 2.0))
+    except asyncio.CancelledError:
+        AUDIO_ASR_MUTED.discard(websocket)
+        return False
     except Exception:
         AUDIO_ASR_MUTED.discard(websocket)
         return False

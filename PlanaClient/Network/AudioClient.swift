@@ -20,6 +20,8 @@ final class AudioClient: ObservableObject {
     private var playbackStarted = false
     private var playbackStartTask: Task<Void, Never>?
     private var playbackActive = false
+    private var incomingAudio = Data()
+    private var incomingAudioExpectedBytes = 0
     private var engineRunning = false
     private var pendingSends = 0
 
@@ -135,6 +137,8 @@ final class AudioClient: ObservableObject {
         pendingPlaybackFrames = 0
         playbackStarted = false
         playbackActive = false
+        incomingAudio.removeAll(keepingCapacity: false)
+        incomingAudioExpectedBytes = 0
         engine.inputNode.removeTap(onBus: 0)
         playerNode.stop()
         engine.stop()
@@ -198,10 +202,37 @@ final class AudioClient: ObservableObject {
     private func receiveLoop(from task: URLSessionWebSocketTask) async throws {
         while self.task === task {
             let message = try await task.receive()
-            if case .data(let data) = message {
-                schedulePlayback(data)
+            switch message {
+            case .string(let text):
+                beginIncomingAudio(text)
+            case .data(let data):
+                receiveAudioChunk(data)
+            @unknown default:
+                break
             }
         }
+    }
+
+    private func beginIncomingAudio(_ text: String) {
+        let prefix = "audio_begin:"
+        guard text.hasPrefix(prefix),
+              let expected = Int(text.dropFirst(prefix.count)), expected > 0 else { return }
+        incomingAudio.removeAll(keepingCapacity: true)
+        incomingAudioExpectedBytes = expected
+        incomingAudio.reserveCapacity(expected)
+    }
+
+    private func receiveAudioChunk(_ data: Data) {
+        guard incomingAudioExpectedBytes > 0 else {
+            schedulePlayback(data)
+            return
+        }
+        incomingAudio.append(data)
+        guard incomingAudio.count >= incomingAudioExpectedBytes else { return }
+        let completeAudio = incomingAudio.prefix(incomingAudioExpectedBytes)
+        incomingAudio.removeAll(keepingCapacity: true)
+        incomingAudioExpectedBytes = 0
+        schedulePlayback(Data(completeAudio))
     }
 
     private func schedulePlayback(_ data: Data) {
