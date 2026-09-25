@@ -29,6 +29,19 @@ uniform vec3 env_light_color[8];      // 颜色 x 能量 已预乘
 uniform float env_light_range[8];
 uniform float env_light_softness = 0.6; // wrap 程度：越大朝向过渡越柔，背光侧也保留少量染色
 
+// 三渲二关键光（由摄像头亮斑检测 + 深度反投影得到的世界坐标点光源，见 key_light_detector.gd）：
+// 漫反射量化成明暗两阶（MMD 式卡通阴影），光源在模型背后时边缘叠加菲涅尔轮廓光（逆光光边）。
+// key_light_count = 0 时退化为原 unshaded 平光观感。
+uniform int key_light_count = 0;
+uniform vec3 key_light_pos[8];
+uniform vec3 key_light_color[8];      // 颜色 x 能量 已预乘
+uniform float key_light_range[8];
+uniform vec3 shadow_color : source_color = vec3(0.50, 0.48, 0.58); // 暗部底色（微偏蓝的灰，动画常用）
+uniform float shadow_threshold = 0.15;  // NdotL 明暗分界位置
+uniform float rim_threshold = 0.55;     // 轮廓光硬边阈值（fresnel x 背光 超过即出光边）
+uniform float rim_power = 3.0;          // 菲涅尔指数，越大光边越窄
+uniform float rim_strength = 1.2;       // 轮廓光强度
+
 uniform sampler2D depth_tex : filter_linear, repeat_disable;
 uniform int depth_uv_rotation = 0;
 uniform vec2 depth_uv_scale = vec2(1.0, 1.0);
@@ -97,22 +110,54 @@ void fragment() {
 	}
 	vec3 base = albedo_color.rgb * texture(albedo_tex, UV).rgb;
 	vec3 lit = base * ambient_tint;
-	if (env_light_count > 0) {
+	if (key_light_count > 0 || env_light_count > 0) {
 		vec3 wnormal = normalize((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).xyz);
-		vec3 bounce = vec3(0.0);
-		for (int i = 0; i < env_light_count; i++) {
-			vec3 to_light = env_light_pos[i] - v_world_pos;
-			float dist = length(to_light);
-			to_light /= max(dist, 0.0001);
-			// 距离衰减与 Godot OmniLight 一致：(1 - d/range)^2，范围外无贡献
-			float atten = clamp(1.0 - dist / max(env_light_range[i], 0.01), 0.0, 1.0);
-			atten *= atten;
-			// 软包裹漫射：不投影，仅按朝向给侧面渐变染色，背光侧也保留少量影响
-			float ndl = dot(wnormal, to_light);
-			float wrap = clamp((ndl + env_light_softness) / (1.0 + env_light_softness), 0.0, 1.0);
-			bounce += env_light_color[i] * (wrap * atten);
+		if (key_light_count > 0) {
+			// 三渲二：暗部 = 基础色 x 暗部色；亮部 = 硬边两阶量化漫反射；背光侧加硬边轮廓光。
+			// 色阶边界用 fwidth 做单像素抗锯齿，既保留 MMD 式锐利分界又不出锯齿。
+			vec3 view_dir = normalize((INV_VIEW_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz - v_world_pos);
+			float ndv = clamp(dot(wnormal, view_dir), 0.0, 1.0);
+			float fresnel = pow(1.0 - ndv, rim_power);
+			vec3 shade = lit * shadow_color;
+			vec3 direct = vec3(0.0);
+			vec3 rim = vec3(0.0);
+			for (int i = 0; i < key_light_count; i++) {
+				vec3 to_light = key_light_pos[i] - v_world_pos;
+				float dist = length(to_light);
+				to_light /= max(dist, 0.0001);
+				// 线性距离衰减：只整体调光强，不像平方衰减那样把色阶洗成平滑渐变
+				float atten = clamp(1.0 - dist / max(key_light_range[i], 0.01), 0.0, 1.0);
+				float ndl = dot(wnormal, to_light);
+				// 硬边两阶卡通漫反射（MMD 阴影边界），fwidth 抗锯齿
+				float aa = fwidth(ndl) + 0.003;
+				float band = smoothstep(shadow_threshold - aa, shadow_threshold + aa, ndl);
+				direct += key_light_color[i] * (band * atten);
+				// 硬边逆光轮廓光：光源在背后（ndl→0/负）且表面转向视线边缘时整条亮起，
+				// 即模型挡住光源时边缘的一圈光边；光在正前方时 back≈0，亮面不出光边
+				float back = clamp(1.0 - ndl, 0.0, 1.0);
+				float rim_raw = fresnel * back;
+				float raa = fwidth(rim_raw) + 0.01;
+				float rim_band = smoothstep(rim_threshold - raa, rim_threshold + raa, rim_raw);
+				rim += key_light_color[i] * (rim_band * atten);
+			}
+			lit = shade + base * direct + rim * rim_strength;
 		}
-		lit += base * bounce;
+		if (env_light_count > 0) {
+			vec3 bounce = vec3(0.0);
+			for (int i = 0; i < env_light_count; i++) {
+				vec3 to_light = env_light_pos[i] - v_world_pos;
+				float dist = length(to_light);
+				to_light /= max(dist, 0.0001);
+				// 距离衰减与 Godot OmniLight 一致：(1 - d/range)^2，范围外无贡献
+				float atten = clamp(1.0 - dist / max(env_light_range[i], 0.01), 0.0, 1.0);
+				atten *= atten;
+				// 软包裹漫射：不投影，仅按朝向给侧面渐变染色，背光侧也保留少量影响
+				float ndl = dot(wnormal, to_light);
+				float wrap = clamp((ndl + env_light_softness) / (1.0 + env_light_softness), 0.0, 1.0);
+				bounce += env_light_color[i] * (wrap * atten);
+			}
+			lit += base * bounce;
+		}
 	}
 	if (use_emission) {
 		lit += emission_color.rgb * emission_energy;
@@ -159,6 +204,64 @@ uniform float blur_strength = 5.0;
 uniform float max_blur_px = 20.0;
 uniform float near_sharp_margin = 0.5;
 uniform vec2 blur_texel = vec2(0.00104166667, 0.00078125);
+
+// ---- 模型投影阴影：把「骨骼胶囊」在关键光下的剪影投到带深度的真实场景上 ----
+// 每个背景像素按深度重建世界坐标，与「最强关键光 → 该点」线段做胶囊求交，
+// 命中即把该像素向 shadow_tint 压暗。胶囊每帧由 cast_shadow_controller.gd 从
+// 骨架解析（跟随蒙皮/动作），阴影因此贴合真实地板/墙面起伏（深度自适应）。
+uniform int shadow_cap_count = 0;
+uniform vec3 shadow_cap_a[20];
+uniform vec3 shadow_cap_b[20];
+uniform float shadow_cap_r[20];
+uniform vec3 shadow_light_pos = vec3(0.0);
+uniform float shadow_strength = 0.0;                 // 0 = 关闭
+uniform vec3 shadow_tint : source_color = vec3(0.45, 0.45, 0.55);
+uniform vec3 shadow_cam_pos = vec3(0.0);             // 虚拟相机世界坐标与基向量
+uniform vec3 shadow_cam_right = vec3(1.0, 0.0, 0.0);
+uniform vec3 shadow_cam_up = vec3(0.0, 1.0, 0.0);
+uniform vec3 shadow_cam_back = vec3(0.0, 0.0, 1.0);
+uniform vec2 shadow_cam_tan = vec2(1.0);             // (tan(fov/2)*aspect, tan(fov/2))
+uniform vec2 shadow_depth_uv_scale = vec2(1.0, 1.0);
+
+// 线段-线段最近距离（Ericson 5.1.9 的简化版，两端裁剪到线段内）：
+// 「光源 → 背景点」线段 vs 骨骼胶囊轴线，距离 < 半径即在阴影里
+float capsule_shadow_occlusion(vec3 light_pos, vec3 point) {
+	float occ = 0.0;
+	vec3 d1 = point - light_pos;
+	float a = dot(d1, d1);
+	for (int i = 0; i < shadow_cap_count; i++) {
+		vec3 A = shadow_cap_a[i];
+		vec3 d2 = shadow_cap_b[i] - A;
+		vec3 r = light_pos - A;
+		float e = dot(d2, d2);
+		if (e <= 0.000001) {
+			continue;
+		}
+		float b = dot(d1, d2);
+		float f = dot(d2, r);
+		float cc = dot(d1, r);
+		float denom = a * e - b * b;
+		float s = 0.0;
+		if (denom > 0.000001) {
+			s = clamp((b * f - cc * e) / denom, 0.0, 1.0);
+		}
+		float t = (b * s + f) / e;
+		if (t < 0.0) {
+			t = 0.0;
+			s = clamp(-cc / a, 0.0, 1.0);
+		} else if (t > 1.0) {
+			t = 1.0;
+			s = clamp((b - cc) / a, 0.0, 1.0);
+		}
+		vec3 c1 = light_pos + d1 * s;
+		vec3 c2 = A + d2 * t;
+		float dist = length(c1 - c2);
+		float radius = shadow_cap_r[i];
+		// 窄半影：半径内全影，0.9r ~ 1.5r 平滑过渡出去
+		occ = max(occ, 1.0 - smoothstep(radius * 0.9, radius * 1.5, dist));
+	}
+	return occ;
+}
 
 vec2 rotate_depth_uv(vec2 uv, int rot) {
 	if (rot == 1) { return vec2(uv.y, 1.0 - uv.x); }
@@ -225,6 +328,21 @@ void fragment() {
 			acc += texture(TEXTURE, UV + off).rgb;
 		}
 		result = acc / 17.0;
+	}
+	// 模型投影阴影：背景像素按深度重建世界点，测试「最强关键光 → 该点」是否被骨骼胶囊挡住。
+	// 深度图相对屏幕的旋转/中心缩放换算与遮挡着色器一致（DepthData.transform_uv）。
+	if (shadow_strength > 0.001 && shadow_cap_count > 0) {
+		vec2 sduv = rotate_depth_uv(UV, depth_uv_rotation);
+		sduv = (sduv - vec2(0.5)) * shadow_depth_uv_scale + vec2(0.5);
+		float zd = sample_scene_depth(sduv);
+		if (zd > 0.05 && zd < 10.0) {
+			// z 深度（沿光轴）重建视图坐标：pv = (ndc * tan * z, -z)
+			vec2 ndc = vec2(UV.x * 2.0 - 1.0, 1.0 - UV.y * 2.0);
+			vec3 pv = vec3(ndc * shadow_cam_tan * zd, -zd);
+			vec3 wp = shadow_cam_pos + shadow_cam_right * pv.x + shadow_cam_up * pv.y + shadow_cam_back * pv.z;
+			float occ = capsule_shadow_occlusion(shadow_light_pos, wp);
+			result *= mix(vec3(1.0), shadow_tint, occ * shadow_strength);
+		}
 	}
 	COLOR = vec4(result, base.a);
 }

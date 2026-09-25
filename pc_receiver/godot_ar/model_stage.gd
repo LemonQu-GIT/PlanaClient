@@ -209,3 +209,12 @@ func _update_ground_shadow() -> void:
 		model_position.x,
 		model_position.y - MODEL_GROUND_OFFSET + SHADOW_Y_OFFSET,
 		model_position.z)
+
+
+# 调整地面软阴影贴片的强度（真实投影阴影激活时外部调低它，避免双重阴影）
+func set_ground_shadow_opacity(value: float) -> void:
+	if _ground_shadow == null:
+		return
+	var mat := _ground_shadow.mesh.material as ShaderMaterial
+	if mat != null:
+		mat.set_shader_parameter("opacity", value)

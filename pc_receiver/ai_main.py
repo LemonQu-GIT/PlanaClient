@@ -24,7 +24,7 @@ import random
 from relay import ardy_motion, audio_relay, control_channel, tts_client
 
 SPEAK_INTERVAL_SEC = 15.0   # 每次问候的间隔
-SPEAK_LOOP_ENABLED = False   # 诊断结束，恢复问候循环
+SPEAK_LOOP_ENABLED = True   # 诊断结束，恢复问候循环
 LIP_SHAPE = "あ"            # 口型形态键（张嘴，expression_catalog.gd 中的真键）
 LIP_MAX = 0.7               # 口型强度上限
 LIP_GAIN = 4.0              # RMS -> 表情值的增益（语音块 RMS 通常 0.02~0.25）

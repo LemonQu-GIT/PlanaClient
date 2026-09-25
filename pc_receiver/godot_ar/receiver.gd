@@ -29,6 +29,8 @@ const ArdyMotionClientScript := preload("res://ardy_motion_client.gd")
 const OcclusionManagerScript := preload("res://occlusion_manager.gd")
 const DofControllerScript := preload("res://dof_controller.gd")
 const AmbientLightEstimatorScript := preload("res://ambient_light_estimator.gd")
+const KeyLightDetectorScript := preload("res://key_light_detector.gd")
+const CastShadowControllerScript := preload("res://cast_shadow_controller.gd")
 
 const DEFAULT_FOV_DEGREES := 60.0
 
@@ -72,6 +74,8 @@ var pose_tracker := PoseTrackerScript.new()
 var model_stage := ModelStageScript.new()
 var occlusion: OcclusionManagerScript
 var ambient_estimator  # 环境溢色估计（ambient_light_estimator.gd）
+var key_light_detector  # 三渲二关键光源检测（key_light_detector.gd）
+var cast_shadow  # 模型投影阴影（cast_shadow_controller.gd）
 var dof: DofControllerScript
 
 # UI 与渲染节点
@@ -183,9 +187,8 @@ func _build_preview() -> void:
 	virtual_camera.fov = DEFAULT_FOV_DEGREES
 	virtual_camera.near = 0.01
 	virtual_camera.far = 50.0
-	var light := DirectionalLight3D.new()
-	light.rotation = Vector3(-0.8, 0.5, 0.0)
-	world_root.add_child(light)
+	# 三渲二光照由摄像头亮斑检测得到的关键光驱动（见 key_light_detector.gd），
+	# 不再使用场景 DirectionalLight3D（自定义着色器材质本来就不读场景灯光）
 	model_stage.setup(world_root)
 	model_stage.load_scene()
 	if model_stage.last_error != "":
@@ -205,9 +208,20 @@ func _build_preview() -> void:
 	ambient_estimator.setup(depth_data, virtual_camera, preview_viewport)
 	ambient_estimator.lights_updated.connect(occlusion.set_env_lights)
 
+	# 三渲二关键光：从摄像头画面检测很亮的区域（灯/窗户/屏幕），深度反投影出世界坐标
+	# 并跨帧记忆位置，驱动模型的两阶卡通明暗与逆光轮廓光（模型挡住光源时的光边）。
+	key_light_detector = KeyLightDetectorScript.new()
+	key_light_detector.setup(depth_data, virtual_camera, preview_viewport)
+	key_light_detector.lights_updated.connect(occlusion.set_key_lights)
+
 	if occlusion.depth_texture != null:
 		dof.set_depth_texture(occlusion.depth_texture)
 	dof.set_skeleton(model_stage.skeleton)
+
+	# 模型投影阴影：把骨骼胶囊在最强关键光下的剪影投到带深度的摄像头背景上
+	# （复用背景景深材质，逐帧解析骨架 → 胶囊 → 着色器 uniform）
+	cast_shadow = CastShadowControllerScript.new()
+	cast_shadow.build(dof.material, virtual_camera, model_stage.skeleton, preview_viewport, DepthDataScript.DEPTH_UV_SCALE)
 	_setup_character_controller()
 	_setup_motion_client()
 	_setup_cloth()
@@ -291,6 +305,13 @@ func _process(delta: float) -> void:
 	if ambient_estimator != null:
 		ambient_estimator.source_image = latest_image
 		ambient_estimator.update(delta)
+	if key_light_detector != null:
+		key_light_detector.source_image = latest_image
+		key_light_detector.update(delta)
+	if cast_shadow != null:
+		cast_shadow.update(delta, occlusion.key_lights)
+		# 真实投影阴影激活时调暗地面假阴影贴片，避免双重阴影
+		model_stage.set_ground_shadow_opacity(0.18 * (1.0 - 0.8 * cast_shadow.strength))
 	sensor_client.poll()
 	control_client.poll(delta)
 	if not pose_tracker.has_pose:

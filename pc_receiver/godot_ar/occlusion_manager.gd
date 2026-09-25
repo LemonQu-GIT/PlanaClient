@@ -21,6 +21,15 @@ const MAX_ENV_LIGHTS := 8
 var ambient_tint := Color(1.0, 1.0, 1.0)
 var env_lights: Array = []   # 每项 {"pos": Vector3, "color": Color, "energy": float, "range": float}
 
+# 三渲二关键光配置（key_light_detector.gd 从摄像头亮斑 + 深度反投影得到）
+const MAX_KEY_LIGHTS := 8
+const TOON_SHADOW_COLOR := Color(0.50, 0.48, 0.58)  # 暗部底色（微偏蓝的灰，压暗拉开色阶对比）
+const TOON_SHADOW_THRESHOLD := 0.15                 # NdotL 明暗硬分界
+const TOON_RIM_THRESHOLD := 0.55                    # 轮廓光硬边阈值（调低光边更宽更频繁）
+const TOON_RIM_POWER := 3.0                         # 菲涅尔指数，越大光边越窄
+const TOON_RIM_STRENGTH := 1.2                      # 轮廓光强度
+var key_lights: Array = []   # 每项 {"pos": Vector3, "color": Color, "energy": float, "range": float}
+
 var _shader_back: Shader
 var _shader_double: Shader
 var _white_texture: ImageTexture
@@ -92,6 +101,8 @@ func make_material(src: StandardMaterial3D, force_double_sided := false) -> Shad
 		1.0 / _depth.height if _depth.height > 0 else 0.0))
 	_apply_ambient(mat)
 	_apply_env_lights_to(mat)
+	_apply_toon(mat)
+	_apply_key_lights_to(mat)
 	occlusion_materials.append(mat)
 	return mat
 
@@ -108,6 +119,46 @@ func set_env_lights(lights: Array) -> void:
 	env_lights = lights.slice(0, MAX_ENV_LIGHTS)
 	for m in occlusion_materials:
 		_apply_env_lights_to(m as ShaderMaterial)
+
+
+# 设置三渲二关键光源，覆盖式更新（传空数组即退回平光观感）
+func set_key_lights(lights: Array) -> void:
+	key_lights = lights.slice(0, MAX_KEY_LIGHTS)
+	for m in occlusion_materials:
+		_apply_key_lights_to(m as ShaderMaterial)
+
+
+func _apply_toon(mat: ShaderMaterial) -> void:
+	if mat == null:
+		return
+	mat.set_shader_parameter("shadow_color", Vector3(TOON_SHADOW_COLOR.r, TOON_SHADOW_COLOR.g, TOON_SHADOW_COLOR.b))
+	mat.set_shader_parameter("shadow_threshold", TOON_SHADOW_THRESHOLD)
+	mat.set_shader_parameter("rim_threshold", TOON_RIM_THRESHOLD)
+	mat.set_shader_parameter("rim_power", TOON_RIM_POWER)
+	mat.set_shader_parameter("rim_strength", TOON_RIM_STRENGTH)
+
+
+func _apply_key_lights_to(mat: ShaderMaterial) -> void:
+	if mat == null:
+		return
+	var count := mini(key_lights.size(), MAX_KEY_LIGHTS)
+	var positions := PackedVector3Array()
+	var colors := PackedVector3Array()
+	var ranges := PackedFloat32Array()
+	positions.resize(count)
+	colors.resize(count)
+	ranges.resize(count)
+	for i in count:
+		var entry: Dictionary = key_lights[i]
+		positions[i] = entry.get("pos", Vector3.ZERO)
+		var color: Color = entry.get("color", Color.WHITE)
+		var energy := float(entry.get("energy", 1.0))
+		colors[i] = Vector3(color.r * energy, color.g * energy, color.b * energy)
+		ranges[i] = float(entry.get("range", 3.0))
+	mat.set_shader_parameter("key_light_count", count)
+	mat.set_shader_parameter("key_light_pos", positions)
+	mat.set_shader_parameter("key_light_color", colors)
+	mat.set_shader_parameter("key_light_range", ranges)
 
 
 func _apply_ambient(mat: ShaderMaterial) -> void:
