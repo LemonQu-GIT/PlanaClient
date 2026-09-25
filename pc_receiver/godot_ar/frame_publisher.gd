@@ -5,7 +5,7 @@ extends RefCounted
 # 通过 WebSocket 推给统一中继服务器（server.py）的 /publish，再由 iPhone 订阅显示。
 
 const RETURN_WS_URL := "ws://127.0.0.1:8765/publish"
-const RETURN_JPEG_QUALITY := 0.5
+const RETURN_JPEG_QUALITY := 0.9
 const RETURN_CAPTURE_MS := 33  # 目标约 30fps
 # 回传画面长边上限：stretch=canvas_items 时渲染分辨率=窗口物理分辨率，
 # 窗口最大化（如 4K）会让 get_image() 直接抓回 4K 帧并把单帧 JPEG 推到 1~2MB，

@@ -6,6 +6,9 @@
 说完渐变回 0。
 
 GPT-SoVITS API 服务器由用户自行启动（推荐命令见 relay/tts_client.py 文件头）。
+ARDY 动作模型不在本进程加载：另开终端跑 `python ardy_api_server.py`
+（HTTP API + 自回归生成，经 /control 总线推帧给 Godot；本进程经
+relay/ardy_motion.py 的 HTTP 薄客户端控制它，服务没开时只打一条警告）。
 
 之后接入真正的 AI：改写 ai_main() 的循环体即可，可用接口：
     tts_client.synthesize_pcm(text)                     # 合成语音（48k s16 stereo）
@@ -13,16 +16,17 @@ GPT-SoVITS API 服务器由用户自行启动（推荐命令见 relay/tts_client
     control_channel.set_expression(shape, value, dur)   # 表情控制
     control_channel.on_message(handler)                 # 收 Godot 上报
     control_channel.set_expression_threadsafe(...)      # 从线程驱动
+    ardy_motion.start() / set_prompt(...) / stop()      # ARDY 动作流（转发给 ardy_api_server.py）
 """
 import asyncio
 import random
 
-from relay import audio_relay, control_channel, tts_client
+from relay import ardy_motion, audio_relay, control_channel, tts_client
 
 SPEAK_INTERVAL_SEC = 15.0   # 每次问候的间隔
-SPEAK_LOOP_ENABLED = True   # 诊断结束，恢复问候循环
+SPEAK_LOOP_ENABLED = False   # 诊断结束，恢复问候循环
 LIP_SHAPE = "あ"            # 口型形态键（张嘴，expression_catalog.gd 中的真键）
-LIP_MAX = 0.6               # 口型强度上限
+LIP_MAX = 0.7               # 口型强度上限
 LIP_GAIN = 4.0              # RMS -> 表情值的增益（语音块 RMS 通常 0.02~0.25）
 LIP_SMOOTH = 1.0            # 每块（200ms）向目标值趋近的比例，平滑口型
 LIP_RELEASE_SEC = 0.0       # 说完后台嘴的渐变时长
@@ -58,7 +62,7 @@ def _make_mouth_driver():
 
 
 async def _speak_once() -> None:
-    """一个周期：随机问候 -> TTS 合成 -> 推流到手机 + 口型驱动。"""
+    """一个周期：随机问候 -> TTS 合成 -> 推流到手机 + 口型驱动 + 动作切换。"""
     text = random.choice(GREETINGS)
     print(f"ai_main: speaking: {text}")
     drive, rest = _make_mouth_driver()
@@ -67,19 +71,21 @@ async def _speak_once() -> None:
         print(
             "ai_main: TTS failed (GPT-SoVITS API started? see relay/tts_client.py header)")
         return
+    # 说话期间动作切到"边说边打手势"，说完回 idle（ardy_motion 内部自然过渡）
+    await ardy_motion.set_prompt(ardy_motion.TALK_PROMPT)
     sent = await audio_relay.stream_pcm_to_phones(pcm, "tts", drive)
     await rest()
+    await ardy_motion.set_prompt(ardy_motion.IDLE_PROMPT)
     if not sent:
         print("ai_main: phone audio not on /audio, speech not delivered")
 
 
 async def ai_main() -> None:
-    """AI 主循环入口（当前：每 10s 随机日语问候 + 口型）。"""
+    """AI 主循环入口（当前：每 10s 随机日语问候 + 口型 + ARDY 实时动作流）。"""
+    ardy_motion.start()   # 转发给 ardy_api_server.py（独立进程）；Godot 接入 /control 后自动推帧
     if not SPEAK_LOOP_ENABLED:
-        print("ai_main: greeting loop disabled (diagnostic mode)")
+        print("ai_main: greeting loop disabled (diagnostic mode), motion streaming only")
         return
-    print(f"ai_main: speech loop started (every {SPEAK_INTERVAL_SEC:.0f}s, "
-          f"lip '{LIP_SHAPE}' 0~{LIP_MAX})")
     while True:
         await asyncio.sleep(SPEAK_INTERVAL_SEC)
         try:

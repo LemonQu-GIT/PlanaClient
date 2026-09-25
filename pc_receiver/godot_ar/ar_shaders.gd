@@ -3,11 +3,13 @@ extends RefCounted
 
 # 集中存放所有内嵌着色器源码，供遮挡 / 阴影 / 景深模块引用。
 
-# 模型深度遮挡着色器：模型片元与场景深度比较，被场景挡住时 discard。
-# 含背面剔除版（默认）与双面版（把 render_mode 替换后使用）。
+# 模型深度遮挡着色器：模型片元与场景深度比较，算出连续遮挡系数 occ（0→1）；
+# 完全遮挡 discard，羽化带内用 ALPHA 真透明度把模型平滑融进背后的摄像头画面
+# （旧版逐像素随机抖动的「沙点」软边已移除）。含背面剔除版（默认）与双面版
+# （把 render_mode 替换后使用）。
 const OCCLUSION_SHADER_SRC := """
 shader_type spatial;
-render_mode unshaded;
+render_mode unshaded, blend_mix, depth_draw_always;
 
 uniform vec4 albedo_color : source_color = vec4(1.0);
 uniform sampler2D albedo_tex : source_color, filter_linear, repeat_disable;
@@ -76,23 +78,20 @@ float sample_scene_depth(vec2 duv) {
 	return texture(depth_tex, duv).r;
 }
 
-float hash12(vec2 p) {
-	vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-	p3 += dot(p3, p3.yzx + 33.33);
-	return fract((p3.x + p3.y) * p3.z);
-}
-
 void fragment() {
+	float occ = 0.0; // 遮挡系数：0 完全可见 → 1 完全被场景挡住
 	if (occlusion_enabled) {
 		vec2 duv = rotate_depth_uv(SCREEN_UV, depth_uv_rotation);
 		duv = (duv - vec2(0.5)) * depth_uv_scale + vec2(0.5);
 		float scene_depth = sample_scene_depth(duv);
 		float diff = v_view_depth - scene_depth - occlusion_bias;
 		if (scene_depth > 0.01 && diff > 0.0) {
-			if (occlusion_feather <= 0.0 || diff >= occlusion_feather) {
-				discard;
-			} else if (hash12(FRAGCOORD.xy) < diff / occlusion_feather) {
-				discard;
+			// 真透明度羽化：羽化带内 occ 由 smoothstep 从 0 平滑升到 1，模型经
+			// ALPHA 混合平滑融进背后合成好的摄像头画面；feather=0 时 occ=1，
+			// 保持与旧版一致的硬边 discard。
+			occ = (occlusion_feather > 0.0) ? smoothstep(0.0, occlusion_feather, diff) : 1.0;
+			if (occ >= 1.0) {
+				discard; // 完全遮挡直接丢弃，省掉透明混合
 			}
 		}
 	}
@@ -119,6 +118,7 @@ void fragment() {
 		lit += emission_color.rgb * emission_energy;
 	}
 	ALBEDO = lit * brightness;
+	ALPHA = 1.0 - occ; // 羽化带内的真透明度；occ=0 时恒为 1，观感与不透明一致
 }
 """
 

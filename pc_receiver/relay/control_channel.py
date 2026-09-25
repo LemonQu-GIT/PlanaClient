@@ -74,6 +74,7 @@ async def _handle_control_client(websocket) -> None:
     """控制通道端点（/control）：Godot 或手动测试客户端。"""
     print("control client connected")
     CONTROL_CLIENTS.add(websocket)
+    await _broadcast_presence()
     try:
         async for message in websocket:
             if isinstance(message, str):
@@ -83,6 +84,17 @@ async def _handle_control_client(websocket) -> None:
     finally:
         CONTROL_CLIENTS.discard(websocket)
         print(f"control client disconnected (total={len(CONTROL_CLIENTS)})")
+        await _broadcast_presence()
+
+
+async def _broadcast_presence() -> None:
+    """客户端接入/断开时广播在线数量（含刚变化的那个连接自身）。
+
+    供 ardy_api_server.py 这类外部进程判断总线上是否有 Godot 在线，
+    没有 Godot 时暂停动作生成省 GPU。Godot 端无需处理该消息。
+    """
+    if CONTROL_CLIENTS:
+        await send_command({"type": "control_presence", "clients": len(CONTROL_CLIENTS)})
 
 
 def _dispatch_control_message(message: str, sender) -> None:

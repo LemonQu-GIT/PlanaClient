@@ -25,6 +25,7 @@ const FramePublisherScript := preload("res://frame_publisher.gd")
 const DepthDataScript := preload("res://depth_data.gd")
 const PoseTrackerScript := preload("res://pose_tracker.gd")
 const ModelStageScript := preload("res://model_stage.gd")
+const ArdyMotionClientScript := preload("res://ardy_motion_client.gd")
 const OcclusionManagerScript := preload("res://occlusion_manager.gd")
 const DofControllerScript := preload("res://dof_controller.gd")
 const AmbientLightEstimatorScript := preload("res://ambient_light_estimator.gd")
@@ -89,6 +90,7 @@ var hand_overlay: Control
 
 # 角色动画 / 物理模拟
 var character_controller  # 角色控制器（character_controller.gd 的实例）
+var motion_client  # ARDY 实时动作流客户端（ardy_motion_client.gd，Python 经 /control 推帧）
 var cloth_simulators: Array = []  # 仍使用布料模拟的对象
 var spring_simulator  # 头发/大衣/配饰共享的弹簧骨模拟器
 
@@ -207,6 +209,7 @@ func _build_preview() -> void:
 		dof.set_depth_texture(occlusion.depth_texture)
 	dof.set_skeleton(model_stage.skeleton)
 	_setup_character_controller()
+	_setup_motion_client()
 	_setup_cloth()
 	_setup_spring_bones()
 	_update_editor_camera()
@@ -228,6 +231,15 @@ func _setup_character_controller() -> void:
 	character_controller.name = "CharacterController"
 	world_root.add_child(character_controller)
 	character_controller.setup(model_stage.skeleton, virtual_camera)
+
+
+func _setup_motion_client() -> void:
+	# ARDY 实时动作：Python 端（relay/ardy_motion.py）经 /control 推帧，本端
+	# 缓冲/插值/重定向后驱动 DEF 骨；无帧或停流时自动交回头部给 look_at。
+	if model_stage.skeleton == null:
+		return
+	motion_client = ArdyMotionClientScript.new()
+	motion_client.setup(model_stage.skeleton, model_stage)
 
 
 func _setup_cloth() -> void:
@@ -295,6 +307,11 @@ func _process(delta: float) -> void:
 
 func _physics_process(delta: float) -> void:
 	hand_client.sync_colliders(cloth_simulators, spring_simulator)
+	# ARDY 动作流：先写身体骨骼；动作接管头颈期间停用 look_at（眼球/眨眼/表情不受影响）
+	if motion_client != null:
+		motion_client.process_motion(delta)
+		if character_controller != null:
+			character_controller.look_enabled = not motion_client.active
 	if character_controller != null:
 		character_controller.process_character(delta)
 	if spring_simulator != null:
@@ -473,6 +490,15 @@ func _on_control_command(message: Dictionary) -> void:
 				"shape": shape,
 				"targets": targets,
 			})
+		"set_motion_frames":
+			# ARDY 动作帧（ardy_api_server.py 每个自回归窗一批，经 /control 转发）
+			if motion_client != null:
+				motion_client.on_frames(message)
+		"motion_stop":
+			if motion_client != null:
+				motion_client.on_stop()
+		"control_presence":
+			pass   # 中继广播的 /control 在线数量（ardy 动作服务用来判断 Godot 是否在线），无需处理
 		_:
 			print("receiver: 未知控制命令 type=%s" % str(message.get("type", "")))
 

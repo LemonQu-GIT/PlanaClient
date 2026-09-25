@@ -5,7 +5,7 @@ extends RefCounted
 # 深度纹理（遮挡材质与背景景深共用）。
 
 const OCCLUSION_BIAS := 0.05           # 遮挡判定深度容差（米），模型比场景近于该差值时视为被遮挡
-const OCCLUSION_FEATHER := 0.03        # 遮挡羽化带宽度（米），0 为硬边（原逻辑）；>0 在边界用抖动做软边
+const OCCLUSION_FEATHER := 0.01        # 遮挡羽化带宽度（米），0 为硬边；>0 边界用 ALPHA 真透明度平滑过渡
 const DEPTH_SMOOTH_RADIUS := 1         # 遮挡深度平滑半径（0=关闭；1=3x3；2=5x5），在 GPU 着色器内做邻域均值，无 CPU 开销
 const MODEL_BRIGHTNESS := 0.9          # 模型亮度系数（<1 变暗，1 为原始亮度）
 
@@ -49,8 +49,8 @@ func prepare(scene_root: Node) -> void:
 	# 双面渲染版本
 	_shader_double = Shader.new()
 	_shader_double.code = ARShadersLib.OCCLUSION_SHADER_SRC.replace(
-		"render_mode unshaded;",
-		"render_mode unshaded, cull_disabled;")
+		"render_mode unshaded, blend_mix, depth_draw_always;",
+		"render_mode unshaded, blend_mix, depth_draw_always, cull_disabled;")
 	patch_materials(scene_root)
 	materials_patched = true
 

@@ -22,7 +22,12 @@ var model_rotation := Vector3.ZERO
 var model_footprint := Vector2(0.6, 0.6)  # 模型原始包围盒在 XZ 平面的尺寸（米）
 var last_error := ""
 
+# ARDY 动作根位移（角色局部空间、世界米）。作用于 _motion_anchor 节点整体平移模型，
+# 与 model_position（用户拖拽/贴地摆放）相加互不冲突；朝向随 model_rotation 旋转。
+var motion_offset := Vector3.ZERO
+
 var _world_root: Node3D
+var _motion_anchor: Node3D
 var _ground_shadow: MeshInstance3D
 var _halo_object: MeshInstance3D
 var _halo_base_position := Vector3.ZERO
@@ -44,7 +49,10 @@ func load_scene() -> Node3D:
 		last_error = "failed to load %s" % SCENE_PATH
 		return null
 	imported_scene = packed_scene.instantiate()
-	_world_root.add_child(imported_scene)
+	_motion_anchor = Node3D.new()
+	_motion_anchor.name = "MotionAnchor"
+	_world_root.add_child(_motion_anchor)
+	_motion_anchor.add_child(imported_scene)
 	_create_ground_shadow()
 	auto_fit_height()
 	apply_transform()
@@ -78,7 +86,22 @@ func reset_transform() -> void:
 	auto_fit_height()
 	model_position = Vector3.ZERO
 	model_rotation = Vector3.ZERO
+	motion_offset = Vector3.ZERO
 	apply_transform()
+
+
+# ARDY 动作根位移入口（角色局部空间、世界米；ardy_motion_client 每帧调用）
+func set_motion_offset(offset: Vector3) -> void:
+	motion_offset = offset
+	_update_motion_anchor()
+
+
+# 根位移写进 MotionAnchor 的 position（角色局部向量按模型朝向旋转到世界方向）；
+# anchor 在缩放的 imported_scene 之外，因此偏移量是世界米，不随模型缩放。
+func _update_motion_anchor() -> void:
+	if _motion_anchor == null:
+		return
+	_motion_anchor.position = Basis.from_euler(model_rotation) * motion_offset
 
 
 func set_model_position(value: Vector3) -> void:
@@ -102,6 +125,7 @@ func apply_transform() -> void:
 	imported_scene.position = model_position
 	imported_scene.rotation = model_rotation
 	imported_scene.scale = Vector3.ONE * model_scale
+	_update_motion_anchor()
 	_update_ground_shadow()
 
 
