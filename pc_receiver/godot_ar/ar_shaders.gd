@@ -1,7 +1,7 @@
 class_name ARShaders
 extends RefCounted
 
-# 集中存放所有内嵌着色器源码，供遮挡 / 阴影 / 景深模块引用。
+# 集中存放所有内嵌着色器源码，供遮挡 / 光照 / 景深模块引用。
 
 # 模型深度遮挡着色器：模型片元与场景深度比较，算出连续遮挡系数 occ（0→1）；
 # 完全遮挡 discard，羽化带内用 ALPHA 真透明度把模型平滑融进背后的摄像头画面
@@ -18,7 +18,9 @@ uniform float emission_energy = 1.0;
 uniform bool use_emission = false;
 uniform float brightness = 1.0;
 
-// 无阴影环境光影响：保持 unshaded 观感（无投影、无明暗阴影），只叠加环境对颜色的间接影响。
+// 无阴影环境光影响：保持 unshaded 观感（无投影、无明暗阴影、无轮廓光边），只叠加
+// 环境对颜色的间接影响。关键光不进入本着色器——它只驱动背景上的投影阴影
+// （见 cast_shadow_controller.gd）。
 // ambient_tint：全局色温染色（暖灯/冷灯），整体乘到 albedo 上；
 // env_light_*：局部溢色点光源（如被灯光照亮的绿植向模型靠近一侧漫射绿色），
 //   按世界法线做软包裹漫射 + 距离衰减，乘 albedo 叠加，模拟 GI 弹色。
@@ -28,19 +30,6 @@ uniform vec3 env_light_pos[8];
 uniform vec3 env_light_color[8];      // 颜色 x 能量 已预乘
 uniform float env_light_range[8];
 uniform float env_light_softness = 0.6; // wrap 程度：越大朝向过渡越柔，背光侧也保留少量染色
-
-// 三渲二关键光（由摄像头亮斑检测 + 深度反投影得到的世界坐标点光源，见 key_light_detector.gd）：
-// 漫反射量化成明暗两阶（MMD 式卡通阴影），光源在模型背后时边缘叠加菲涅尔轮廓光（逆光光边）。
-// key_light_count = 0 时退化为原 unshaded 平光观感。
-uniform int key_light_count = 0;
-uniform vec3 key_light_pos[8];
-uniform vec3 key_light_color[8];      // 颜色 x 能量 已预乘
-uniform float key_light_range[8];
-uniform vec3 shadow_color : source_color = vec3(0.50, 0.48, 0.58); // 暗部底色（微偏蓝的灰，动画常用）
-uniform float shadow_threshold = 0.15;  // NdotL 明暗分界位置
-uniform float rim_threshold = 0.55;     // 轮廓光硬边阈值（fresnel x 背光 超过即出光边）
-uniform float rim_power = 3.0;          // 菲涅尔指数，越大光边越窄
-uniform float rim_strength = 1.2;       // 轮廓光强度
 
 uniform sampler2D depth_tex : filter_linear, repeat_disable;
 uniform int depth_uv_rotation = 0;
@@ -110,54 +99,22 @@ void fragment() {
 	}
 	vec3 base = albedo_color.rgb * texture(albedo_tex, UV).rgb;
 	vec3 lit = base * ambient_tint;
-	if (key_light_count > 0 || env_light_count > 0) {
+	if (env_light_count > 0) {
 		vec3 wnormal = normalize((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).xyz);
-		if (key_light_count > 0) {
-			// 三渲二：暗部 = 基础色 x 暗部色；亮部 = 硬边两阶量化漫反射；背光侧加硬边轮廓光。
-			// 色阶边界用 fwidth 做单像素抗锯齿，既保留 MMD 式锐利分界又不出锯齿。
-			vec3 view_dir = normalize((INV_VIEW_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz - v_world_pos);
-			float ndv = clamp(dot(wnormal, view_dir), 0.0, 1.0);
-			float fresnel = pow(1.0 - ndv, rim_power);
-			vec3 shade = lit * shadow_color;
-			vec3 direct = vec3(0.0);
-			vec3 rim = vec3(0.0);
-			for (int i = 0; i < key_light_count; i++) {
-				vec3 to_light = key_light_pos[i] - v_world_pos;
-				float dist = length(to_light);
-				to_light /= max(dist, 0.0001);
-				// 线性距离衰减：只整体调光强，不像平方衰减那样把色阶洗成平滑渐变
-				float atten = clamp(1.0 - dist / max(key_light_range[i], 0.01), 0.0, 1.0);
-				float ndl = dot(wnormal, to_light);
-				// 硬边两阶卡通漫反射（MMD 阴影边界），fwidth 抗锯齿
-				float aa = fwidth(ndl) + 0.003;
-				float band = smoothstep(shadow_threshold - aa, shadow_threshold + aa, ndl);
-				direct += key_light_color[i] * (band * atten);
-				// 硬边逆光轮廓光：光源在背后（ndl→0/负）且表面转向视线边缘时整条亮起，
-				// 即模型挡住光源时边缘的一圈光边；光在正前方时 back≈0，亮面不出光边
-				float back = clamp(1.0 - ndl, 0.0, 1.0);
-				float rim_raw = fresnel * back;
-				float raa = fwidth(rim_raw) + 0.01;
-				float rim_band = smoothstep(rim_threshold - raa, rim_threshold + raa, rim_raw);
-				rim += key_light_color[i] * (rim_band * atten);
-			}
-			lit = shade + base * direct + rim * rim_strength;
+		vec3 bounce = vec3(0.0);
+		for (int i = 0; i < env_light_count; i++) {
+			vec3 to_light = env_light_pos[i] - v_world_pos;
+			float dist = length(to_light);
+			to_light /= max(dist, 0.0001);
+			// 距离衰减与 Godot OmniLight 一致：(1 - d/range)^2，范围外无贡献
+			float atten = clamp(1.0 - dist / max(env_light_range[i], 0.01), 0.0, 1.0);
+			atten *= atten;
+			// 软包裹漫射：不投影，仅按朝向给侧面渐变染色，背光侧也保留少量影响
+			float ndl = dot(wnormal, to_light);
+			float wrap = clamp((ndl + env_light_softness) / (1.0 + env_light_softness), 0.0, 1.0);
+			bounce += env_light_color[i] * (wrap * atten);
 		}
-		if (env_light_count > 0) {
-			vec3 bounce = vec3(0.0);
-			for (int i = 0; i < env_light_count; i++) {
-				vec3 to_light = env_light_pos[i] - v_world_pos;
-				float dist = length(to_light);
-				to_light /= max(dist, 0.0001);
-				// 距离衰减与 Godot OmniLight 一致：(1 - d/range)^2，范围外无贡献
-				float atten = clamp(1.0 - dist / max(env_light_range[i], 0.01), 0.0, 1.0);
-				atten *= atten;
-				// 软包裹漫射：不投影，仅按朝向给侧面渐变染色，背光侧也保留少量影响
-				float ndl = dot(wnormal, to_light);
-				float wrap = clamp((ndl + env_light_softness) / (1.0 + env_light_softness), 0.0, 1.0);
-				bounce += env_light_color[i] * (wrap * atten);
-			}
-			lit += base * bounce;
-		}
+		lit += base * bounce;
 	}
 	if (use_emission) {
 		lit += emission_color.rgb * emission_energy;

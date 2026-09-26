@@ -7,7 +7,10 @@ const DEPTH_MIN_METERS := 0.05       # 有效深度下限（米），过滤掉�
 const DEPTH_SAMPLE_RADIUS := 2       # 深度采样邻域半径（像素）
 const DEPTH_GROUND_PERCENTILE := 0.7 # 取偏远处的分位数，抗前面物体的遮挡
 const DEPTH_UV_ROTATION := 1         # 深度图相对屏幕的 90° 步进旋转（0~3），补偿传感器方向差异
-const DEPTH_UV_SCALE := Vector2(1, 0.75)  # 深度图相对屏幕在中心处的缩放（>1 表示深度视场比屏幕窄，采样向外扩）
+# 深度图相对屏幕在中心处的缩放：ARKit sceneDepth 深度图与相机图像同 FOV 对齐，而
+# 720x1280 画布以 COVERED 显示 960x1280 相机图（水平只见到 75%），旋转后该裁剪恰好
+# 表现为 y 轴 0.75 的中心缩放。画布或相机图比例改变时需按 画布宽高比/图像宽高比 重算。
+const DEPTH_UV_SCALE := Vector2(1, 0.75)
 
 var width := 0
 var height := 0

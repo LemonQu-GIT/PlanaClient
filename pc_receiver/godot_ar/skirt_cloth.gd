@@ -22,6 +22,7 @@ class Follower:
 	var colors := PackedColorArray()
 	var positions := PackedVector3Array()
 	var normals := PackedVector3Array()
+	var normal_sign := 1.0             # 叉积法线 → 存储法线的整体符号（见 _detect_normal_sign）
 	# 每个顶点对外层布料的绑定
 	var tri := PackedInt32Array()      # 外层三角形索引
 	var bu := PackedFloat32Array()     # 重心坐标 u
@@ -79,6 +80,7 @@ var _uv := PackedVector2Array()
 var _colors := PackedColorArray()
 var _indices := PackedInt32Array()
 var _normals := PackedVector3Array()
+var _normal_sign := 1.0  # 叉积法线 → 存储法线的整体符号（镜像拓扑网格为 -1，见 _detect_normal_sign）
 
 var _body_bone_idx := -1
 var _followers: Array = []          # 跟随面（内衬/描边）
@@ -149,6 +151,7 @@ func _extract(source_mesh: MeshInstance3D) -> void:
 	var arr := source_mesh.mesh.surface_get_arrays(0)
 	var verts: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
 	_indices = arr[Mesh.ARRAY_INDEX]
+	_normal_sign = _detect_normal_sign(verts, _indices, arr[Mesh.ARRAY_NORMAL])
 	if arr.size() > Mesh.ARRAY_TEX_UV and arr[Mesh.ARRAY_TEX_UV] != null:
 		_uv = arr[Mesh.ARRAY_TEX_UV]
 	if arr.size() > Mesh.ARRAY_COLOR and arr[Mesh.ARRAY_COLOR] != null:
@@ -312,6 +315,7 @@ func _make_follower(source_mesh: MeshInstance3D, surf_idx: int, parent: Node, ma
 	var f := Follower.new()
 	f.n = verts.size()
 	f.indices = arr[Mesh.ARRAY_INDEX]
+	f.normal_sign = _detect_normal_sign(verts, f.indices, arr[Mesh.ARRAY_NORMAL])
 	if arr.size() > Mesh.ARRAY_TEX_UV and arr[Mesh.ARRAY_TEX_UV] != null:
 		f.uv = arr[Mesh.ARRAY_TEX_UV]
 	if arr.size() > Mesh.ARRAY_COLOR and arr[Mesh.ARRAY_COLOR] != null:
@@ -454,7 +458,7 @@ func _recompute_follower_normals(f: Follower) -> void:
 		f.normals[b] += n
 		f.normals[c] += n
 	for i in f.n:
-		f.normals[i] = f.normals[i].normalized()
+		f.normals[i] = f.normals[i].normalized() * f.normal_sign
 
 
 func _upload_follower(f: Follower) -> void:
@@ -501,7 +505,38 @@ func _recompute_normals() -> void:
 		_normals[b] += n
 		_normals[c] += n
 	for i in _n:
-		_normals[i] = _normals[i].normalized()
+		_normals[i] = _normals[i].normalized() * _normal_sign
+
+
+# 检测「索引绕向叉积出的几何法线」与「网格存储法线」的整体方向关系。
+# 镜像拓扑的 glTF 导入（本模型 skirt/Hair/Jacket 实测如此）两者恒相反（点积≈-1）。
+# 布料/跟随面每帧重算法线时必须乘回该符号，否则三渲二的明暗分界与逆光轮廓光
+# 判定全部颠倒——表现为整片衣物被轮廓光刷成纯白。
+func _detect_normal_sign(verts: PackedVector3Array, idx: PackedInt32Array, stored: PackedVector3Array) -> float:
+	if stored == null or idx == null or stored.size() != verts.size():
+		return 1.0
+	var vote := 0
+	var cross_n := PackedVector3Array()
+	cross_n.resize(verts.size())
+	var t_count := idx.size() / 3
+	for t in t_count:
+		var a := idx[t * 3 + 0]
+		var b := idx[t * 3 + 1]
+		var c := idx[t * 3 + 2]
+		var n := (verts[b] - verts[a]).cross(verts[c] - verts[a])
+		cross_n[a] += n
+		cross_n[b] += n
+		cross_n[c] += n
+	for i in verts.size():
+		var cn := cross_n[i]
+		var sn := stored[i]
+		if cn.length_squared() < 0.000001 or sn.length_squared() < 0.000001:
+			continue
+		if cn.normalized().dot(sn.normalized()) < 0.0:
+			vote += 1
+		else:
+			vote -= 1
+	return -1.0 if vote > 0 else 1.0
 
 
 # 每帧入口

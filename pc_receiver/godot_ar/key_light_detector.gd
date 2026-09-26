@@ -1,12 +1,12 @@
 class_name KeyLightDetector
 extends RefCounted
 
-# 关键光源检测（三渲二主光）：从摄像头画面找出很亮的区域（灯、窗户、显示器、太阳），
+# 关键光源检测（投影阴影主光）：从摄像头画面找出很亮的区域（灯、窗户、显示器、太阳），
 # 结合深度图反投影回世界坐标，生成点光源列表交给 OcclusionManager.set_key_lights()，
-# 驱动模型材质的两阶卡通明暗与逆光轮廓光（光边）。
+# 作为模型投影阴影（cast_shadow_controller.gd）的光源。
 #
-# 带位置记忆：同一光源跨帧按世界距离匹配并指数平滑，短暂丢失（被手挡住、移出画面）
-# 时能量随 TTL 逐渐衰减而不是立即消失，避免光照闪烁。
+# 带位置记忆：同一光源跨帧按世界距离匹配并指数平滑，短暂丢失（被手挡住、移出画面、
+# 自动曝光变暗）时能量缓慢衰减、长时间不消失，避免阴影跟着检测抖动闪烁/瞬移。
 #
 # 流程（按 SAMPLE_INTERVAL 节流）：
 #   1. 帧缩成 GRID_W x GRID_H 小图，亮度 >= MIN_LUMA 且饱和度不过高的像素记为亮斑；
@@ -31,13 +31,18 @@ const MAX_LIGHTS := 8               # 与着色器 uniform 数组上限一致
 const MAX_DISTANCE := 8.0           # 比该距离远的亮斑忽略（LiDAR 有效量程约 5m）
 const DEPTH_SAMPLE_RADIUS := 3
 const ENERGY_SCALE := 1.5           # 能量总系数
-const RANGE_BASE := 2.2             # 影响半径下限（米）：放宽让色阶不被距离衰减洗淡
+const RANGE_BASE := 2.2             # 影响半径下限（米）
 const RANGE_PER_SIZE := 6.0         # 半径随斑块视角大小（sqrt 面积占比）增长的系数
 const MATCH_DIST := 0.7             # 记忆匹配距离（米）：新探测与旧光源近于此距离视为同一灯
 const POS_SMOOTH := 0.4             # 命中后位置/颜色向新探测趋近的比例
-const TTL_MAX := 8.0                # 未被重新探测到的存活时间（秒），期间能量持续衰减
-const TTL_ENERGY_DECAY := 0.85      # 每个分析间隔未命中时的能量衰减系数
-const ENERGY_ATTACK := 0.5          # 新光源能量初始比例（随后命中刷新到全量，避免突然爆亮）
+const POSITION_MERGE_DIST := 1.5    # 新亮斑与某旧光源近于此距离（略超匹配距离）时视为同一盏灯
+                                    # 的质心跳变（深度误读/曝光变化）：并入旧条目而非新增，
+                                    # 防止重复条目在旧条目过期后让阴影光源瞬移
+const TTL_MAX := 24.0               # 未被重新探测到的存活时间（秒）：拉长让灯短暂丢失
+                                    # （被挡/曝光变化/移出画面）后阴影仍在原位缓慢变淡
+const TTL_ENERGY_DECAY := 0.92      # 每个分析间隔未命中时的能量衰减系数（越接近 1 衰减越慢）
+const ENERGY_ATTACK := 0.5          # 新光源能量初始比例（随后命中平滑趋近全量，避免突然爆亮）
+const ENERGY_HIT_SMOOTH := 0.35     # 命中时能量向新探测平滑趋近的比例（重新检测到时阴影渐浓）
 
 const DepthDataScript := preload("res://depth_data.gd")
 
@@ -171,15 +176,36 @@ func _merge(detections: Array) -> void:
 			var r: Dictionary = _remembered[best]
 			r["pos"] = (r["pos"] as Vector3).lerp(det["pos"], POS_SMOOTH)
 			r["color"] = (r["color"] as Color).lerp(det["color"], POS_SMOOTH)
-			r["energy"] = det["energy"]
+			r["energy"] = lerpf(float(r["energy"]), float(det["energy"]), ENERGY_HIT_SMOOTH)
 			r["range"] = det["range"]
 			r["ttl"] = TTL_MAX
 			matched[best] = true
 		elif _remembered.size() < MAX_LIGHTS:
-			det["energy"] = float(det["energy"]) * ENERGY_ATTACK
-			det["ttl"] = TTL_MAX
-			det.erase("score")
-			_remembered.append(det)
+			# 附近有旧光源时并入而非新增：质心跳变（深度误读/曝光变化）常略超匹配
+			# 距离，若新增会形成重复条目，旧条目过期后阴影光源就会瞬移
+			var near := -1
+			var near_d := POSITION_MERGE_DIST
+			for i in _remembered.size():
+				if matched.has(i):
+					continue
+				var d: float = (_remembered[i]["pos"] as Vector3).distance_to(det["pos"])
+				if d < near_d:
+					near_d = d
+					near = i
+			if near >= 0:
+				var r2: Dictionary = _remembered[near]
+				r2["pos"] = (r2["pos"] as Vector3).lerp(det["pos"], POS_SMOOTH * 0.5)
+				r2["energy"] = lerpf(float(r2["energy"]), float(det["energy"]), ENERGY_HIT_SMOOTH)
+				r2["range"] = det["range"]
+				r2["ttl"] = TTL_MAX
+				matched[near] = true
+			else:
+				det["energy"] = float(det["energy"]) * ENERGY_ATTACK
+				det["ttl"] = TTL_MAX
+				det.erase("score")
+				_remembered.append(det)
+				# 新条目本轮已被探测到，标记 matched 防止末尾衰减循环立刻打折
+				matched[_remembered.size() - 1] = true
 	for i in range(_remembered.size() - 1, -1, -1):
 		if not matched.has(i):
 			var r: Dictionary = _remembered[i]

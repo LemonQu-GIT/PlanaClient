@@ -1,17 +1,24 @@
 class_name CastShadowController
 extends RefCounted
 
-# 模型投影阴影：每帧把骨架解析成一组「骨骼胶囊」（跟随蒙皮/动作），连同最强关键光
+# 模型投影阴影：每帧把骨架解析成一组「骨骼胶囊」（跟随蒙皮/动作），连同关键光
 # 位置、虚拟相机参数一起写入相机背景材质（BG_DOF_SHADER_SRC 的阴影段）。背景每个
 # 像素按深度重建世界坐标后与「光源 → 该点」线段做胶囊求交，命中即压暗——阴影因此
 # 投在真实地板/墙面上并贴合其起伏（深度自适应），而不是一块贴在固定平面的假影子。
 #
+# 光源选择带滞回与平滑（防止阴影瞬移）：优先跟随上一帧的光源（按距离识别同一盏），
+# 只有另一盏灯明显更亮（超 HYSTERESIS 倍）才切换；光源位置再做指数平滑，检测端的
+# 残余抖动不会直接写进阴影。灯短暂丢失时其能量在检测端缓慢衰减，阴影渐淡而非立即消失。
+#
 # 已知取舍：胶囊是人形体积的近似（头发/裙摆细节不投影），半影为固定窄带；
-# 只有最强的 1 个关键光投影，多光源不叠加阴影。
+# 只有 1 个关键光投影，多光源不叠加阴影。
 
 const MAX_CAPSULES := 20            # 与着色器 uniform 数组上限一致
 const SHADOW_MAX_STRENGTH := 0.75   # 阴影最大压暗量（0~1）
 const SHADOW_SPEED := 5.0           # 阴影淡入淡出速率（1/秒）
+const LIGHT_SWITCH_DIST := 0.5      # 相距小于该值（米）视为同一盏灯的位置漂移
+const LIGHT_SWITCH_HYSTERESIS := 1.3  # 别的灯能量超过当前灯该倍数且位置不同才切换光源
+const LIGHT_POS_SMOOTH := 4.0       # 光源位置指数平滑速率（1/秒）：越大跟随越快
 
 # 胶囊规格：[骨A, 骨B, 半径(米), 尖端延长(米)]；骨B 为空时以骨A 的 Y 轴延长 tip 做端点。
 # 半径按模型目标身高 1.38m 标定，运行时随用户缩放等比放大。
@@ -44,6 +51,8 @@ var _skeleton: Skeleton3D
 var _viewport: SubViewport
 var _bone_indices := []   # 与 CAPSULE_SPEC 对齐：[骨A索引, 骨B索引(-1=尖端延长)]
 var _base_scale := 1.0    # build 时的骨架世界缩放，用于半径随模型缩放换算
+var _has_light := false   # 是否已有跟随中的光源（跨帧滞回状态）
+var _light_pos := Vector3.ZERO  # 平滑后的投影光源世界坐标
 
 
 func build(material: ShaderMaterial, camera: Camera3D, skeleton: Skeleton3D, vp: SubViewport, depth_uv_scale: Vector2) -> void:
@@ -66,23 +75,16 @@ func update(delta: float, lights: Array) -> void:
 	if _material == null:
 		return
 	var target := 0.0
-	var light_pos := Vector3.ZERO
-	if _skeleton != null and is_instance_valid(_skeleton) and not lights.is_empty():
-		# 最强关键光作为投影光源
-		var best_energy := -1.0
-		for entry in lights:
-			var e := float(entry.get("energy", 0.0))
-			if e > best_energy:
-				best_energy = e
-				light_pos = entry.get("pos", Vector3.ZERO)
-		if best_energy > 0.0 and _write_capsules():
-			target = clampf(best_energy, 0.0, 1.0) * SHADOW_MAX_STRENGTH
+	if _skeleton != null and is_instance_valid(_skeleton):
+		var pick := _pick_light(lights, delta)
+		if bool(pick["picked"]) and _write_capsules():
+			target = clampf(float(pick["energy"]), 0.0, 1.0) * SHADOW_MAX_STRENGTH
 	strength = move_toward(strength, target, delta * SHADOW_SPEED)
 	_material.set_shader_parameter("shadow_strength", strength)
 	if strength <= 0.001:
 		_material.set_shader_parameter("shadow_cap_count", 0)
 		return
-	_material.set_shader_parameter("shadow_light_pos", light_pos)
+	_material.set_shader_parameter("shadow_light_pos", _light_pos)
 	# 虚拟相机世界参数（背景像素 + 深度 → 世界坐标 的重建基）
 	var xf := _camera.global_transform
 	_material.set_shader_parameter("shadow_cam_pos", xf.origin)
@@ -94,6 +96,66 @@ func update(delta: float, lights: Array) -> void:
 	if _viewport != null and _viewport.size.y > 0:
 		aspect = float(_viewport.size.x) / float(_viewport.size.y)
 	_material.set_shader_parameter("shadow_cam_tan", Vector2(tan_y * aspect, tan_y))
+
+
+# 光源选择（滞回 + 位置平滑）：返回 {"picked": bool, "energy": float}，
+# 平滑后的位置写入 _light_pos。优先跟随上一帧的光源（按距离识别同一盏灯，
+# 其能量衰减时阴影跟着变淡）；只有另一盏灯明显更亮且位置不同才切换；无记忆
+# 或记忆中的灯已从列表消失时取最强关键光。灯列表为空时清空记忆。
+func _pick_light(lights: Array, delta: float) -> Dictionary:
+	var out := {"picked": false, "energy": 0.0}
+	if lights.is_empty():
+		_has_light = false
+		return out
+	var picked_pos := Vector3.ZERO
+	var picked_energy := 0.0
+	var found := false
+	if _has_light:
+		# 跟随记忆中的灯：数组里找距上次位置最近（< SWITCH_DIST）的条目
+		var best_d := LIGHT_SWITCH_DIST
+		for entry in lights:
+			var p: Vector3 = entry.get("pos", Vector3.ZERO)
+			var d := p.distance_to(_light_pos)
+			if d < best_d:
+				best_d = d
+				picked_pos = p
+				picked_energy = float(entry.get("energy", 0.0))
+				found = true
+	if not found:
+		# 无记忆或记忆已消失：取最强关键光
+		var best_energy := 0.0
+		for entry in lights:
+			var e := float(entry.get("energy", 0.0))
+			if e > best_energy:
+				best_energy = e
+				picked_pos = entry.get("pos", Vector3.ZERO)
+				picked_energy = e
+				found = true
+	else:
+		# 滞回：别的灯明显更亮（超倍数）且位置不同才切换，防止亮度接近的灯
+		# 因检测噪声来回互换导致阴影瞬移
+		var strongest_energy := picked_energy
+		var strongest_pos := picked_pos
+		for entry in lights:
+			var e := float(entry.get("energy", 0.0))
+			if e > strongest_energy:
+				strongest_energy = e
+				strongest_pos = entry.get("pos", Vector3.ZERO)
+		if strongest_energy > picked_energy * LIGHT_SWITCH_HYSTERESIS \
+				and strongest_pos.distance_to(picked_pos) > LIGHT_SWITCH_DIST:
+			picked_pos = strongest_pos
+			picked_energy = strongest_energy
+	if not found:
+		return out
+	if _has_light:
+		# 指数平滑：检测端的残余位置抖动不再直接写进阴影
+		_light_pos = _light_pos.lerp(picked_pos, 1.0 - exp(-LIGHT_POS_SMOOTH * delta))
+	else:
+		_light_pos = picked_pos
+		_has_light = true
+	out["picked"] = true
+	out["energy"] = picked_energy
+	return out
 
 
 # 把胶囊规格解析成世界坐标写入着色器数组；全部骨骼缺失时返回 false

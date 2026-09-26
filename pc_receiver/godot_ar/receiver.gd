@@ -33,6 +33,8 @@ const KeyLightDetectorScript := preload("res://key_light_detector.gd")
 const CastShadowControllerScript := preload("res://cast_shadow_controller.gd")
 
 const DEFAULT_FOV_DEGREES := 60.0
+# 旧版 iPhone 应用不发原始分辨率时的回退（现役 LiDAR 机型 capturedImage 均为 1920x1440）
+const FALLBACK_RAW_IMAGE_WIDTH := 1920.0
 
 # 是否在摄像头画面上绘制手部关键点蓝线（hand_overlay）；运行时也可调 hand_overlay.set_draw_enabled()
 const SHOW_HAND_OVERLAY := false
@@ -187,8 +189,8 @@ func _build_preview() -> void:
 	virtual_camera.fov = DEFAULT_FOV_DEGREES
 	virtual_camera.near = 0.01
 	virtual_camera.far = 50.0
-	# 三渲二光照由摄像头亮斑检测得到的关键光驱动（见 key_light_detector.gd），
-	# 不再使用场景 DirectionalLight3D（自定义着色器材质本来就不读场景灯光）
+	# 关键光由摄像头亮斑检测得到（见 key_light_detector.gd），仅用于模型投影阴影；
+	# 模型材质本身是 unshaded 平光（自定义着色器不读任何灯光，也不用场景 DirectionalLight3D）
 	model_stage.setup(world_root)
 	model_stage.load_scene()
 	if model_stage.last_error != "":
@@ -208,8 +210,8 @@ func _build_preview() -> void:
 	ambient_estimator.setup(depth_data, virtual_camera, preview_viewport)
 	ambient_estimator.lights_updated.connect(occlusion.set_env_lights)
 
-	# 三渲二关键光：从摄像头画面检测很亮的区域（灯/窗户/屏幕），深度反投影出世界坐标
-	# 并跨帧记忆位置，驱动模型的两阶卡通明暗与逆光轮廓光（模型挡住光源时的光边）。
+	# 关键光：从摄像头画面检测很亮的区域（灯/窗户/屏幕），深度反投影出世界坐标
+	# 并跨帧记忆位置，作为模型投影阴影的光源（模型挡住光源时地面/墙面出现投影）。
 	key_light_detector = KeyLightDetectorScript.new()
 	key_light_detector.setup(depth_data, virtual_camera, preview_viewport)
 	key_light_detector.lights_updated.connect(occlusion.set_key_lights)
@@ -359,11 +361,41 @@ func _on_sensor_frame(metadata: Dictionary, image_bytes: PackedByteArray, depth_
 			depth_data.update_from_bytes(depth_bytes, dw, dh, str(depth_meta.get("encoding", "float32-meters")))
 			occlusion.update_depth_texture()
 			dof.sync_depth_texture(occlusion.depth_texture, Vector2(depth_data.width, depth_data.height))
+	_update_virtual_camera_fov(metadata)
 	var position: Variant = pose_tracker.update_pose(metadata, float(metadata.get("timestamp", 0.0)), virtual_camera)
 	if position != null and not view_initialized:
 		editor_target = pose_tracker.integrated_position + pose_tracker.integrated_rotation * Vector3(0.0, 0.0, -2.0)
 		view_initialized = true
 	frames += 1
+
+
+# 竖屏图像的垂直 FOV（度）由真实内参决定。fx 是原始 capturedImage（横屏
+# rawWidth x rawHeight）的焦距，竖屏图像的高度对应原图的长边，因此
+# vfov = 2*atan(rawWidth/2/fx)。参数无效或结果超出合理范围时返回 0。
+static func compute_vertical_fov(fx: float, raw_width: float) -> float:
+	if fx <= 1.0 or raw_width <= 1.0:
+		return 0.0
+	var vfov := 2.0 * rad_to_deg(atan(raw_width * 0.5 / fx))
+	return vfov if vfov > 30.0 and vfov < 120.0 else 0.0
+
+
+# 虚拟相机 FOV 自校准：写死的 60° 与真机不符（如 14 Pro 及之后主摄竖屏 ≈70°）。
+# FOV 偏差会让所有深度反投影（贴地/手部碰撞球/光源定位）沿错误角度射线，
+# 收敛点系统性偏离真实表面数厘米到十几厘米，且随相机俯仰角变化——表现为
+# “俯视拖动时贴地、平视时脚陷进地里”。
+func _update_virtual_camera_fov(metadata: Dictionary) -> void:
+	var camera_meta: Variant = metadata.get("camera")
+	if not camera_meta is Dictionary:
+		return
+	var intrinsics: Variant = camera_meta.get("intrinsics")
+	if not intrinsics is Dictionary:
+		return
+	var values: Array = intrinsics.get("values", [])
+	if values.is_empty():
+		return
+	var vfov := compute_vertical_fov(float(values[0]), float(camera_meta.get("rawWidth", FALLBACK_RAW_IMAGE_WIDTH)))
+	if vfov > 0.0 and absf(vfov - virtual_camera.fov) > 0.01:
+		virtual_camera.fov = vfov
 
 
 func _on_frame_post_draw() -> void:
@@ -413,15 +445,21 @@ func _apply_depth_grounding() -> void:
 	if virtual_camera.is_position_behind(probe):
 		return
 	var screen_px: Vector2 = virtual_camera.unproject_position(probe)
-	var vs := preview_viewport.size
-	if screen_px.x < 0.0 or screen_px.y < 0.0 or screen_px.x >= float(vs.x) or screen_px.y >= float(vs.y):
-		return
-	var uv := Vector2(screen_px.x / float(vs.x), screen_px.y / float(vs.y))
+	var vs := Vector2(preview_viewport.size)
+	# 平视时脚底常落在视口外（视角超过半 FOV），此前直接放弃更新会让错误高度
+	# 永远无法修正。钳制到视口边缘继续采样：列方向不变，地面近似平坦时边缘点
+	# 的反投影高度仍是地面高度。
+	var clamped_px := Vector2(
+		clampf(screen_px.x, 0.0, vs.x - 1.0),
+		clampf(screen_px.y, 0.0, vs.y - 1.0))
+	var uv := clamped_px / vs
 	var d: float = depth_data.sample(uv, DepthDataScript.DEPTH_SAMPLE_RADIUS, DepthDataScript.DEPTH_GROUND_PERCENTILE)
 	if not is_finite(d):
 		return
-	var world := virtual_camera.project_position(screen_px, d)
+	var world := virtual_camera.project_position(clamped_px, d)
 	var target_y := world.y
+	if not is_finite(target_y):
+		return
 	if not ground_y_ready:
 		ground_y = target_y
 		ground_y_ready = true
@@ -539,7 +577,7 @@ func _update_hud() -> void:
 		state = "Connecting"
 	elif not sensor_client.connected:
 		state = "Disconnected"
-	status_label.text = "%s  |  %d FPS  |  Hands %d" % [state, roundi(fps), hand_client.hand_count]
+	status_label.text = "%s  |  %d FPS  |  Hands %d  |  FOV %.0f°" % [state, roundi(fps), hand_client.hand_count, virtual_camera.fov]
 	status_label.add_theme_color_override("font_color", Color("#8ef0c7") if sensor_client.connected else Color("#ff7a7a"))
 
 
