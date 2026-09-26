@@ -125,6 +125,7 @@ func _ready() -> void:
 	_build_hand_overlay()
 	sensor_client.frame_received.connect(_on_sensor_frame)
 	sensor_client.touch_received.connect(_on_touch_message)
+	sensor_client.settings_received.connect(_on_stream_settings)
 	sensor_client.connect_socket()
 	control_client.command_received.connect(_on_control_command)
 	control_client.connect_socket()
@@ -559,6 +560,12 @@ func _apply_pan_motion(relative: Vector2) -> void:
 	model_stage.set_model_position(model_stage.model_position + offset)
 
 
+# ---------- iPhone 下发串流设置：只消费 return 部分（回传流），见 frame_publisher.gd ----------
+
+func _on_stream_settings(message: Dictionary) -> void:
+	frame_publisher.apply_stream_settings(message)
+
+
 # ---------- Python 控制通道：表情等指令（/control，见 control_client.gd） ----------
 
 func _on_control_command(message: Dictionary) -> void:
@@ -603,7 +610,11 @@ func _update_hud() -> void:
 		state = "Connecting"
 	elif not sensor_client.connected:
 		state = "Disconnected"
-	status_label.text = "%s  |  %d FPS  |  Hands %d  |  FOV %.0f°" % [state, roundi(fps), hand_client.hand_count, virtual_camera.fov]
+	# 手机端下发了回传码率目标时，附带当前 JPEG 质量与实测码率（码率闭环是否工作）
+	var extra := ""
+	if frame_publisher.target_frame_bytes > 0:
+		extra = "  |  Q %.2f  %.1f Mbps" % [frame_publisher.jpeg_quality, frame_publisher.measured_mbps]
+	status_label.text = "%s  |  %d FPS  |  Hands %d  |  FOV %.0f°%s" % [state, roundi(fps), hand_client.hand_count, virtual_camera.fov, extra]
 	status_label.add_theme_color_override("font_color", Color("#8ef0c7") if sensor_client.connected else Color("#ff7a7a"))
 
 

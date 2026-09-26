@@ -119,12 +119,13 @@ async def _handle_sensor_producer(websocket) -> None:
     try:
         async for message in websocket:
             if isinstance(message, str):
-                # 触摸拖动事件（JSON 文本）原样转发给所有订阅端
+                # 触摸事件与手机下发的串流设置（JSON 文本）原样转发给所有订阅端，
+                # 都走触摸队列：小消息不能被高频视频帧挤掉
                 try:
                     payload = json.loads(message)
                 except ValueError:
                     payload = None
-                if isinstance(payload, dict) and payload.get("type") == "touch":
+                if isinstance(payload, dict) and payload.get("type") in ("touch", "stream_settings"):
                     _broadcast_touch(message, websocket)
                     continue
                 print("text:", message)

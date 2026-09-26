@@ -12,10 +12,12 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     var isStreaming = true
     var onFrame: ((SensorFrame) -> Void)?
 
-    // 相机画面发送上限：ARKit 原始帧为 1920x1440，但 PC 端显示窗口只有 720x1280，
-    // MediaPipe 内部也会降采样，直传大图纯属浪费带宽（约 3 倍）。1280 长边在显示端
-    // 仍是 1:1 采样（可见区域 540x960 -> 720x1280 视口），视觉无差异。
-    private static let cameraLongEdgeLimit: CGFloat = 1280
+    // 相机画面发送上限：ARKit 原始帧为 1920x1440，长边超过上限时等比缩小（GPU 侧，
+    // 开销极小）；上限即手机端"传出分辨率"档位（2K=2560 会被钳制到原生 1920）。
+    // 由 SensorAppState 依据用户设置写入。
+    var cameraLongEdgeLimit: CGFloat = 1280
+    // 传出帧率：30 = 每 2 帧发 1 帧，60 = 全发（ARKit 相机帧率为 60fps）
+    var outgoingFps = 30
     private static let jpegQuality: CGFloat = 0.5
 
     private let ciContext = CIContext()
@@ -48,9 +50,9 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
 
         guard isStreaming else { return }
 
-        // Keep the first build conservative for Wi-Fi and free sideload testing.
+        // 传出帧率由设置决定：30fps 隔帧发送，60fps 全发
         sentFrameCount += 1
-        guard sentFrameCount % 2 == 0 else { return }
+        guard sentFrameCount % (outgoingFps >= 60 ? 1 : 2) == 0 else { return }
 
         guard let jpeg = makeJPEG(from: frame.capturedImage) else { return }
         let depthPayload = makeDepthPayload(from: frame.sceneDepth?.depthMap)
@@ -97,7 +99,7 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     // 竖屏帧（oriented(.right) 后）长边若超上限则等比缩小，GPU 侧完成，开销极小
     private func scaledCameraImage(_ image: CIImage) -> CIImage {
         let longEdge = max(image.extent.width, image.extent.height)
-        guard longEdge > Self.cameraLongEdgeLimit else { return image }
+        guard longEdge > cameraLongEdgeLimit else { return image }
         let ratio = Self.cameraLongEdgeLimit / longEdge
         let scaled = image.transformed(by: CGAffineTransform(scaleX: ratio, y: ratio))
         // 归一化 extent 原点到 (0,0)，保证 jpegRepresentation 输出区域正确

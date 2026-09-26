@@ -4,11 +4,16 @@ import AVFoundation
 /// 音频对讲：麦克风上行 16kHz mono（PC 端 Whisper 转写）；下行 48kHz stereo
 /// s16 PCM 整段接收（audio_begin: 声明总字节数），收齐后经 AVAudioEngine 播放。
 /// 与传感器/回传使用独立的 WebSocket 连接，小音频包不会被大 JPEG 帧阻塞。
+///
+/// 引擎生命周期（重连闪退修复）：AVAudioEngine 的节点图只在 init 里搭建一次
+/// （attach + connect），之后断开/重连只做 engine.stop()/start()。旧版每次连接
+/// 都 attach→connect→installTap→start、断开时 detach→removeTap→stop，反复重建
+/// 引擎图在时序敏感时会触发 AVAudioEngine 内部断言直接闪退（偶现于快速重连）。
+/// 输入 tap 也跨连接保留（引擎停止期间不会回调），仅在硬件格式变化时重装。
 @MainActor
 final class AudioClient: ObservableObject {
     @Published private(set) var isConnected = false
 
-    private var task: URLSessionWebSocketTask?
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     // 上行（麦克风→PC）16kHz mono s16：与 server.py 的 ASR 采样率对应
@@ -25,12 +30,21 @@ final class AudioClient: ObservableObject {
     private var incomingAudioExpectedBytes = 0
     private var engineRunning = false
     private var pendingSends = 0
+    // 当前已安装输入 tap 的格式；nil 表示尚未安装（如麦克风权限未授予）
+    private var inputTapFormat: AVAudioFormat?
 
     /// tap 回调线程与主线程共享的转换器容器（tap 在音频线程执行，不能碰 MainActor 状态）
     private final class MicConverterBox {
         var converter: AVAudioConverter?
     }
     private let micConverterBox = MicConverterBox()
+
+    init() {
+        // 节点图一次搭建，终身复用：引擎未运行时也可以 attach/connect（官方推荐用法）
+        engine.attach(playerNode)
+        // 48k int16 输入给播放节点，引擎会自动适配硬件输出格式
+        engine.connect(playerNode, to: engine.mainMixerNode, format: playerFormat)
+    }
 
     func connect(to urlText: String) {
         guard let url = URL(string: urlText), url.host != nil else { return }
@@ -54,7 +68,8 @@ final class AudioClient: ObservableObject {
     }
 
     func disconnect() {
-        task?.cancel(with: .normalClosure, reason: nil)
+        // 统一用无条件 cancel：cancel(with:) 在握手未完成时有已知崩溃风险
+        task?.cancel()
         task = nil
         isConnected = false
         stopEngine()
@@ -96,10 +111,6 @@ final class AudioClient: ObservableObject {
             return
         }
 
-        engine.attach(playerNode)
-        // 48k int16 输入给播放节点，引擎会自动适配硬件输出格式
-        engine.connect(playerNode, to: engine.mainMixerNode, format: playerFormat)
-
         if recordEnabled {
             // 输入节点 tap 的格式必须与硬件输入格式（如 48kHz float32 mono）的采样率/通道数
             // 完全一致，否则 installTap 直接抛 ObjC 异常闪退：
@@ -107,33 +118,41 @@ final class AudioClient: ObservableObject {
             // 16kHz 目标格式由 AVAudioConverter 重采样获得。
             let inputFormat = engine.inputNode.outputFormat(forBus: 0)
             guard inputFormat.sampleRate > 0 else {
-                engine.detach(playerNode)
                 print("audio: input format unavailable")
                 return
             }
-            engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) {
-                [weak self, targetFormat = self.pcmFormat, box = self.micConverterBox] buffer, _ in
-                guard let self else { return }
-                guard let converted = AudioClient.convert(buffer, to: targetFormat, using: box),
-                      let pcm = converted.int16ChannelData, converted.frameLength > 0 else { return }
-                let data = Data(bytes: pcm[0], count: Int(converted.frameLength) * MemoryLayout<Int16>.size)
-                Task { @MainActor in self.send(data) }
-            }
+            reinstallInputTapIfNeeded(for: inputFormat)
         }
         do {
             try engine.start()
             playerNode.play()
             engineRunning = true
         } catch {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.detach(playerNode)
             print("audio: engine start failed: \(error.localizedDescription)")
         }
     }
 
+    /// 格式没变就复用现有 tap；变了（如蓝牙切换采样率）才 remove+install。
+    private func reinstallInputTapIfNeeded(for format: AVAudioFormat) {
+        if let installed = inputTapFormat,
+           installed.sampleRate == format.sampleRate,
+           installed.channelCount == format.channelCount,
+           installed.commonFormat == format.commonFormat {
+            return
+        }
+        engine.inputNode.removeTap(onBus: 0)
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) {
+            [weak self, targetFormat = self.pcmFormat, box = self.micConverterBox] buffer, _ in
+            guard let self else { return }
+            guard let converted = AudioClient.convert(buffer, to: targetFormat, using: box),
+                  let pcm = converted.int16ChannelData, converted.frameLength > 0 else { return }
+            let data = Data(bytes: pcm[0], count: Int(converted.frameLength) * MemoryLayout<Int16>.size)
+            Task { @MainActor in self.send(data) }
+        }
+        inputTapFormat = format
+    }
+
     private func stopEngine() {
-        guard engineRunning else { return }
-        engineRunning = false
         playbackStartTask?.cancel()
         playbackStartTask = nil
         pendingPlayback.removeAll(keepingCapacity: false)
@@ -142,10 +161,11 @@ final class AudioClient: ObservableObject {
         playbackActive = false
         incomingAudio.removeAll(keepingCapacity: false)
         incomingAudioExpectedBytes = 0
-        engine.inputNode.removeTap(onBus: 0)
-        playerNode.stop()
-        engine.stop()
-        engine.detach(playerNode)
+        if engineRunning {
+            playerNode.stop()
+            engine.stop()
+            engineRunning = false
+        }
         micConverterBox.converter = nil
         pendingSends = 0
     }
