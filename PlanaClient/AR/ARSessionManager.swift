@@ -100,7 +100,7 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     private func scaledCameraImage(_ image: CIImage) -> CIImage {
         let longEdge = max(image.extent.width, image.extent.height)
         guard longEdge > cameraLongEdgeLimit else { return image }
-        let ratio = Self.cameraLongEdgeLimit / longEdge
+        let ratio = cameraLongEdgeLimit / longEdge
         let scaled = image.transformed(by: CGAffineTransform(scaleX: ratio, y: ratio))
         // 归一化 extent 原点到 (0,0)，保证 jpegRepresentation 输出区域正确
         return scaled.transformed(by: CGAffineTransform(
