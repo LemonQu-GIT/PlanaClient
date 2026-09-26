@@ -10,6 +10,7 @@ struct ContentView: View {
     @StateObject private var appState = SensorAppState()
     @Environment(\.scenePhase) private var scenePhase
     @State private var isPanelExpanded = true
+    @State private var showStreamSettings = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -54,7 +55,7 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 折叠态：底部胶囊，仅显示连接状态与 FPS
+    // MARK: - 折叠态：底部胶囊，仅显示连接状态、回传 FPS 与网络延迟
 
     private var collapsedPanel: some View {
         HStack(spacing: 10) {
@@ -66,8 +67,11 @@ struct ContentView: View {
             Rectangle()
                 .fill(.quaternary)
                 .frame(width: 1, height: 14)
-            Text("\(appState.arSession.framesPerSecond) FPS")
+            Text("\(appState.streamClient.framesPerSecond) FPS")
                 .font(.subheadline.monospacedDigit().weight(.semibold))
+            Text(appState.streamClient.latencyMs.map { "\($0) ms" } ?? "-- ms")
+                .font(.subheadline.monospacedDigit().weight(.semibold))
+                .foregroundStyle(.secondary)
         }
         .foregroundStyle(.primary)
         .padding(.horizontal, 18)
@@ -93,8 +97,11 @@ struct ContentView: View {
                 Text(appState.webSocket.isConnected ? "Connected" : "Disconnected")
                     .font(.headline)
                 Spacer()
-                Text("\(appState.arSession.framesPerSecond) FPS")
+                Text("\(appState.streamClient.framesPerSecond) FPS")
                     .font(.headline.monospacedDigit())
+                Text(appState.streamClient.latencyMs.map { "\($0) ms" } ?? "--")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
                 Button {
                     isPanelExpanded = false
                 } label: {
@@ -141,6 +148,8 @@ struct ContentView: View {
                 }
             }
             .font(.caption.monospaced())
+
+            streamSettingsSection
         }
         // 圆角 55pt 较大：内容整体向内多缩一档，底部留得最多，
         // 避免底部两侧的文字/按钮压到圆角曲线
@@ -159,11 +168,113 @@ struct ContentView: View {
         .frame(maxHeight: .infinity, alignment: .bottom)
         .ignoresSafeArea(.container, edges: .bottom)
     }
+
+    // MARK: - 串流设置（传出 = 手机→PC 摄像头流；传回 = PC→手机 Godot 回传流）
+
+    private var streamSettingsSection: some View {
+        DisclosureGroup(isExpanded: $showStreamSettings) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Outgoing · Camera → PC")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("Resolution").font(.subheadline)
+                    Spacer()
+                    Picker("Resolution", selection: $appState.cameraLongSide) {
+                        ForEach(ResolutionOption.all) { option in
+                            Text(option.label).tag(option.longSide)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    Picker("FPS", selection: $appState.cameraFps) {
+                        Text("30").tag(30)
+                        Text("60").tag(60)
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                }
+
+                Text("Return · PC → Phone")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("Resolution").font(.subheadline)
+                    Spacer()
+                    Picker("Resolution", selection: $appState.returnLongSide) {
+                        ForEach(ResolutionOption.all) { option in
+                            Text(option.label).tag(option.longSide)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    Picker("FPS", selection: $appState.returnFps) {
+                        Text("30").tag(30)
+                        Text("60").tag(60)
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                }
+                HStack(spacing: 10) {
+                    Text("Bitrate").font(.subheadline)
+                    Slider(value: $appState.returnBitrateMbps, in: 1...50, step: 1)
+                    Text("\(Int(appState.returnBitrateMbps)) Mbps")
+                        .font(.caption.monospacedDigit())
+                        .frame(width: 66, alignment: .trailing)
+                }
+                Text("Return JPEG quality is computed from resolution × fps × bitrate.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.top, 2)
+        } label: {
+            Text("Stream Settings")
+                .font(.subheadline.weight(.semibold))
+        }
+    }
 }
 
 @MainActor
 final class SensorAppState: ObservableObject {
-    @Published var serverURL = "ws://192.168.1.12:8765"
+    // MARK: - 设置（UserDefaults 持久化，didSet 里同步生效/下发）
+    // 传出（手机→PC 摄像头流）
+    @Published var cameraLongSide: Int = (UserDefaults.standard.object(forKey: "cameraLongSide") as? Int) ?? 1280 {
+        didSet {
+            UserDefaults.standard.set(cameraLongSide, forKey: "cameraLongSide")
+            arSession.cameraLongEdgeLimit = CGFloat(cameraLongSide)
+        }
+    }
+    @Published var cameraFps: Int = (UserDefaults.standard.object(forKey: "cameraFps") as? Int) ?? 30 {
+        didSet {
+            UserDefaults.standard.set(cameraFps, forKey: "cameraFps")
+            arSession.outgoingFps = cameraFps
+        }
+    }
+    // 传回（PC→手机 Godot 回传流）：改动即防抖下发给 Godot
+    @Published var returnLongSide: Int = (UserDefaults.standard.object(forKey: "returnLongSide") as? Int) ?? 1920 {
+        didSet {
+            UserDefaults.standard.set(returnLongSide, forKey: "returnLongSide")
+            scheduleSettingsPush()
+        }
+    }
+    @Published var returnFps: Int = (UserDefaults.standard.object(forKey: "returnFps") as? Int) ?? 30 {
+        didSet {
+            UserDefaults.standard.set(returnFps, forKey: "returnFps")
+            scheduleSettingsPush()
+        }
+    }
+    @Published var returnBitrateMbps: Double = (UserDefaults.standard.object(forKey: "returnBitrateMbps") as? Double) ?? 20.0 {
+        didSet {
+            UserDefaults.standard.set(returnBitrateMbps, forKey: "returnBitrateMbps")
+            scheduleSettingsPush()
+        }
+    }
+
+    @Published var serverURL: String = UserDefaults.standard.string(forKey: "serverURL") ?? "ws://192.168.1.12:8765" {
+        didSet {
+            UserDefaults.standard.set(serverURL, forKey: "serverURL")
+        }
+    }
     @Published var isStreaming = false
 
     let webSocket = WebSocketClient()
@@ -172,9 +283,13 @@ final class SensorAppState: ObservableObject {
     let motion = MotionManager()
     let arSession: ARSessionManager
     private var cancellables = Set<AnyCancellable>()
+    private var settingsPushTask: Task<Void, Never>?
 
     init() {
         arSession = ARSessionManager()
+        // 把持久化的传出设置应用到 AR 会话（@Published 默认值不触发 didSet）
+        arSession.cameraLongEdgeLimit = CGFloat(cameraLongSide)
+        arSession.outgoingFps = cameraFps
         arSession.onFrame = { [weak webSocket, weak motion] frame in
             var outbound = frame
             outbound.motion = motion?.latestMotion
@@ -195,6 +310,8 @@ final class SensorAppState: ObservableObject {
                         self.motion.start()
                         self.isStreaming = true
                         self.arSession.isStreaming = true
+                        // 连接建立即下发当前串流设置（Godot 重启后靠它重新对齐）
+                        await self.pushStreamSettings()
                     } else {
                         self.arSession.stop()
                         self.motion.stop()
@@ -207,6 +324,13 @@ final class SensorAppState: ObservableObject {
 
         // 把子 ObservableObject 的变化转发给 SwiftUI（连接状态、FPS、Tracking 等）
         webSocket.objectWillChange
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    self?.objectWillChange.send()
+                }
+            }
+            .store(in: &cancellables)
+        streamClient.objectWillChange
             .sink { [weak self] _ in
                 Task { @MainActor in
                     self?.objectWillChange.send()
@@ -257,6 +381,31 @@ final class SensorAppState: ObservableObject {
                 audioClient.connect(to: audioURL)
             }
             // 传感器不在这里启动：等握手成功 isConnected 变 true 后由 sink 启动
+        }
+    }
+
+    // MARK: - 串流设置下发
+
+    /// 把当前设置以 JSON 文本发到 /phone，中继转发给 Godot（消费 return 部分）
+    func pushStreamSettings() async {
+        guard webSocket.isConnected else { return }
+        let packet = StreamSettingsPacket(
+            type: "stream_settings",
+            camera: .init(longSide: cameraLongSide, fps: cameraFps),
+            `return`: .init(longSide: returnLongSide, fps: returnFps, bitrateMbps: returnBitrateMbps)
+        )
+        guard let data = try? JSONEncoder().encode(packet),
+              let text = String(data: data, encoding: .utf8) else { return }
+        await webSocket.sendText(text)
+    }
+
+    /// 滑动条拖动会连续触发 didSet，防抖 250ms 合并成一次下发
+    private func scheduleSettingsPush() {
+        settingsPushTask?.cancel()
+        settingsPushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.pushStreamSettings()
         }
     }
 
