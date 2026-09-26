@@ -11,6 +11,9 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
 
     var isStreaming = true
     var onFrame: ((SensorFrame) -> Void)?
+    // 每帧（ARKit 60fps）回调当前相机变换，供空间音频做监听者位姿；
+    // 在 ARKit 内部线程调用，消费方自行切线程（避开 30fps 的发送门控）
+    var onCameraTransform: ((simd_float4x4) -> Void)?
 
     // 相机画面发送上限：ARKit 原始帧为 1920x1440，长边超过上限时等比缩小（GPU 侧，
     // 开销极小）；上限即手机端"传出分辨率"档位（2K=2560 会被钳制到原生 1920）。
@@ -46,6 +49,7 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        onCameraTransform?(frame.camera.transform)
         updateStats(frame)
 
         guard isStreaming else { return }

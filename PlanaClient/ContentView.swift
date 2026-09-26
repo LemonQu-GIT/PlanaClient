@@ -11,6 +11,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var isPanelExpanded = true
     @State private var showStreamSettings = false
+    @State private var showAbout = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -133,23 +134,9 @@ struct ContentView: View {
                 .disabled(!appState.webSocket.isConnected)
             }
 
-            Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 6) {
-                GridRow {
-                    Text("Tracking")
-                    Text(appState.arSession.trackingStateText)
-                }
-                GridRow {
-                    Text("Depth")
-                    Text(appState.arSession.hasDepth ? "Available" : "Unavailable")
-                }
-                GridRow {
-                    Text("IMU")
-                    Text(appState.motion.statusText)
-                }
-            }
-            .font(.caption.monospaced())
-
             streamSettingsSection
+
+            aboutSection
         }
         // 圆角 55pt 较大：内容整体向内多缩一档，底部留得最多，
         // 避免底部两侧的文字/按钮压到圆角曲线
@@ -232,6 +219,34 @@ struct ContentView: View {
                 .font(.subheadline.weight(.semibold))
         }
     }
+
+    // MARK: - About：项目信息与 GitHub 链接
+
+    private var aboutSection: some View {
+        DisclosureGroup(isExpanded: $showAbout) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Project by LemonQu")
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                Link(destination: ContentView.projectURL) {
+                    HStack(spacing: 6) {
+                        GitHubMark()
+                            .frame(width: 16, height: 16)
+                        Text("https://github.com/LemonQu-GIT/PlanaClient")
+                            .font(.subheadline)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                }
+            }
+            .padding(.top, 2)
+        } label: {
+            Text("About")
+                .font(.subheadline.weight(.semibold))
+        }
+    }
+
+    static let projectURL = URL(string: "https://github.com/LemonQu-GIT/PlanaClient")!
 }
 
 @MainActor
@@ -295,6 +310,13 @@ final class SensorAppState: ObservableObject {
             outbound.motion = motion?.latestMotion
             Task {
                 await webSocket?.send(frame: outbound)
+            }
+        }
+        // 空间音频：ARKit 60fps 相机位姿喂给 AudioClient（在 ARKit 线程回调，
+        // 切到主线程更新声源位置——转头时声音始终钉在模型的世界方向）
+        arSession.onCameraTransform = { [weak audioClient] transform in
+            Task { @MainActor in
+                audioClient?.updateListenerTransform(transform)
             }
         }
 
@@ -434,6 +456,131 @@ final class SensorAppState: ObservableObject {
     func toggleStreaming() {
         isStreaming.toggle()
         arSession.isStreaming = isStreaming
+    }
+}
+
+// MARK: - GitHub 标志（内联矢量，不引入图片资源）
+//
+// Octocat mark 取自 Simple Icons（24x24 viewBox），路径只用到 M/m/C/c 四种指令，
+// 手写一个极简 SVG path 解析器转成 SwiftUI Path，避免为此增加资产文件与三方依赖。
+
+private struct GitHubMark: View {
+    var body: some View {
+        SVGPathShape(pathData: GitHubMark.octocatPath)
+            .fill(Color.accentColor)
+    }
+
+    static let octocatPath = "M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"
+}
+
+private struct SVGPathShape: Shape {
+    let pathData: String
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        var point = CGPoint.zero
+        var cmd: Character = " "
+        var nums: [Double] = []
+
+        // M 之后的隐式坐标对按线段处理（SVG 规范）
+        func applyGroup(_ values: [Double]) {
+            switch cmd {
+            case "M", "m":
+                let p = CGPoint(x: values[0], y: values[1])
+                point = cmd == "M" ? p : CGPoint(x: point.x + p.x, y: point.y + p.y)
+                path.move(to: point)
+                cmd = cmd == "M" ? "L" : "l"
+            case "L", "l":
+                let p = CGPoint(x: values[0], y: values[1])
+                let target = cmd == "L" ? p : CGPoint(x: point.x + p.x, y: point.y + p.y)
+                path.addLine(to: target)
+                point = target
+            case "C", "c":
+                let c1 = CGPoint(x: values[0], y: values[1])
+                let c2 = CGPoint(x: values[2], y: values[3])
+                let end = CGPoint(x: values[4], y: values[5])
+                if cmd == "C" {
+                    path.addCurve(to: end, control1: c1, control2: c2)
+                    point = end
+                } else {
+                    let a1 = CGPoint(x: point.x + c1.x, y: point.y + c1.y)
+                    let a2 = CGPoint(x: point.x + c2.x, y: point.y + c2.y)
+                    let ae = CGPoint(x: point.x + end.x, y: point.y + end.y)
+                    path.addCurve(to: ae, control1: a1, control2: a2)
+                    point = ae
+                }
+            case "z", "Z":
+                path.closeSubpath()
+            default:
+                break
+            }
+        }
+
+        for token in Self.tokenize(pathData) {
+            switch token {
+            case .command(let c):
+                cmd = c
+                nums = []
+            case .number(let n):
+                nums.append(n)
+                let need = Self.arity(of: cmd)
+                while need > 0, nums.count >= need {
+                    applyGroup(Array(nums.prefix(need)))
+                    nums.removeFirst(need)
+                }
+            }
+        }
+
+        // 24x24 viewBox 等比缩放到目标矩形（图标始终用正方形 frame）
+        let scale = CGAffineTransform(scaleX: rect.width / 24, y: rect.height / 24)
+        return path.applying(scale)
+    }
+
+    private enum Token {
+        case command(Character)
+        case number(Double)
+    }
+
+    private static func arity(of command: Character) -> Int {
+        switch command {
+        case "M", "m", "L", "l": return 2
+        case "C", "c": return 6
+        default: return 0
+        }
+    }
+
+    // SVG 数字可由空白/逗号/正负号/小数点直接分隔（如 "5.373-12" ".82-.577"），
+    // 逐字符扫描：字母即指令，其余按数字读取
+    private static func tokenize(_ text: String) -> [Token] {
+        var tokens: [Token] = []
+        var index = text.startIndex
+        while index < text.endIndex {
+            let ch = text[index]
+            if ch.isLetter {
+                tokens.append(.command(ch))
+                index = text.index(after: index)
+            } else if ch.isWhitespace || ch == "," {
+                index = text.index(after: index)
+            } else {
+                var end = index
+                if text[end] == "-" || text[end] == "+" { end = text.index(after: end) }
+                var seenDot = false
+                while end < text.endIndex {
+                    let c = text[end]
+                    if c.isNumber {
+                        end = text.index(after: end)
+                    } else if c == "." && !seenDot {
+                        seenDot = true
+                        end = text.index(after: end)
+                    } else {
+                        break
+                    }
+                }
+                tokens.append(.number(Double(text[index..<end]) ?? 0))
+                index = end
+            }
+        }
+        return tokens
     }
 }
 
