@@ -61,6 +61,8 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
             camera: CameraInfo(
                 width: Int(scaledSize.width),
                 height: Int(scaledSize.height),
+                rawWidth: CVPixelBufferGetWidth(frame.capturedImage),
+                rawHeight: CVPixelBufferGetHeight(frame.capturedImage),
                 intrinsics: Matrix3x3(frame.camera.intrinsics),
                 transform: Matrix4x4(cameraTransform),
                 pose: CameraPose(cameraTransform)

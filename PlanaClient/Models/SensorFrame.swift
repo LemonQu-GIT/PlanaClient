@@ -13,6 +13,10 @@ struct SensorFrame {
 struct CameraInfo: Codable {
     let width: Int
     let height: Int
+    /// 原始 capturedImage 分辨率（如 1920x1440）。intrinsics 以此分辨率表达，
+    /// PC 端据此把 fx 换算成竖屏垂直 FOV：2*atan(rawWidth/2/fx)。
+    let rawWidth: Int
+    let rawHeight: Int
     let intrinsics: Matrix3x3
     let transform: Matrix4x4
     let pose: CameraPose
