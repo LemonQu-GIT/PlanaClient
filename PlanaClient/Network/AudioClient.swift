@@ -14,6 +14,7 @@ import AVFoundation
 final class AudioClient: ObservableObject {
     @Published private(set) var isConnected = false
 
+    private var task: URLSessionWebSocketTask?
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     // 上行（麦克风→PC）16kHz mono s16：与 server.py 的 ASR 采样率对应

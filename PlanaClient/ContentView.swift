@@ -392,7 +392,7 @@ final class SensorAppState: ObservableObject {
         let packet = StreamSettingsPacket(
             type: "stream_settings",
             camera: .init(longSide: cameraLongSide, fps: cameraFps),
-            `return`: .init(longSide: returnLongSide, fps: returnFps, bitrateMbps: returnBitrateMbps)
+            return: .init(longSide: returnLongSide, fps: returnFps, bitrateMbps: returnBitrateMbps)
         )
         guard let data = try? JSONEncoder().encode(packet),
               let text = String(data: data, encoding: .utf8) else { return }
