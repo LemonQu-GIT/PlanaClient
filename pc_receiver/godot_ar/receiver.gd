@@ -89,7 +89,7 @@ var latest_image := Image.new()
 var virtual_camera := Camera3D.new()
 var world_root := Node3D.new()
 var preview_viewport := SubViewport.new()
-var preview_container := SubViewportContainer.new()
+var model_view := TextureRect.new()
 var camera_view := TextureRect.new()
 var status_label := Label.new()
 var hand_overlay: Control
@@ -162,10 +162,16 @@ func _build_interface() -> void:
 	dof = DofControllerScript.new()
 	dof.build(camera_view, virtual_camera, self, DepthDataScript.DEPTH_UV_ROTATION)
 
-	add_child(preview_container)
-	preview_container.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
-	preview_container.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	preview_container.stretch = true
+	# 模型层显示节点：透明 SubViewport 渲染的模型经它合成到背景上，材质挂模型
+	# 层景深（dof.build_model_layer）。不用 SubViewportContainer 直接显示，是因为
+	# 合成结果需要过一道 canvas_item 着色器才能参与景深模糊
+	model_view.name = "ModelView"
+	model_view.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	model_view.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	model_view.stretch_mode = TextureRect.STRETCH_SCALE
+	model_view.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
+	model_view.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(model_view)
 
 	# 左上角极简 HUD（NVIDIA 风格）：单行小字 = 状态 / FPS / 手数，黑描边保证亮背景下可读
 	status_label.position = Vector2(10, 8)
@@ -180,10 +186,13 @@ func _build_interface() -> void:
 func _build_preview() -> void:
 	preview_viewport.transparent_bg = true
 	preview_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
-	preview_viewport.size = Vector2i(720, 1280)
+	preview_viewport.size = _canvas_size()
 	preview_viewport.msaa_3d = Viewport.MSAA_4X
-	preview_container.add_child(preview_viewport)
+	# SubViewport 挂在根节点下只负责渲染（不经容器显示），画面由 model_view 合成；
+	# 尺寸每帧与画布同步（原 SubViewportContainer.stretch 的职责）
+	add_child(preview_viewport)
 	preview_viewport.add_child(world_root)
+	model_view.texture = preview_viewport.get_texture()
 	world_root.add_child(virtual_camera)
 	virtual_camera.current = true
 	virtual_camera.fov = DEFAULT_FOV_DEGREES
@@ -219,11 +228,14 @@ func _build_preview() -> void:
 	if occlusion.depth_texture != null:
 		dof.set_depth_texture(occlusion.depth_texture)
 	dof.set_skeleton(model_stage.skeleton)
+	# 模型层景深：与背景共享对焦距离/景深总量（须先于 cast_shadow.build，
+	# 后者要把胶囊/相机基写进 dof.model_material）
+	dof.build_model_layer(model_view, preview_viewport, self)
 
 	# 模型投影阴影：把骨骼胶囊在最强关键光下的剪影投到带深度的摄像头背景上
 	# （复用背景景深材质，逐帧解析骨架 → 胶囊 → 着色器 uniform）
 	cast_shadow = CastShadowControllerScript.new()
-	cast_shadow.build(dof.material, virtual_camera, model_stage.skeleton, preview_viewport, DepthDataScript.DEPTH_UV_SCALE)
+	cast_shadow.build([dof.material, dof.model_material], virtual_camera, model_stage.skeleton, preview_viewport, DepthDataScript.DEPTH_UV_SCALE)
 	_setup_character_controller()
 	_setup_motion_client()
 	_setup_cloth()
@@ -301,6 +313,11 @@ func _setup_spring_bones() -> void:
 
 
 func _process(delta: float) -> void:
+	# 模型视口分辨率跟随画布（原 SubViewportContainer.stretch 的职责），保证
+	# 1:1 像素映射——贴地/手部碰撞球都依赖 virtual_camera.unproject 的视口尺寸
+	var canvas := _canvas_size()
+	if preview_viewport.size != canvas:
+		preview_viewport.size = canvas
 	model_stage.update_halo(delta)
 	if AMBIENT_AUTO_ENABLED:
 		_update_ambient_tint(delta)
@@ -400,6 +417,15 @@ func _update_virtual_camera_fov(metadata: Dictionary) -> void:
 
 func _on_frame_post_draw() -> void:
 	frame_publisher.capture_and_send()
+
+
+# 画布设计尺寸（stretch=canvas_items 下 Control 坐标系的大小），模型视口须与
+# 之一致才能保证 1:1 像素映射
+func _canvas_size() -> Vector2i:
+	var sz := get_window().content_scale_size
+	if sz.x <= 0 or sz.y <= 0:
+		return Vector2i(720, 1280)
+	return sz
 
 
 # 从摄像头画面估计环境色温：小图平均色 -> 亮度归一（只取色相，不改变模型亮度）

@@ -26,6 +26,7 @@ const ARShadersLib := preload("res://ar_shaders.gd")
 
 
 var material: ShaderMaterial
+var model_material: ShaderMaterial    # 模型图层景深材质（挂在模型层显示节点上）
 var focus_distance := 0.0            # 当前平滑后的对焦距离（米），0 = 未初始化
 var dof_amount := 0.0                # 景深总量 0~1（模型不可见时淡出）
 
@@ -33,6 +34,8 @@ var _skeleton: Skeleton3D
 var _camera: Camera3D
 var _owner: Node
 var _image_size := Vector2i.ZERO     # 相机图尺寸缓存（blur_texel 换算用）
+var _model_viewport: SubViewport
+var _model_viewport_size := Vector2i.ZERO
 
 
 func build(camera_view: TextureRect, camera: Camera3D, owner_node: Node, depth_uv_rotation: int) -> void:
@@ -51,6 +54,23 @@ func build(camera_view: TextureRect, camera: Camera3D, owner_node: Node, depth_u
 
 func set_skeleton(value: Skeleton3D) -> void:
 	_skeleton = value
+
+
+# 模型图层（透明 SubViewport 的显示 TextureRect）接入同一套景深：focus_distance /
+# dof_amount 每帧随背景一起更新；胶囊与相机基由 cast_shadow_controller 同步写入
+# 背景与模型两份材质。对焦距离 = 模型最近表面，因此模型层模糊只落在「比对焦面
+# 远出近场清晰容差」的身体部分（镜头贴近时的躯干/腿脚、伸向镜头的手反衬出的身体）。
+func build_model_layer(model_view: TextureRect, viewport: SubViewport, owner_node: Node) -> void:
+	var shader := Shader.new()
+	shader.code = ARShadersLib.MODEL_DOF_SHADER_SRC
+	model_material = ShaderMaterial.new()
+	model_material.shader = shader
+	model_material.set_shader_parameter("blur_strength", DOF_BLUR_STRENGTH)
+	model_material.set_shader_parameter("max_blur_px", DOF_MAX_BLUR_PX)
+	model_material.set_shader_parameter("near_sharp_margin", DOF_NEAR_SHARP_MARGIN)
+	model_view.material = model_material
+	_model_viewport = viewport
+	_owner = owner_node
 
 
 # 首次接入深度纹理（1x1 占位）
@@ -88,6 +108,10 @@ func update(delta: float, image_size: Vector2, has_depth: bool, model_visible: b
 		dof_amount = maxf(dof_amount - delta * DOF_AMOUNT_SPEED, 0.0)
 	material.set_shader_parameter("focus_distance", focus_distance)
 	material.set_shader_parameter("dof_amount", dof_amount)
+	if model_material != null:
+		model_material.set_shader_parameter("focus_distance", focus_distance)
+		model_material.set_shader_parameter("dof_amount", dof_amount)
+		_update_model_blur_texel()
 	#if Engine.get_process_frames() % 30 == 0:
 		#print("DOF dbg focus=%.3f amount=%.2f margin=%s has_depth=%s" % [
 		#	focus_distance, dof_amount,
@@ -197,3 +221,15 @@ func _update_blur_texel(image_size: Vector2) -> void:
 	var cover := maxf(canvas.x / fs.x, canvas.y / fs.y)
 	var displayed := fs * cover
 	material.set_shader_parameter("blur_texel", Vector2(1.0 / displayed.x, 1.0 / displayed.y))
+
+
+# 模型层 blur_texel = 画布像素 → 模型视口 UV 的换算系数。模型视口以画布设计分辨率
+# 渲染且显示时无裁剪（1 画布像素 = 1 视口像素），所以 = 1/视口分辨率，尺寸变化才重算
+func _update_model_blur_texel() -> void:
+	if _model_viewport == null:
+		return
+	var sz := Vector2(_model_viewport.size)
+	if sz.x <= 1.0 or sz.y <= 1.0 or sz == Vector2(_model_viewport_size):
+		return
+	_model_viewport_size = Vector2i(sz)
+	model_material.set_shader_parameter("blur_texel", Vector2(1.0 / sz.x, 1.0 / sz.y))

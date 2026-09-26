@@ -11,7 +11,9 @@ extends RefCounted
 # 残余抖动不会直接写进阴影。灯短暂丢失时其能量在检测端缓慢衰减，阴影渐淡而非立即消失。
 #
 # 已知取舍：胶囊是人形体积的近似（头发/裙摆细节不投影），半影为固定窄带；
-# 只有 1 个关键光投影，多光源不叠加阴影。
+# 只有 1 个关键光投影，多光源不叠加阴影。内建实时阴影 + shadow_to_opacity 捕捉面
+# （路线 A）在 gl_compatibility 下实测不可用（透明材质收不到阴影，godot#91496），
+# 已回退；若将来换 Forward+/Mobile 渲染器可重启该方案。
 
 const MAX_CAPSULES := 20            # 与着色器 uniform 数组上限一致
 const SHADOW_MAX_STRENGTH := 0.75   # 阴影最大压暗量（0~1）
@@ -45,7 +47,7 @@ const CAPSULE_SPEC := [
 
 var strength := 0.0  # 当前阴影强度（淡入淡出后），供外部调暗地面假阴影贴片
 
-var _material: ShaderMaterial
+var _materials: Array = []  # [0] = 背景材质，其余为共享胶囊/相机基的材质（模型层景深）
 var _camera: Camera3D
 var _skeleton: Skeleton3D
 var _viewport: SubViewport
@@ -55,47 +57,54 @@ var _has_light := false   # 是否已有跟随中的光源（跨帧滞回状态�
 var _light_pos := Vector3.ZERO  # 平滑后的投影光源世界坐标
 
 
-func build(material: ShaderMaterial, camera: Camera3D, skeleton: Skeleton3D, vp: SubViewport, depth_uv_scale: Vector2) -> void:
-	_material = material
+func build(materials: Array, camera: Camera3D, skeleton: Skeleton3D, vp: SubViewport, depth_uv_scale: Vector2) -> void:
+	_materials = materials
 	_camera = camera
 	_skeleton = skeleton
 	_viewport = vp
-	if _material == null or _skeleton == null:
+	if _materials.is_empty() or _skeleton == null:
 		return
 	_base_scale = maxf(_skeleton.global_transform.basis.get_scale().y, 0.0001)
 	for spec in CAPSULE_SPEC:
 		var a := _skeleton.find_bone(spec[0])
 		var b := _skeleton.find_bone(spec[1]) if spec[1] != "" else -1
 		_bone_indices.append([a, b])
-	_material.set_shader_parameter("shadow_depth_uv_scale", depth_uv_scale)
+	for m in _materials:
+		m.set_shader_parameter("shadow_depth_uv_scale", depth_uv_scale)
 
 
 # 每帧调用：lights 为 OcclusionManager.key_lights（可能为空数组）
 func update(delta: float, lights: Array) -> void:
-	if _material == null:
+	if _materials.is_empty():
 		return
+	var caps_ok := false
 	var target := 0.0
 	if _skeleton != null and is_instance_valid(_skeleton):
 		var pick := _pick_light(lights, delta)
-		if bool(pick["picked"]) and _write_capsules():
+		# 胶囊与相机基每帧都写、与有没有灯光无关：模型层景深（dof_controller 的
+		# 模型模糊材质）同样依赖它们；背景阴影另有 strength 门控，不受影响
+		caps_ok = _write_capsules()
+		if bool(pick["picked"]):
 			target = clampf(float(pick["energy"]), 0.0, 1.0) * SHADOW_MAX_STRENGTH
 	strength = move_toward(strength, target, delta * SHADOW_SPEED)
-	_material.set_shader_parameter("shadow_strength", strength)
-	if strength <= 0.001:
-		_material.set_shader_parameter("shadow_cap_count", 0)
-		return
-	_material.set_shader_parameter("shadow_light_pos", _light_pos)
-	# 虚拟相机世界参数（背景像素 + 深度 → 世界坐标 的重建基）
+	# 虚拟相机世界参数（像素 → 视线/世界坐标 的重建基）
 	var xf := _camera.global_transform
-	_material.set_shader_parameter("shadow_cam_pos", xf.origin)
-	_material.set_shader_parameter("shadow_cam_right", xf.basis.x)
-	_material.set_shader_parameter("shadow_cam_up", xf.basis.y)
-	_material.set_shader_parameter("shadow_cam_back", xf.basis.z)
 	var tan_y := tan(deg_to_rad(_camera.fov) * 0.5)
 	var aspect := 1.0
 	if _viewport != null and _viewport.size.y > 0:
 		aspect = float(_viewport.size.x) / float(_viewport.size.y)
-	_material.set_shader_parameter("shadow_cam_tan", Vector2(tan_y * aspect, tan_y))
+	var cam_tan := Vector2(tan_y * aspect, tan_y)
+	for m in _materials:
+		m.set_shader_parameter("shadow_strength", strength)
+		m.set_shader_parameter("shadow_cam_pos", xf.origin)
+		m.set_shader_parameter("shadow_cam_right", xf.basis.x)
+		m.set_shader_parameter("shadow_cam_up", xf.basis.y)
+		m.set_shader_parameter("shadow_cam_back", xf.basis.z)
+		m.set_shader_parameter("shadow_cam_tan", cam_tan)
+		if caps_ok:
+			m.set_shader_parameter("shadow_light_pos", _light_pos)
+		else:
+			m.set_shader_parameter("shadow_cap_count", 0)
 
 
 # 光源选择（滞回 + 位置平滑）：返回 {"picked": bool, "energy": float}，
@@ -192,8 +201,9 @@ func _write_capsules() -> bool:
 		count += 1
 	if count == 0:
 		return false
-	_material.set_shader_parameter("shadow_cap_count", count)
-	_material.set_shader_parameter("shadow_cap_a", caps_a)
-	_material.set_shader_parameter("shadow_cap_b", caps_b)
-	_material.set_shader_parameter("shadow_cap_r", caps_r)
+	for m in _materials:
+		m.set_shader_parameter("shadow_cap_count", count)
+		m.set_shader_parameter("shadow_cap_a", caps_a)
+		m.set_shader_parameter("shadow_cap_b", caps_b)
+		m.set_shader_parameter("shadow_cap_r", caps_r)
 	return true

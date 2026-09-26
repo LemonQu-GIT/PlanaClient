@@ -190,6 +190,9 @@ func _create_ground_shadow() -> void:
 	mat.set_shader_parameter("softness", Vector2(0.2, 0.5))
 	plane.material = mat
 	_ground_shadow.mesh = plane
+	# 假阴影贴片不参与真实投影：它悬在真阴影捕捉面（cast_shadow_controller）上方，
+	# 若投进 shadow map 会把灯挡住、让整个捕捉面变黑
+	_ground_shadow.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	_world_root.add_child(_ground_shadow)
 
 

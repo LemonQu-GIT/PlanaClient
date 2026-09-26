@@ -304,3 +304,124 @@ void fragment() {
 	COLOR = vec4(result, base.a);
 }
 """
+
+# 模型图层景深（DOF）着色器：模型渲染在透明 SubViewport 里、以 TextureRect 合成到
+# 背景上，此前不参与景深恒定清晰。本材质挂在模型层显示节点上：对每个模型像素求
+# 「视线射线与骨骼胶囊的最近命中深度」（胶囊与虚拟相机基和背景投影阴影共用同一套
+# uniform，CPU 每帧解析骨架写入），比对焦面远出近场清晰容差的身体部分按弥散圆做
+# 盘形模糊——对焦距离就是模型最近表面，所以模糊只落在更远的部位（镜头贴近时的
+# 躯干/腿脚、伸向镜头的手反衬出的身体），与背景虚化出自同一套对焦逻辑。
+# 射线未命中胶囊（模型体积外，如游离发丝）按清晰处理，避免整屏最大模糊污染边缘。
+const MODEL_DOF_SHADER_SRC := """
+shader_type canvas_item;
+
+uniform float focus_distance = 0.0;
+uniform float dof_amount = 0.0;
+uniform float blur_strength = 5.0;
+uniform float max_blur_px = 20.0;
+uniform float near_sharp_margin = 0.5;
+uniform vec2 blur_texel = vec2(0.0);   // 画布像素 → 模型视口 UV（= 1/视口分辨率）
+
+// 与背景投影阴影共用：骨骼胶囊（世界坐标）+ 虚拟相机基（cast_shadow_controller 每帧写入）
+uniform int shadow_cap_count = 0;
+uniform vec3 shadow_cap_a[20];
+uniform vec3 shadow_cap_b[20];
+uniform float shadow_cap_r[20];
+uniform vec3 shadow_cam_pos = vec3(0.0);
+uniform vec3 shadow_cam_right = vec3(1.0, 0.0, 0.0);
+uniform vec3 shadow_cam_up = vec3(0.0, 1.0, 0.0);
+uniform vec3 shadow_cam_back = vec3(0.0, 0.0, 1.0);
+uniform vec2 shadow_cam_tan = vec2(1.0);
+
+float hash12(vec2 p) {
+	vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+	p3 += dot(p3, p3.yzx + 33.33);
+	return fract((p3.x + p3.y) * p3.z);
+}
+
+// 视线射线 vs 全部骨骼胶囊的最近命中距离（无命中返回大数），与
+// dof_controller._ray_capsules_min_hit 同一算法（Ericson 5.1.9 的半线段简化）
+float ray_capsules_min_hit(vec3 origin, vec3 dir) {
+	float best = 1e9;
+	for (int i = 0; i < shadow_cap_count; i++) {
+		vec3 a = shadow_cap_a[i];
+		vec3 b = shadow_cap_b[i];
+		vec3 v = b - a;
+		float vv = dot(v, v);
+		if (vv <= 0.000001) {
+			continue;
+		}
+		// 胶囊两端都在射线反方向 → 整条胶囊在身后，跳过
+		if (dot(a - origin, dir) <= 0.0 && dot(b - origin, dir) <= 0.0) {
+			continue;
+		}
+		vec3 w = origin - a;
+		float dv = dot(dir, v);
+		float dw = dot(dir, w);
+		float vw = dot(v, w);
+		float s = 0.0;
+		float denom = vv - dv * dv;
+		if (denom > 0.000001) {
+			s = clamp((vw - dw * dv) / denom, 0.0, 1.0);
+		} else {
+			s = clamp(vw / vv, 0.0, 1.0);
+		}
+		float t = dv * s - dw;
+		if (t < 0.0) {
+			t = 0.0;
+			s = clamp((vw + t * dv) / vv, 0.0, 1.0);
+		}
+		vec3 diff = origin + dir * t - (a + v * s);
+		float r2 = shadow_cap_r[i] * shadow_cap_r[i];
+		float d2 = dot(diff, diff);
+		if (d2 >= r2) {
+			continue;
+		}
+		float hit_t = t - sqrt(r2 - d2);
+		if (hit_t < 0.0) {
+			hit_t = 0.01;  // 相机在胶囊内部：表面就在眼前
+		}
+		best = min(best, hit_t);
+	}
+	return best;
+}
+
+void fragment() {
+	vec4 base = texture(TEXTURE, UV);
+	float blur_px = 0.0;
+	if (dof_amount > 0.001 && focus_distance > 0.02 && shadow_cap_count > 0) {
+		// 模型层 UV 覆盖整个视口（无裁剪），直接重建该像素的视线方向
+		vec2 ndc = vec2(UV.x * 2.0 - 1.0, 1.0 - UV.y * 2.0);
+		vec3 dir = normalize(shadow_cam_right * (ndc.x * shadow_cam_tan.x)
+				+ shadow_cam_up * (ndc.y * shadow_cam_tan.y) - shadow_cam_back);
+		float model_depth = ray_capsules_min_hit(shadow_cam_pos, dir);
+		if (model_depth < 1e8 && model_depth > focus_distance + near_sharp_margin) {
+			float coc = 1.0 / focus_distance - 1.0 / model_depth;
+			// 近场清晰容差与背景一致：容差内清晰，之后一个容差带宽度渐入全强度
+			float sharp_until = focus_distance + near_sharp_margin;
+			float fade = smoothstep(sharp_until, sharp_until + near_sharp_margin, model_depth);
+			blur_px = clamp(coc * blur_strength, 0.0, max_blur_px) * fade * dof_amount;
+		}
+	}
+	if (blur_px > 0.5) {
+		// 预乘 alpha 盘形模糊（黄金角螺旋 + 逐像素抖动，与背景同款）：rgb 先乘
+		// alpha 再平均，alpha=0 的透明纹素不把颜色拖黑；输出 rgb = 可见纹素均值、
+		// alpha = 覆盖率，失焦边缘以半透明直接融进背景，不发黑
+		vec2 radius_uv = blur_px * blur_texel;
+		float jitter = hash12(FRAGCOORD.xy) * 6.2831853;
+		vec3 rgb_acc = base.rgb * base.a;
+		float a_acc = base.a;
+		for (int i = 1; i <= 16; i++) {
+			float fi = float(i) / 16.0;
+			float ang = float(i) * 2.39996323 + jitter;
+			vec2 off = vec2(cos(ang), sin(ang)) * sqrt(fi) * radius_uv;
+			vec4 c = texture(TEXTURE, UV + off);
+			rgb_acc += c.rgb * c.a;
+			a_acc += c.a;
+		}
+		COLOR = vec4(rgb_acc / max(a_acc, 0.0001), a_acc / 17.0);
+	} else {
+		COLOR = base;
+	}
+}
+"""
