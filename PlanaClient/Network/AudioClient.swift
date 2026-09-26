@@ -1,8 +1,17 @@
 import Foundation
 import AVFoundation
+import simd
 
 /// 音频对讲：麦克风上行 16kHz mono（PC 端 Whisper 转写）；下行 48kHz stereo
-/// s16 PCM 整段接收（audio_begin: 声明总字节数），收齐后经 AVAudioEngine 播放。
+/// s16 PCM 整段接收（audio_begin: 声明总字节数），手机端下混 mono 后经
+/// AVAudioEngine + AVAudioEnvironmentNode 做 HRTF 空间化播放。
+///
+/// 空间音频：声源位置由 PC 低频上报（model_pos JSON，模型发声点的 ARKit
+/// 世界坐标），监听者用 ARKit 相机变换逐帧刷新——每帧把声源世界坐标变换到
+/// 相机局部系（+Y 上、-Z 朝前，与 Apple 3D 音频约定一致）直接作为声源位置，
+/// 监听者保持在原点。转头时局部坐标随帧更新，声像严格钉在模型的世界方向；
+/// 模型位置 10Hz 低频更新只影响模型自身移动的实时性（模型移动很慢，足够）。
+///
 /// 与传感器/回传使用独立的 WebSocket 连接，小音频包不会被大 JPEG 帧阻塞。
 ///
 /// 引擎生命周期（重连闪退修复）：AVAudioEngine 的节点图只在 init 里搭建一次
@@ -17,10 +26,20 @@ final class AudioClient: ObservableObject {
     private var task: URLSessionWebSocketTask?
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
+    // 空间化节点：playerNode -> environmentNode -> mainMixerNode，
+    // 声源位置/监听者按上面的约定更新（渲染算法 .HRTF 在 playerNode 上设置）
+    private let environmentNode = AVAudioEnvironmentNode()
     // 上行（麦克风→PC）16kHz mono s16：与 server.py 的 ASR 采样率对应
     private let pcmFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
-    // 下行（PC→扬声器）48kHz stereo s16：与 server.py 的 BGM_SAMPLE_RATE 对应
-    private let playerFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 2, interleaved: true)!
+    // 播放格式 48kHz mono s16：线上是 48kHz stereo s16（与 server.py 的
+    // BGM_SAMPLE_RATE 对应），但双声道内容是 PC 端 mono 复制展开的，
+    // 进环境节点前下混回 mono（HRTF 定位要 mono 声源）
+    private let playerFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48000, channels: 1, interleaved: true)!
+    // 模型发声点在 ARKit 世界坐标的位置（米）；未收到 model_pos 时默认正前方 2m
+    // （等价于无声像偏置，行为与旧版一致）
+    private var modelWorldPosition = SIMD3<Float>(0, 0, -2)
+    // 最近一帧 ARKit 相机变换（updateListenerTransform 逐帧刷新）
+    private var listenerTransform = matrix_identity_float4x4
     private let playbackPrefetchFrames: AVAudioFrameCount = 38400 // 0.8s @ 48kHz
     private var pendingPlayback: [AVAudioPCMBuffer] = []
     private var pendingPlaybackFrames: AVAudioFrameCount = 0
@@ -43,8 +62,17 @@ final class AudioClient: ObservableObject {
     init() {
         // 节点图一次搭建，终身复用：引擎未运行时也可以 attach/connect（官方推荐用法）
         engine.attach(playerNode)
-        // 48k int16 输入给播放节点，引擎会自动适配硬件输出格式
-        engine.connect(playerNode, to: engine.mainMixerNode, format: playerFormat)
+        engine.attach(environmentNode)
+        // playerNode -> 环境节点（HRTF 空间化 + 距离衰减）-> 主混音
+        engine.connect(playerNode, to: environmentNode, format: playerFormat)
+        engine.connect(environmentNode, to: engine.mainMixerNode, format: nil)
+        playerNode.renderingAlgorithm = .HRTF
+        // 距离衰减：AR 典型距离 1.5~3m，指数衰减（ref/dist^rolloff）别太陡，
+        // 模型走远会自然变小声但不足以完全听不见
+        let attenuation = environmentNode.distanceAttenuationParameters
+        attenuation.distanceAttenuationModel = .exponential
+        attenuation.referenceDistance = 1.0
+        attenuation.rolloffFactor = 1.0
     }
 
     func connect(to urlText: String) {
@@ -228,13 +256,46 @@ final class AudioClient: ObservableObject {
             let message = try await task.receive()
             switch message {
             case .string(let text):
-                beginIncomingAudio(text)
+                if text.hasPrefix("{") {
+                    handleControlMessage(text)
+                } else {
+                    beginIncomingAudio(text)
+                }
             case .data(let data):
                 receiveAudioChunk(data)
             @unknown default:
                 break
             }
         }
+    }
+
+    /// PC 下发的 JSON 控制消息：目前只有 model_pos（模型发声点 ARKit 世界坐标，
+    /// Godot 经 /control 上报、Python 转发，约 10Hz）。未知类型静默忽略。
+    private func handleControlMessage(_ text: String) {
+        guard let data = text.data(using: .utf8),
+              let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              payload["type"] as? String == "model_pos",
+              let values = payload["p"] as? [Any], values.count == 3 else { return }
+        let xyz = values.compactMap { ($0 as? NSNumber)?.doubleValue }
+        guard xyz.count == 3, xyz.allSatisfy({ $0.isFinite }) else { return }
+        modelWorldPosition = SIMD3(Float(xyz[0]), Float(xyz[1]), Float(xyz[2]))
+        updateSourcePosition()
+    }
+
+    /// ARKit 相机变换（60fps，经 ContentView 从 ARKit 线程切到主线程）。
+    /// 只存位姿，声源位置换算在 updateSourcePosition 统一做。
+    func updateListenerTransform(_ transform: simd_float4x4) {
+        listenerTransform = transform
+        updateSourcePosition()
+    }
+
+    /// 把声源世界坐标变换到相机局部系（+Y 上、-Z 朝前，ARKit 与 Apple 3D 音频
+    /// 坐标约定一致），直接作为声源位置；监听者固定在原点。转头时逐帧刷新，
+    /// 声像保持钉在模型的世界方向上。位姿/属性设置对渲染线程是安全的。
+    private func updateSourcePosition() {
+        let local = listenerTransform.inverse * SIMD4<Float>(
+            modelWorldPosition.x, modelWorldPosition.y, modelWorldPosition.z, 1)
+        playerNode.position = AVAudio3DPoint(x: local.x, y: local.y, z: local.z)
     }
 
     private func beginIncomingAudio(_ text: String) {
@@ -263,16 +324,20 @@ final class AudioClient: ObservableObject {
 
     private func schedulePlayback(_ data: Data) {
         guard engineRunning else { return }
+        // 线上是 48k stereo s16（PC 端 mono 复制展开，L/R 一致），取均值下混成
+        // mono 喂空间化渲染器；HRTF 定位要求 mono 声源
         let bytesPerFrame = MemoryLayout<Int16>.size * 2
         let frames = data.count / bytesPerFrame
-        let samples = data.count / MemoryLayout<Int16>.size
         guard frames > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: playerFormat, frameCapacity: AVAudioFrameCount(frames)) else { return }
         buffer.frameLength = AVAudioFrameCount(frames)
         data.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
-            buffer.int16ChannelData![0].update(
-                from: base.assumingMemoryBound(to: Int16.self), count: samples)
+            let source = base.assumingMemoryBound(to: Int16.self)
+            let destination = buffer.int16ChannelData![0]
+            for index in 0..<Int(frames) {
+                destination[index] = Int16((Int32(source[index * 2]) + Int32(source[index * 2 + 1])) >> 1)
+            }
         }
         if playbackStarted {
             scheduleBufferForPlayback(buffer)

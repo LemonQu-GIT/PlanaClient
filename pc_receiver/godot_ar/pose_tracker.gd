@@ -16,12 +16,20 @@ var initial_camera_position := Vector3.ZERO
 var initial_camera_rotation := Quaternion.IDENTITY
 var last_timestamp := 0.0
 
+# 最近一帧的原始 ARKit 相机变换（未做任何转换，手机端 ARKit 世界坐标），
+# 供 godot_to_arkit_map 数值化求两个世界的刚体映射
+var _last_arkit_transform := Transform3D.IDENTITY
+var _has_arkit_transform := false
+
 
 # 返回解析到的位置（Vector3）或 null（无位置数据）。
 # 首帧收到位姿时会把当前相机姿态记为参考系快照。
 func update_pose(metadata: Dictionary, timestamp: float, camera: Camera3D) -> Variant:
 	var rotation: Quaternion = find_quaternion(metadata)
 	var position: Variant = find_position(metadata)
+	if position != null and rotation != Quaternion.IDENTITY:
+		_last_arkit_transform = Transform3D(Basis(rotation), position)
+		_has_arkit_transform = true
 	var converted_rotation := convert_rotation(rotation) if rotation != Quaternion.IDENTITY else Quaternion.IDENTITY
 	var converted_position := convert_position(position) if position != null else Vector3.ZERO
 	if not has_pose_reference and (position != null or rotation != Quaternion.IDENTITY):
@@ -60,7 +68,26 @@ func reset() -> void:
 	initial_camera_position = Vector3.ZERO
 	initial_camera_rotation = Quaternion.IDENTITY
 	has_pose = false
+	_has_arkit_transform = false
 	last_timestamp = 0.0
+
+
+## Godot 世界点 -> ARKit 世界点的刚体映射（返回 Transform3D，直接乘 Vector3 使用）。
+##
+## Godot 世界是相对首帧参考系重定位过的（另叠加开局编辑器机位），与 ARKit 世界
+## 相差一个会话内固定的刚体变换：p_godot = t_M + W·p_arkit。用当前帧的成对位姿
+## 数值化求 W / t_M——虚拟相机的旋转部分 B_g = W·B_a·C⁻¹（C = ARKIT_TO_GODOT，
+## 竖屏/横屏相机局部系差一个绕光轴的固定旋转），故 W = B_g·C·B_a⁻¹；
+## 平移部分 t_M = t_g − W·p_a。求逆后即可把模型（发声点）位置换算回 ARKit
+## 坐标发给手机做空间音频。无原始 ARKit 位姿（编辑器模式/陀螺仪回退）返回 null。
+func godot_to_arkit_map(camera: Camera3D) -> Variant:
+	if not _has_arkit_transform:
+		return null
+	var camera_godot := camera.global_transform
+	var world_rot := camera_godot.basis * ARKIT_TO_GODOT * _last_arkit_transform.basis.inverse()
+	var world_origin := camera_godot.origin - world_rot * _last_arkit_transform.origin
+	var world_rot_inv := world_rot.inverse()
+	return Transform3D(world_rot_inv, world_rot_inv * (-world_origin))
 
 
 func convert_vector(value: Vector3) -> Vector3:

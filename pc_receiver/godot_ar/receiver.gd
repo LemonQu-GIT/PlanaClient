@@ -117,6 +117,12 @@ var ground_y_ready := false
 var _ambient_tint := Color(1.0, 1.0, 1.0)
 var _ambient_timer := 0.0
 
+# 模型位置上报（手机端空间音频声源坐标，ARKit 世界坐标）
+const MODEL_POS_INTERVAL := 0.1  # 上报间隔（秒），10Hz 对缓慢移动的模型足够
+var _model_pos_timer := 0.0
+var _voice_bone_idx := -1
+var _voice_bone_resolved := false
+
 
 func _ready() -> void:
 	started_at = Time.get_ticks_msec() / 1000.0
@@ -343,6 +349,10 @@ func _process(delta: float) -> void:
 	hand_client.poll(delta)
 	frame_publisher.poll(delta)
 	dof.update(delta, latest_image.get_size(), depth_data.has_data, model_stage.imported_scene != null)
+	_model_pos_timer += delta
+	if _model_pos_timer >= MODEL_POS_INTERVAL:
+		_model_pos_timer = 0.0
+		_send_model_pos()
 	_update_hud()
 
 
@@ -564,6 +574,41 @@ func _apply_pan_motion(relative: Vector2) -> void:
 
 func _on_stream_settings(message: Dictionary) -> void:
 	frame_publisher.apply_stream_settings(message)
+
+
+# ---------- 模型位置上报：/control -> Python -> 手机 /audio，空间音频声源坐标 ----------
+
+## 把模型发声点换算到 ARKit 世界坐标后低频上报；手机端用它 + ARKit 相机位姿
+## 计算"声音相对头部"的方向。无 ARKit 位姿（编辑器模式）时跳过，手机端沿用
+## 上一次位置/默认正前方。
+func _send_model_pos() -> void:
+	if model_stage.imported_scene == null:
+		return
+	var map: Variant = pose_tracker.godot_to_arkit_map(virtual_camera)
+	if map == null:
+		return
+	var p: Vector3 = map * _voice_origin_godot()
+	control_client.send_message({
+		"type": "model_pos",
+		"p": [p.x, p.y, p.z],
+	})
+
+
+## 发声点世界坐标（Godot 世界）：优先头部骨骼（跟随动作/蹲起姿态），
+## 骨骼缺失时退回模型原点（脚底）沿模型朝向上移 90% 身高。
+func _voice_origin_godot() -> Vector3:
+	if model_stage.skeleton != null:
+		if not _voice_bone_resolved:
+			_voice_bone_resolved = true
+			for bone_name in ["DEF-head", "head", "ヘッド"]:
+				_voice_bone_idx = model_stage.skeleton.find_bone(bone_name)
+				if _voice_bone_idx >= 0:
+					break
+		if _voice_bone_idx >= 0:
+			return model_stage.skeleton.to_global(
+				model_stage.skeleton.get_bone_global_pose(_voice_bone_idx).origin)
+	return model_stage.imported_scene.global_transform * Vector3(
+		0.0, ModelStageScript.TARGET_MODEL_HEIGHT * 0.9, 0.0)
 
 
 # ---------- Python 控制通道：表情等指令（/control，见 control_client.gd） ----------

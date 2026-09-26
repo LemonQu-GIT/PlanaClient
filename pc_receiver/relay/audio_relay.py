@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import threading
 import time
@@ -287,6 +288,23 @@ async def stream_pcm_to_phones(pcm: bytes, label: str = "audio",
         return 0
     results = await asyncio.gather(*tasks)
     return sum(1 for ok in results if ok)
+
+
+async def broadcast_model_position(position) -> None:
+    """把模型发声点位置（ARKit 世界坐标，米）以 JSON 文本推给所有在线手机。
+
+    Godot 经 /control 低频上报（receiver.gd 约 10Hz，见 _send_model_pos），
+    由 server.py 注册的 handler 转发到这里；手机端空间音频用它 + ARKit 相机
+    位姿计算声源相对头部的方向。无手机接入时静默丢弃。
+    """
+    if not AUDIO_PHONES:
+        return
+    message = json.dumps({"type": "model_pos", "p": [float(v) for v in position]})
+    for websocket in list(AUDIO_PHONES):
+        try:
+            await websocket.send(message)
+        except ConnectionClosed:
+            pass
 
 
 async def _bgm_stream_task(websocket) -> None:

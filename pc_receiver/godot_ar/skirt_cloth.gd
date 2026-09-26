@@ -49,6 +49,15 @@ var hand_collide_enabled := true
 var hand_collider_radius_bonus := 0.02   # 手指碰撞球半径附加（米）
 var hand_push_strength := 0.85           # 手指推动强度 0~1，越大顶得越开
 
+# ---- 手部捏合拉布（每帧由 hand_client 写入，世界坐标）----
+# 捏合开始时吸附捏合点附近的自由质点：inv_mass 置 0 变成随手移动的运动学锚点，
+# 其余布料经距离约束挂在锚点上被拉起；捏合消失（手指张开/手离开画面）即释放，
+# 释放时保留手部最后速度让布料自然回摆。
+var hand_grabs: Array = []               # [{id, pos}]：捏合中手的锚点
+var grab_enabled := true
+var grab_search_radius := 0.15           # 捏合点吸附布料的最大距离（米），捏合点离布超过此值抓不到
+var grab_patch_radius := 0.035           # 捏住时带动的邻域半径（米），捏出一小片「捏住」的布面
+
 # ---- 身体碰撞（髋部，防止裙子穿进腿）----
 var body_collide_enabled := true
 var body_collider_bone := "hips"         # 用于躯干碰撞的骨骼
@@ -85,6 +94,7 @@ var _normal_sign := 1.0  # 叉积法线 → 存储法线的整体符号（镜像
 var _body_bone_idx := -1
 var _followers: Array = []          # 跟随面（内衬/描边）
 var _vert_tris: Array = []          # 外层每个顶点 -> 邻接三角形索引列表（用于绑定查找）
+var _grabs := {}                    # 活动抓取：手 id -> {verts: PackedInt32Array, offsets: PackedVector3Array}
 var _simulation_interval := 0.033
 var _simulation_elapsed := 0.0
 var _pin_edge := "top"
@@ -108,6 +118,9 @@ func configure(params: Dictionary) -> void:
 	pin_y_margin = maxf(0.0, float(params.get("pin_y_margin", pin_y_margin)))
 	hand_collide_enabled = bool(params.get("hand_collide_enabled", hand_collide_enabled))
 	hand_push_strength = clampf(float(params.get("hand_push_strength", hand_push_strength)), 0.0, 1.0)
+	grab_enabled = bool(params.get("grab_enabled", grab_enabled))
+	grab_search_radius = maxf(0.0, float(params.get("grab_search_radius", grab_search_radius)))
+	grab_patch_radius = maxf(0.0, float(params.get("grab_patch_radius", grab_patch_radius)))
 	body_collide_enabled = bool(params.get("body_collide_enabled", body_collide_enabled))
 	body_push_strength = clampf(float(params.get("body_push_strength", body_push_strength)), 0.0, 1.0)
 	_pin_edge = str(params.get("pin_edge", _pin_edge))
@@ -551,6 +564,7 @@ func process_cloth(delta: float) -> void:
 	delta = clampf(delta, 0.0, 0.033)
 	var down := skeleton.global_transform.basis.inverse() * Vector3.DOWN
 	_update_pins()
+	_update_grabs()
 	_integrate(delta, down)
 	for _it in constraint_iterations:
 		_solve_structural()
@@ -572,6 +586,86 @@ func _update_pins() -> void:
 		var target := bp * _pin_bind[p]
 		_pos[i] = target
 		_prev[i] = target
+
+
+# ---- 手部捏合抓取 ----
+# 锚点质点每帧先行钉到捏合点（inv_mass=0，积分/约束/碰撞都不会再动它），
+# 随后 _integrate/_solve/_collide 看到的是「无穷重」的抓取点，布料经约束整体挂上去。
+# 抓取期间保留 prev→pos 的帧间差作为速度，松手瞬间该速度交还 Verlet 积分，布料顺势回摆。
+
+func _update_grabs() -> void:
+	if not grab_enabled:
+		if not _grabs.is_empty():
+			_release_all_grabs()
+		return
+	var alive := {}
+	for g in hand_grabs:
+		if g is Dictionary:
+			alive[int(g.get("id", -1))] = true
+	for id in _grabs.keys():
+		if not alive.has(id):
+			_release_grab(id)
+	for g in hand_grabs:
+		if not g is Dictionary:
+			continue
+		var id := int(g.get("id", -1))
+		var wp: Vector3 = g.get("pos", Vector3.INF)
+		if not is_finite(wp.x) or not is_finite(wp.y) or not is_finite(wp.z):
+			continue
+		var center := skeleton.to_local(wp)
+		if _grabs.has(id):
+			var grab: Dictionary = _grabs[id]
+			var verts: PackedInt32Array = grab["verts"]
+			var offsets: PackedVector3Array = grab["offsets"]
+			for k in verts.size():
+				var i := verts[k]
+				_prev[i] = _pos[i]
+				_pos[i] = center + offsets[k]
+		else:
+			_try_start_grab(id, center)
+
+
+# 新捏合：在吸附半径内找最近的自由质点作锚，再把它 grab_patch_radius 邻域内的
+# 自由质点一起钉住（各记相对捏合点的偏移，整片随手刚体移动，捏住感更实）。
+func _try_start_grab(id: int, center: Vector3) -> void:
+	var anchor := -1
+	var best_d := grab_search_radius
+	for i in _n:
+		if _inv_mass[i] <= 0.0:
+			continue
+		var d := _pos[i].distance_to(center)
+		if d < best_d:
+			best_d = d
+			anchor = i
+	if anchor < 0:
+		return
+	var verts := PackedInt32Array()
+	var offsets := PackedVector3Array()
+	var r2 := grab_patch_radius * grab_patch_radius
+	for i in _n:
+		if _inv_mass[i] <= 0.0:
+			continue
+		if _pos[i].distance_squared_to(_pos[anchor]) <= r2:
+			verts.append(i)
+			offsets.append(_pos[i] - center)
+			_inv_mass[i] = 0.0
+			_prev[i] = _pos[i]  # 抓取瞬间不注入速度
+	_grabs[id] = {"verts": verts, "offsets": offsets}
+
+
+func _release_grab(id: int) -> void:
+	if not _grabs.has(id):
+		return
+	var grab: Dictionary = _grabs[id]
+	var verts: PackedInt32Array = grab["verts"]
+	for k in verts.size():
+		_inv_mass[verts[k]] = 1.0  # prev/pos 保持最后一帧差值，速度自然交还积分器
+	_grabs.erase(id)
+
+
+func _release_all_grabs() -> void:
+	for id in _grabs.keys():
+		_release_grab(id)
 
 
 # Verlet 积分：位置 + 隐式速度，施加重力与空气阻力

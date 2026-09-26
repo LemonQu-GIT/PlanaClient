@@ -5,7 +5,11 @@ import websockets
 
 from ai_main import ai_main
 from relay import control_channel
-from relay.audio_relay import _bgm_stream_task, _handle_audio_phone
+from relay.audio_relay import (
+    _bgm_stream_task,
+    _handle_audio_phone,
+    broadcast_model_position,
+)
 from relay.sensor_relay import _handle_sensor_producer, _handle_sensor_subscriber
 from relay.stats import _stats_task
 from relay.stream_relay import _handle_stream_producer, _handle_stream_subscriber
@@ -27,6 +31,20 @@ from relay.stream_relay import _handle_stream_producer, _handle_stream_subscribe
 #     control_client  -> ws://127.0.0.1:8765/control  Godot 收命令、回报结果
 #
 # 各链路的实现拆在同目录 relay/ 包里（见 relay/__init__.py）。
+
+
+def _forward_model_position(payload: dict):
+    """Godot 上报的模型发声点位置（receiver.gd 约 10Hz）转发到手机 /audio。
+
+    手机端空间音频需要声源的 ARKit 世界坐标；/audio 连接本就是双向的，
+    以 JSON 文本随路下发。返回协程由 control_channel 自动调度。
+    """
+    position = payload.get("p")
+    if payload.get("type") == "model_pos" and isinstance(position, list) and len(position) == 3:
+        return broadcast_model_position(position)
+
+
+control_channel.on_message(_forward_model_position)
 
 
 async def handle(websocket):

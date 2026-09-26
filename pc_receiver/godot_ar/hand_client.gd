@@ -9,6 +9,14 @@ const HAND_WS_URL := "ws://127.0.0.1:8767"
 const HAND_COLLIDER_RADIUS := 0.02     # 手部关键点碰撞球半径（米）
 const HAND_COLLIDER_SAMPLE_RADIUS := 1 # 手部深度采样邻域半径（像素）
 
+# MediaPipe 21 点布局中捏合判定用到的关键点索引
+const LM_THUMB_TIP := 4
+const LM_INDEX_TIP := 8
+const LM_WRIST := 0
+const LM_INDEX_MCP := 5
+const PINCH_ON_RATIO := 0.35   # 拇指尖-食指尖距离 / 手掌尺度，低于此值判定捏合
+const PINCH_OFF_RATIO := 0.50  # 滞回：已捏合时超过此值才判定松开，防抖动
+
 const DepthDataScript := preload("res://depth_data.gd")
 
 var socket := WebSocketPeer.new()
@@ -17,7 +25,10 @@ var hand_count := 0
 var landmarks_uv: Array = []     # 每只手：PackedVector2Array（归一化图像坐标）
 var image_size := Vector2.ZERO   # 手部关键点对应的源图像分辨率
 var world_points: Array = []     # 最近一次同步重建出的手部关键点世界坐标（Vector3，已剔除无效点）
+var pinch_points: Array = []     # 当前捏合中的手：[{id, pos(世界坐标)}]，供布料抓取
 var last_error := ""
+
+var _pinch_state := {}           # 手索引 -> 是否捏合中（带滞回）
 
 var _overlay: Control
 var _depth: DepthDataScript
@@ -52,6 +63,7 @@ func poll(delta: float) -> void:
 		if connected:
 			connected = false
 			hand_count = 0
+			landmarks_uv = []  # 断线即清空，避免最后一帧关键点冻结成永久碰撞/抓取
 			if _overlay != null:
 				_overlay.set_hand_data([], Vector2.ZERO)
 		_reconnect_timer += delta
@@ -89,21 +101,56 @@ func _consume_packet(packet: PackedByteArray) -> void:
 
 
 # 把当前手部关键点重建为世界坐标系下的碰撞球，并同步给弹簧骨与布料模拟器。
-# 重建出的世界坐标点同时存入 world_points，供摸头检测（character_controller）复用。
+# 重建出的世界坐标点同时存入 world_points，供摸头检测（character_controller）复用；
+# 每只手单独做捏合判定，捏合中的手以拇指尖/食指尖中点作为拉布锚点写入 pinch_points。
 func sync_colliders(cloth_simulators: Array, spring_simulator) -> void:
 	var colliders: Array = []
 	world_points.clear()
+	pinch_points.clear()
 	if _depth.has_data and not landmarks_uv.is_empty() and image_size.x > 0.0 and image_size.y > 0.0:
-		for hand in landmarks_uv:
-			for p in hand:
-				var wp := _landmark_to_world(p, image_size)
+		for hi in landmarks_uv.size():
+			var hand: PackedVector2Array = landmarks_uv[hi]
+			var wps := PackedVector3Array()
+			wps.resize(hand.size())
+			for pi in hand.size():
+				var wp := _landmark_to_world(hand[pi], image_size)
+				wps[pi] = wp
 				if _is_finite_vec3(wp):
 					colliders.append({"pos": wp, "radius": HAND_COLLIDER_RADIUS})
 					world_points.append(wp)
+			_update_pinch(hi, wps)
 	for cloth in cloth_simulators:
 		cloth.hand_colliders = colliders
+		cloth.hand_grabs = pinch_points
 	if spring_simulator != null:
 		spring_simulator.hand_colliders = colliders
+
+
+# 单手捏合判定：拇指尖-食指尖距离除以手掌尺度（腕到食指根）得到归一化比例，
+# 用 ON/OFF 双阈值滞回避免临界抖动；深度重建失败的帧直接视为松开。
+func _update_pinch(hand_id: int, wps: PackedVector3Array) -> void:
+	if wps.size() <= LM_INDEX_TIP:
+		_pinch_state[hand_id] = false
+		return
+	var thumb := wps[LM_THUMB_TIP]
+	var index := wps[LM_INDEX_TIP]
+	if not (_is_finite_vec3(thumb) and _is_finite_vec3(index)):
+		_pinch_state[hand_id] = false
+		return
+	var hand_scale := 0.0
+	if wps.size() > LM_INDEX_MCP and _is_finite_vec3(wps[LM_WRIST]) and _is_finite_vec3(wps[LM_INDEX_MCP]):
+		hand_scale = wps[LM_WRIST].distance_to(wps[LM_INDEX_MCP])
+	if hand_scale < 0.01:
+		_pinch_state[hand_id] = false
+		return
+	var ratio := thumb.distance_to(index) / hand_scale
+	if _pinch_state.get(hand_id, false):
+		if ratio >= PINCH_OFF_RATIO:
+			_pinch_state[hand_id] = false
+	elif ratio <= PINCH_ON_RATIO:
+		_pinch_state[hand_id] = true
+	if _pinch_state.get(hand_id, false):
+		pinch_points.append({"id": hand_id, "pos": (thumb + index) * 0.5})
 
 
 ## 供外部（摸头检测）按帧拉取手部关键点世界坐标。
