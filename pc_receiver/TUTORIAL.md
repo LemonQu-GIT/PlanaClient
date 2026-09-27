@@ -399,6 +399,14 @@ L_T(b) = G_T(parent)⁻¹ · G_T(b)  # 目标局部旋转 → set_bone_pose_rota
 "目标 rest 姿势"；再对目标链做一次普通的父子相除得到局部旋转。推导对整条链
 归纳即可验证（父链结果与逐骨一致），这是标准的全局-偏移重定向法。
 
+> **⚠️ 前提：两边 rest 必须是同一解剖姿势。** 本模型 rest 是 A-pose（臂下垂 41.9°，
+> `_audit_retarget.gd` 审计实测），cskel27 是 T-pose——不满足时源"从 T-pose 放下手臂"
+> 的 ~90° 旋转会叠加到已下垂的臂上（手别到身后的"翅膀手"）。修复：臂链
+> （upper_arm/forearm/hand）的偏移多乘一个最短弧 R_swing（rest 臂方向 → T-pose 臂
+> 方向，由 rest 位置自动算出），即 `G_T = G_S · R_swing · R_T`，已实现在
+> `ardy_motion_client.gd` 的 `ARM_TPOSE_FIX`。脊柱骨向量方向的差异（分段不同）不参与
+> 旋转数学，无需补偿；**不需要去 Blender 手动摆 rest**。
+
 Python 端实现（向量化思路，单帧几十微秒级）：
 
 ```python

@@ -101,6 +101,16 @@ func make_material(src: StandardMaterial3D, force_double_sided := false) -> Shad
 	return mat
 
 
+# 材质自发光增益：只调 ALBEDO 的乘法系数（如 Halo 真身提亮），不改动遮挡/环境光参数
+func boost_mesh_materials(mi: MeshInstance3D, boost: float) -> void:
+	if mi == null or mi.mesh == null:
+		return
+	for i in mi.mesh.get_surface_count():
+		var mat := mi.get_surface_override_material(i) as ShaderMaterial
+		if mat != null:
+			mat.set_shader_parameter("albedo_boost", boost)
+
+
 # 全局色温染色：暖灯 Color(1.0, 0.85, 0.7)，冷灯 Color(0.75, 0.85, 1.0) 之类
 func set_ambient_tint(color: Color) -> void:
 	ambient_tint = color

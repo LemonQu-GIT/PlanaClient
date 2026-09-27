@@ -26,11 +26,13 @@ const DepthDataScript := preload("res://depth_data.gd")
 const PoseTrackerScript := preload("res://pose_tracker.gd")
 const ModelStageScript := preload("res://model_stage.gd")
 const ArdyMotionClientScript := preload("res://ardy_motion_client.gd")
+const DEBUG_ARDY_NPZ := ""  # 填 npz 路径 = 启动即循环播放（重定向调试开关）；空 = 走实时流
 const OcclusionManagerScript := preload("res://occlusion_manager.gd")
 const DofControllerScript := preload("res://dof_controller.gd")
 const AmbientLightEstimatorScript := preload("res://ambient_light_estimator.gd")
 const KeyLightDetectorScript := preload("res://key_light_detector.gd")
 const CastShadowControllerScript := preload("res://cast_shadow_controller.gd")
+const HaloGlowScript := preload("res://halo_glow.gd")
 
 const DEFAULT_FOV_DEGREES := 60.0
 # 旧版 iPhone 应用不发原始分辨率时的回退（现役 LiDAR 机型 capturedImage 均为 1920x1440）
@@ -78,6 +80,7 @@ var occlusion: OcclusionManagerScript
 var ambient_estimator  # 环境溢色估计（ambient_light_estimator.gd）
 var key_light_detector  # 三渲二关键光源检测（key_light_detector.gd）
 var cast_shadow  # 模型投影阴影（cast_shadow_controller.gd）
+var halo_glow  # Halo 辉光（halo_glow.gd）
 var dof: DofControllerScript
 
 # UI 与渲染节点
@@ -243,6 +246,10 @@ func _build_preview() -> void:
 	# （复用背景景深材质，逐帧解析骨架 → 胶囊 → 着色器 uniform）
 	cast_shadow = CastShadowControllerScript.new()
 	cast_shadow.build([dof.material, dof.model_material], virtual_camera, model_stage.skeleton, preview_viewport, DepthDataScript.DEPTH_UV_SCALE)
+	# Halo 辉光：掩码视口 + 合成层加法混合（须在 occlusion.prepare 之后，材质工厂才可用）
+	halo_glow = HaloGlowScript.new()
+	halo_glow.build(self, model_stage, occlusion, virtual_camera)
+	halo_glow.process(_canvas_size())
 	_setup_character_controller()
 	_setup_motion_client()
 	_setup_cloth()
@@ -275,6 +282,10 @@ func _setup_motion_client() -> void:
 		return
 	motion_client = ArdyMotionClientScript.new()
 	motion_client.setup(model_stage.skeleton, model_stage)
+	# 重定向调试开关：非空则启动即循环播放该 npz（走与实时流相同的重定向路径，
+	# 便于对照 viser 排查映射；调试完置空即恢复实时流）。
+	if DEBUG_ARDY_NPZ != "" and FileAccess.file_exists(DEBUG_ARDY_NPZ):
+		motion_client.load_npz_loop(DEBUG_ARDY_NPZ)
 
 
 func _setup_cloth() -> void:
@@ -326,6 +337,8 @@ func _process(delta: float) -> void:
 	if preview_viewport.size != canvas:
 		preview_viewport.size = canvas
 	model_stage.update_halo(delta)
+	if halo_glow != null:
+		halo_glow.process(canvas)
 	if AMBIENT_AUTO_ENABLED:
 		_update_ambient_tint(delta)
 	if ambient_estimator != null:
@@ -358,11 +371,10 @@ func _process(delta: float) -> void:
 
 func _physics_process(delta: float) -> void:
 	hand_client.sync_colliders(cloth_simulators, spring_simulator)
-	# ARDY 动作流：先写身体骨骼；动作接管头颈期间停用 look_at（眼球/眨眼/表情不受影响）
+	# ARDY 动作流：先写身体骨骼。头颈骨不在映射表里（HEAD_BONES），look_at
+	# 相机注视常开、与动作互不冲突；眼球/眨眼/表情系统同样不受影响
 	if motion_client != null:
 		motion_client.process_motion(delta)
-		if character_controller != null:
-			character_controller.look_enabled = not motion_client.active
 	if character_controller != null:
 		character_controller.process_character(delta)
 	if spring_simulator != null:

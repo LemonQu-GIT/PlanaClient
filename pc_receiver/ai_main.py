@@ -17,6 +17,7 @@ relay/ardy_motion.py 的 HTTP 薄客户端控制它，服务没开时只打一�
     control_channel.on_message(handler)                 # 收 Godot 上报
     control_channel.set_expression_threadsafe(...)      # 从线程驱动
     ardy_motion.start() / set_prompt(...) / stop()      # ARDY 动作流（转发给 ardy_api_server.py）
+    MOTION_REPERTOIRE / _motion_choreography()          # 动作编排（随机跳跃/走动/跳舞/待机）
 """
 import asyncio
 import random
@@ -24,7 +25,7 @@ import random
 from relay import ardy_motion, audio_relay, control_channel, tts_client
 
 SPEAK_INTERVAL_SEC = 15.0   # 每次问候的间隔
-SPEAK_LOOP_ENABLED = True   # 诊断结束，恢复问候循环
+SPEAK_LOOP_ENABLED = False   # 诊断结束，恢复问候循环
 LIP_SHAPE = "あ"            # 口型形态键（张嘴，expression_catalog.gd 中的真键）
 LIP_MAX = 0.7               # 口型强度上限
 LIP_GAIN = 4.0              # RMS -> 表情值的增益（语音块 RMS 通常 0.02~0.25）
@@ -42,7 +43,20 @@ GREETINGS = [
     "先生、無理しないでくださいね。休んでください。",
 ]
 
-_speak_lock = asyncio.Lock()  # 防止上一段还没说完下一轮又叠加推流
+# 动作编排池（英文 prompt：LLM2Vec 编码器英文最佳）。换动作在下一生成窗生效，
+# ardy 侧自然过渡不重启。走动会真的在摆放点附近走动（LOCK_ROOT_XZ=false）。
+MOTION_REPERTOIRE = [
+    "jumping in place joyfully, hopping on both feet with lively energy",
+    "walking around casually with a relaxed cheerful stride, strolling here and there",
+    "dancing happily, cute rhythmic dance with arm swings and hip sways",
+    "twirling around playfully, light dance steps, spinning with arms out",
+    "standing idle relaxed, subtle weight shifts, breathing softly, occasionally looking around",
+]
+MOTION_SWITCH_SEC_MIN = 18.0   # 每个动作的持续范围（秒），随机取值制造不规律感
+MOTION_SWITCH_SEC_MAX = 30.0
+
+_speak_lock = asyncio.Lock()   # 防止上一段还没说完下一轮又叠加推流
+_motion_task = None            # 动作编排任务引用（防 GC）
 
 
 def _make_mouth_driver():
@@ -61,6 +75,29 @@ def _make_mouth_driver():
     return drive, rest
 
 
+async def _motion_choreography() -> None:
+    """动作编排：每 18~30 秒随机切换跳跃/走动/跳舞/待机。
+
+    说话期间跳过切换（动作由 _speak_once 切到 TALK_PROMPT），说完由
+    _speak_once 随机回到编排池，本任务只负责无语音时段的轮换。
+    """
+    last = None
+    while True:
+        try:
+            await asyncio.sleep(
+                random.uniform(MOTION_SWITCH_SEC_MIN, MOTION_SWITCH_SEC_MAX))
+            if _speak_lock.locked():
+                continue
+            choice = last
+            while choice == last:
+                choice = random.choice(MOTION_REPERTOIRE)
+            last = choice
+            await ardy_motion.set_prompt(choice)
+            print(f"ai_main: motion -> {choice[:48]}...")
+        except Exception as error:
+            print(f"ai_main choreography error: {error}")
+
+
 async def _speak_once() -> None:
     """一个周期：随机问候 -> TTS 合成 -> 推流到手机 + 口型驱动 + 动作切换。"""
     text = random.choice(GREETINGS)
@@ -71,20 +108,22 @@ async def _speak_once() -> None:
         print(
             "ai_main: TTS failed (GPT-SoVITS API started? see relay/tts_client.py header)")
         return
-    # 说话期间动作切到"边说边打手势"，说完回 idle（ardy_motion 内部自然过渡）
+    # 说话期间动作切到"边说边打手势"；说完随机回到编排池（跳跃/走动/跳舞/待机）
     await ardy_motion.set_prompt(ardy_motion.TALK_PROMPT)
     sent = await audio_relay.stream_pcm_to_phones(pcm, "tts", drive)
     await rest()
-    await ardy_motion.set_prompt(ardy_motion.IDLE_PROMPT)
+    await ardy_motion.set_prompt(random.choice(MOTION_REPERTOIRE))
     if not sent:
         print("ai_main: phone audio not on /audio, speech not delivered")
 
 
 async def ai_main() -> None:
-    """AI 主循环入口（当前：每 10s 随机日语问候 + 口型 + ARDY 实时动作流）。"""
+    """AI 主循环入口（问候 + 口型 + 动作编排：随机跳跃/走动/跳舞/待机）。"""
+    global _motion_task
     ardy_motion.start()   # 转发给 ardy_api_server.py（独立进程）；Godot 接入 /control 后自动推帧
+    _motion_task = asyncio.get_running_loop().create_task(_motion_choreography())
     if not SPEAK_LOOP_ENABLED:
-        print("ai_main: greeting loop disabled (diagnostic mode), motion streaming only")
+        print("ai_main: greeting loop disabled (diagnostic mode), motion choreography only")
         return
     while True:
         await asyncio.sleep(SPEAK_INTERVAL_SEC)

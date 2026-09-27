@@ -144,6 +144,10 @@ func _setup_halo() -> void:
 		_halo_base_position = _halo_object.position
 
 
+func get_halo() -> MeshInstance3D:
+	return _halo_object
+
+
 # 收集所有网格在世界空间中的包围盒，合并为一个整体包围盒
 func _gather_mesh_aabb(node: Node, out: Dictionary) -> void:
 	if node is MeshInstance3D:

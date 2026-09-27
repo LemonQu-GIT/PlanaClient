@@ -17,6 +17,7 @@ uniform vec4 emission_color : source_color = vec4(0.0);
 uniform float emission_energy = 1.0;
 uniform bool use_emission = false;
 uniform float brightness = 1.0;
+uniform float albedo_boost = 1.0; // 自发光增益：>1 等比提亮该材质（Halo 辉光的真身提亮），色相不变
 
 // 无阴影环境光影响：保持 unshaded 观感（无投影、无明暗阴影、无轮廓光边），只叠加
 // 环境对颜色的间接影响。关键光不进入本着色器——它只驱动背景上的投影阴影
@@ -119,7 +120,7 @@ void fragment() {
 	if (use_emission) {
 		lit += emission_color.rgb * emission_energy;
 	}
-	ALBEDO = lit * brightness;
+	ALBEDO = lit * brightness * albedo_boost;
 	ALPHA = 1.0 - occ; // 羽化带内的真透明度；occ=0 时恒为 1，观感与不透明一致
 }
 """
@@ -423,5 +424,42 @@ void fragment() {
 	} else {
 		COLOR = base;
 	}
+}
+"""
+
+# Halo 辉光合成着色器：把掩码视口渲染出的 Halo 纯色剪影做同心环盘形模糊，以加法
+# 混合叠在模型层之上。为什么放合成层而不是 Environment 辉光：模型渲染在透明
+# SubViewport 里（gl_compatibility），辉光虽然能在视口内生成，但扩散到 alpha=0
+# 区域的加色会被 alpha 混合丢弃——光晕永远出不了模型剪影。掩码本身就是光色
+# （纯色遮挡材质渲染的 Halo 剪影），模糊即衰减、rgb 即颜色。
+const HALO_GLOW_SHADER_SRC := """
+shader_type canvas_item;
+render_mode blend_add;
+
+uniform float intensity = 1.2;   // 光晕总亮度
+uniform float radius = 0.045;    // 光晕扩散半径（屏幕 UV，0.045 ≈ 屏高 4.5%）
+
+float hash12(vec2 p) {
+	vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+	p3 += dot(p3, p3.yzx + 33.33);
+	return fract((p3.x + p3.y) * p3.z);
+}
+
+void fragment() {
+	// TEXTURE 即叠加层 TextureRect 的纹理（掩码视口画面）；自定义 sampler 若忘绑
+	// 会静默采样到白色，故必须用内建 TEXTURE
+	vec3 acc = texture(TEXTURE, UV).rgb;
+	// 同心环盘形核（4 环 × 8 向）：环间错开半格 + 逐像素抖动打散环状/放射残纹
+	// （稀疏黄金角螺旋在环状细剪影上会拉出旋臂条纹）。加 0.5 常量偏移进一步去相关
+	float jitter = hash12(FRAGCOORD.xy) * 6.2831853 + 0.5;
+	for (int ring = 0; ring < 4; ring++) {
+		float rad = (float(ring) + 0.5) / 4.0 * radius;
+		for (int s = 0; s < 8; s++) {
+			float a = (float(s) + float(ring) * 0.5) * 0.7853982 + jitter;
+			vec2 off = vec2(cos(a), sin(a)) * rad;
+			acc += texture(TEXTURE, UV + off).rgb;
+		}
+	}
+	COLOR = vec4(acc / 33.0 * intensity, 1.0);
 }
 """

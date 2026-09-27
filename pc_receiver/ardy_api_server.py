@@ -169,6 +169,7 @@ def _frame_payload(motion_id: int, start_idx: int, out: dict) -> dict:
     """
     rots = out["global_rot_mats"]   # [T, 27, 3, 3]
     root = out["root_positions"]    # [T, 3]
+    joints = out["posed_joints"]    # [T, 27, 3]
     import torch as _torch
     from ardy.geometry import matrix_to_quaternion  # 延迟导入（依赖 torch）
 
@@ -182,6 +183,9 @@ def _frame_payload(motion_id: int, start_idx: int, out: dict) -> dict:
         frames.append({
             "t": start_idx + i,
             "root": [round(float(v), 4) for v in root[i]],
+            # 脚踝世界坐标（米）：Godot 端两骨 IK 用，保证脚贴地/迈步精确
+            "feet": [[round(float(v), 4) for v in joints[i][25]],   # LeftFoot
+                     [round(float(v), 4) for v in joints[i][21]]],  # RightFoot
             "q": [round(float(v), 5) for v in quats[i].reshape(-1)],
         })
     return {
