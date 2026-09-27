@@ -59,13 +59,15 @@ const DRAG_FORWARD_SPEED := 0.003    # 前后方向（主要）
 const DRAG_LATERAL_SPEED := 0.0025   # 左右方向（辅助）
 
 # 每个目标网格都是一个独立的布料任务，可单独调整物理参数。
-# sample_quantization: 1=完整采样，2/4=把该对象的 CPU 布料采样预算降低为 1/2 或 1/4。
+# sample_cell（米）：>0 = 抽稀模拟——只模拟按空间网格采样的质点子集，渲染网格保留
+# 全部原始顶点（UV/顶点色/索引原样，材质不会错），每个顶点绑到最近粗三角形跟随变形。
+# 大网格（头发/外套）必开，否则 CPU 逐顶点模拟会卡；0 = 全量模拟。
+# simulation_interval（秒）：>0 = 固定模拟步长；0 = 自动（质点多 33ms / 少 16ms）。
 const CLOTH_TASKS := [
-	{"mesh": "skirt", "damping": 0.8, "constraint_iterations": 5, "structural_stiffness": 0.9, "bending_stiffness": 0.7, "gravity": 9.8,"rest_position_strength": 0.08, "rest_position_damping": 0.35, "sample_quantization": 1},
-	#{"mesh": "Hair", "damping": 0.7, "constraint_iterations": 1, "structural_stiffness": 1, "bending_stiffness": 0.1, "gravity": 0, "pin_edge": "top", "pin_y_margin": 0.2, "rest_position_strength": 1, "rest_position_damping": 0.35,"sample_quantization": 1},
-	#{"mesh": "Jacket", "damping": 0.86, "constraint_iterations": 1, "structural_stiffness": 0.8, "bending_stiffness": 0.55, "gravity": 7.0, "pin_edge": "top", "pin_y_margin": 0.4, "rest_position_strength": 0.8, "rest_position_damping": 0.35,"sample_quantization": 1},
-	#{"mesh": "acc hair", "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1, "bending_stiffness":1, "gravity": 0, "pin_region": {"min": Vector3(-0.13, 1.25, -0.10), "max": Vector3(-0.025, 1.38, 0.10)}, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "sample_quantization": 1},
-	#{"mesh": "acc shirt", "damping": 0.84, "constraint_iterations": 3, "structural_stiffness": 0.8, "bending_stiffness": 0.45, "gravity": 9.8, "pin_edge": "top", "pin_y_margin": 0.2,"sample_quantization": 1},
+	{"mesh": "skirt", "damping": 0.8, "constraint_iterations": 5, "structural_stiffness": 0.9, "bending_stiffness": 0.7, "gravity": 9.8, "rest_position_strength": 0.08, "rest_position_damping": 0.35},
+	{"mesh": "Hair", "damping": 0.7, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 0.1, "gravity": 0.0, "pin_edge": "top", "pin_y_margin": 0.2, "rest_position_strength": 1.0, "rest_position_damping": 0.35, "sample_cell": 0.04, "simulation_interval": 0.033},
+	{"mesh": "Jacket", "damping": 0.86, "constraint_iterations": 1, "structural_stiffness": 0.8, "bending_stiffness": 0.55, "gravity": 7.0, "pin_edge": "top", "pin_y_margin": 0.4, "rest_position_strength": 0.8, "rest_position_damping": 0.35, "sample_cell": 0.04, "simulation_interval": 0.033},
+	{"mesh": "acc hair", "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "pin_region": {"min": Vector3(-0.13, 1.25, -0.10), "max": Vector3(-0.025, 1.38, 0.10)}, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033},
 ]
 
 # 模块实例
@@ -317,6 +319,8 @@ func _setup_spring_bones() -> void:
 	spring_simulator = SPRING_BONES_SCRIPT.new()
 	spring_simulator.name = "SpringBones"
 	world_root.add_child(spring_simulator)
+	# 已改为布料模拟的网格（skirt/Hair/Jacket）不再由弹簧骨驱动，避免双重运动；
+	# 刘海/横发/围巾/发饰等仍走弹簧系统（其顶点不在布料网格上）
 	spring_simulator.configure({
 		"stiffness": 0.3,
 		"damping": 0.78,
@@ -325,7 +329,7 @@ func _setup_spring_bones() -> void:
 		"wind_strength": 0.2,
 		"wind_gust": 0.7,
 		"wind_speed": 0.2,
-		"excluded_chain_bases": ["スカート"]
+		"excluded_chain_bases": ["スカート", "後ろ髪", "ロングコート"]
 	})
 	spring_simulator.setup(model_stage.skeleton)
 
