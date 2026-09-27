@@ -68,7 +68,7 @@ PlanaClient/
 │  └─ Models/                 #   Sensor frame data models
 ├─ PlanaClient.xcodeproj      # Xcode project (GitHub Actions builds the IPA from it)
 ├─ PlanaModel/                # Blender source files of the character model
-├─ pc_receiver/               # PC side
+├─ PlanaServer/               # PC side
 │  ├─ server.py               #   Unified relay server (8765, main entry point)
 │  ├─ ai_main.py              #   AI main loop (spawned automatically by server.py)
 │  ├─ ardy_api_server.py      #   Standalone ARDY motion service (8766)
@@ -77,7 +77,7 @@ PlanaClient/
 │  ├─ motions/                #   Offline motion npz files (e.g. dance.npz)
 │  ├─ relay/                  #   Sensor/return-stream/audio/control link implementations + TTS client
 │  ├─ godot_ar/               #   Godot 4 AR rendering project (includes scene.glb model)
-│  ├─ engine/                 #   Bundled Godot 4.7.2 executables
+│  ├─ engine/                 #   Godot 4.7.2 executable (download, not committed)
 │  └─ TUTORIAL.md             #   ARDY integration tutorial (generation → retarget → streaming)
 └─ .github/workflows/         # iOS IPA build workflow
 ```
@@ -91,13 +91,13 @@ PlanaClient/
 - iPhone: a LiDAR-equipped model is recommended (occlusion and grounding depend on depth)
 - External components:
   - [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS) (v2pro, api_v2 mode)
-  - A local install of NVIDIA's ARDY repository (default path `E:\ardy`, including the local LLM2Vec text encoder and weight preparation — see [pc_receiver/TUTORIAL.md](pc_receiver/TUTORIAL.md), Chinese)
-  - MediaPipe: `pip install mediapipe`, and place the [`hand_landmarker.task`](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task) model file into `pc_receiver/`
+  - A local install of NVIDIA's ARDY repository (default path `E:\ardy`, including the local LLM2Vec text encoder and weight preparation — see [PlanaServer/TUTORIAL.md](PlanaServer/TUTORIAL.md), Chinese)
+  - MediaPipe: `pip install mediapipe`, and place the [`hand_landmarker.task`](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task) model file into `PlanaServer/`
 
 ### 1. Install PC dependencies
 
 ```powershell
-cd pc_receiver
+cd PlanaServer
 pip install -r requirements.txt
 pip install mediapipe      # for hand tracking (not in requirements.txt)
 ```
@@ -116,7 +116,7 @@ The Plana GPT/SoVITS weights don't need to be loaded manually: on first synthesi
 **② Unified relay server (main entry point, includes the AI loop)**
 
 ```powershell
-cd pc_receiver
+cd PlanaServer
 python server.py
 ```
 
@@ -139,10 +139,10 @@ First start loads the local LLM2Vec text encoder (CPU, ~1 minute) plus the core 
 ```powershell
 python run_godot.py
 # or directly:
-pc_receiver\engine\Godot_v4.7.2-stable_win64.exe --path pc_receiver\godot_ar
+PlanaServer\engine\Godot_v4.7.2-stable_win64.exe --path PlanaServer\godot_ar
 ```
 
-The Godot 4.7.2 executable is bundled in `pc_receiver/engine/` — no separate install needed.
+Place the portable Godot 4.7.2 executable in `PlanaServer/engine/` (not committed — download it from godotengine.org).
 
 **⑥ Offline motion baking (optional)**
 
@@ -151,7 +151,7 @@ The Godot 4.7.2 executable is bundled in `pc_receiver/engine/` — no separate i
 python generate_motion_offline.py
 ```
 
-Put the resulting npz into `pc_receiver/motions/`; at runtime `ai_main.play_motion_npz(path)` makes Godot loop it (live generation pauses while dancing).
+Put the resulting npz into `PlanaServer/motions/`; at runtime `ai_main.play_motion_npz(path)` makes Godot loop it (live generation pauses while dancing).
 
 ### 3. iPhone installation & connection
 
@@ -211,9 +211,9 @@ Make sure Windows Firewall allows Python inbound on private networks.
 
 ### In-code constants
 
-- Top of `pc_receiver/ai_main.py`: `SPEAK_LOOP_ENABLED` (greeting-loop switch, **False by default = diagnostic mode with motion choreography only**; set True to speak a random Japanese greeting every 15 s), `SPEAK_INTERVAL_SEC`, lip-sync parameters (`LIP_SHAPE`/`LIP_GAIN` etc.), the `MOTION_REPERTOIRE` motion pool
-- Top of `pc_receiver/godot_ar/receiver.gd`: ambient-light auto tinting, ground-snapping smoothing, hand-overlay and other switches
-- Top of `pc_receiver/relay/tts_client.py`: all TTS settings (each overridable via the environment variables above)
+- Top of `PlanaServer/ai_main.py`: `SPEAK_LOOP_ENABLED` (greeting-loop switch, **False by default = diagnostic mode with motion choreography only**; set True to speak a random Japanese greeting every 15 s), `SPEAK_INTERVAL_SEC`, lip-sync parameters (`LIP_SHAPE`/`LIP_GAIN` etc.), the `MOTION_REPERTOIRE` motion pool
+- Top of `PlanaServer/godot_ar/receiver.gd`: ambient-light auto tinting, ground-snapping smoothing, hand-overlay and other switches
+- Top of `PlanaServer/relay/tts_client.py`: all TTS settings (each overridable via the environment variables above)
 
 ## WebSocket protocol
 
@@ -260,4 +260,4 @@ Godot also reports `model_pos` (the model's world-space voice position) at ~10 H
 ## Roadmap
 
 - LLM conversation (microphone uplink + Whisper ASR — the link is already in place)
-- More expressions and material polish (see [pc_receiver/TODO.md](pc_receiver/TODO.md), Chinese)
+- More expressions and material polish (see [PlanaServer/TODO.md](PlanaServer/TODO.md), Chinese)

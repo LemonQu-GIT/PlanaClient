@@ -1,0 +1,326 @@
+extends Node3D
+## 角色控制器：统一管理角色的程序化动作与表情。
+##   1. 头部注视摄像头（延迟转头，头/发/颈部同步）——转发给 MMDBoneAPI.look_at_point；
+##   2. 眼球实时追踪摄像头（无延迟，快于头部，头跟上后眼球自动回中）——MMDBoneAPI 内部完成；
+##   3. 随机眨眼——优先用 まばたき 形态键（scene.glb 已换用无修改器导出版本，
+##      v1.1 带 47 个真形态键）；找不到形态键的模型回退 DEF-lid 骨骼摆动。
+##   4. 摸头互动——手部关键点（receiver 注入 hand_client.get_world_points）接近
+##      头部球体并保持一小段时间时，表情渐变到 笑い；手离开后渐变回 0。
+##      摸头期间（表情强度上来后）暂停随机眨眼，避免眯眼状态上再叠闭眼。
+##   5. 远程表情控制——Python 控制通道（control_client.gd → receiver.gd）下发
+##      set_expression（可带渐变时长），供 AI 主循环驱动表情。摸头期间
+##      笑い 被临时占用，摸头结束后按远程设置的基准值自动恢复。
+## 本节点只负责持有 API 实例、参数与各状态机，每帧转发调用。
+
+# 骨骼动作 API（转头、姿势、手指等统一由它实现）
+const MMDBoneAPIScript := preload("res://mmd_bone_api.gd")
+
+# 眨眼用的形态键名（MMD 标准“闭眼”键）
+const BLINK_SHAPE := "まばたき"
+
+# 摸头时渐变的表情键（expression_catalog.gd 中“笑”真键：眼睛眯起+嘴张开）
+const PET_SHAPE := "笑い"
+
+var api: MMDBoneAPIScript = MMDBoneAPIScript.new()
+
+var skeleton: Skeleton3D
+var camera: Camera3D
+
+# ---- 头部朝向（look-at）调参（转发给 MMDBoneAPI）----
+var look_enabled := true
+var look_speed := 10.0                      # 头转向摄像机的平滑速度，越大越跟手
+var look_delay := 0.2                       # 摄像机目标延迟（秒）
+var max_yaw_deg := 60.0                     # 左右摇头最大角度
+var max_pitch_up_deg := 55.0                # 抬头最大角度
+var max_pitch_down_deg := 45.0              # 低头最大角度
+
+# ---- 眼球追踪（实时、无延迟）----
+var move_eyes := true                       # 眼球实时看向摄像机
+var eye_speed := 20.0                       # 眼球平滑速度，远大于头部，形成“眼先头后”
+var max_eye_angle_deg := 30.0               # 眼球相对头部朝向的最大偏角
+
+# ---- 随机眨眼 ----
+var blink_enabled := true
+var blink_interval_min := 2.0               # 两次眨眼的最小间隔（秒）
+var blink_interval_max := 5.0               # 两次眨眼的最大间隔（秒）
+var blink_duration := 0.22                  # 一次眨眼的总时长（秒）
+var blink_upper_deg := 45.0                 # 形态键缺失时 fallback 骨摆：上眼睑下压角
+var blink_lower_deg := -10.0                # 形态键缺失时 fallback 骨摆：下眼睑角（负=上抬）
+
+# 形态键索引：shape 名 -> [ [MeshInstance3D, blend_shape_idx], ... ]
+var _expression_cache: Dictionary = {}
+# 眨眼专用的缓存列表（setup 时收集，避免每帧查字典）
+var _blink_targets: Array = []
+
+# ---- 摸头互动 ----
+# 判定：手部关键点世界坐标进入“头部球体”并持续 pet_sustain 秒 → 正在摸头。
+# 球体由两眼骨骼（MCH-eye.L/R）中点推出，尺度基准取两眼间距——头部转动、模型
+# 缩放都自动跟随；进/出用不同距离（迟滞）防止临界抖动，短时接触不计入。
+var petting_enabled := true
+var hand_points_provider: Callable = Callable()  # receiver 注入 hand_client.get_world_points
+var pet_radius_scale := 2.0        # 触发半径 = 头部尺寸基准（两眼间距）× 该系数（盖住头发）
+var pet_head_up_scale := 0.5       # 球心位于两眼中点上方的偏移（× 两眼间距）
+var pet_exit_scale := 1.7          # 退出判定半径放大系数（迟滞；须 > 1）
+var pet_sustain := 0.15            # 接触需持续该时长才确认摸头（秒），防手扫过误触发
+var pet_fade_in_time := 0.15       # 摸头确认后表情渐入到满值的时长（秒）
+var pet_fade_out_time := 0.20       # 停止摸头后表情渐出回 0 的时长（秒）
+var pet_blink_block_strength := 0.3  # 摸头表情强度超过该值时暂停眨眼（眼睛已眯起）
+
+# 摸头状态
+var _pet_petting := false
+var _pet_contact_t := 0.0
+var _pet_strength := 0.0
+var _pet_eye_l := -1                        # MCH-eye.L 骨骼索引
+var _pet_eye_r := -1                        # MCH-eye.R 骨骼索引
+var _pet_head := -1                         # head 骨骼索引（眼球缺失时的回退锚点）
+var _pet_neck := -1                         # DEF-spine.003 骨骼索引（回退时的尺寸基准）
+
+# 眨眼状态机
+var _blink_t := 0.0
+var _next_blink := 2.0
+var _blink_phase := -1.0                    # <0 = 等待下次眨眼
+
+# 远程表情渐变状态：shape 名 -> {"from": float, "to": float, "t": float, "dur": float}
+# 注意：眨眼仍每帧直接驱动 まばたき，对该键的远程渐变会被覆盖；
+# 摸头只在摸头期间临时占用 笑い，结束后自动恢复远程基准值（见 _process_petting）。
+var _transitions: Dictionary = {}
+# 远程表情基准值（set_expression 记录）：摸头占用 笑い 结束后按它恢复
+var _remote_expressions: Dictionary = {}
+
+
+func setup(sk: Skeleton3D, cam: Camera3D) -> void:
+	skeleton = sk
+	camera = cam
+	api.setup(skeleton)
+	# 转发调参
+	api.look_enabled = look_enabled
+	api.look_speed = look_speed
+	api.look_delay = look_delay
+	api.max_yaw_deg = max_yaw_deg
+	api.max_pitch_up_deg = max_pitch_up_deg
+	api.max_pitch_down_deg = max_pitch_down_deg
+	api.move_eyes = move_eyes
+	api.eye_speed = eye_speed
+	api.max_eye_angle_deg = max_eye_angle_deg
+	api.blink_upper_deg = blink_upper_deg
+	api.blink_lower_deg = blink_lower_deg
+	_collect_blink_meshes()
+	# 摸头判定用的头部锚点骨骼
+	_pet_eye_l = api.bone_idx("MCH-eye.L")
+	_pet_eye_r = api.bone_idx("MCH-eye.R")
+	_pet_head = api.bone_idx("head")
+	_pet_neck = api.bone_idx("DEF-spine.003")
+	if _expression_targets(PET_SHAPE).is_empty():
+		push_warning("character_controller: 模型没有 %s 形态键，摸头表情无效" % PET_SHAPE)
+
+
+# 每帧入口：头部延迟转头 + 眼球实时追踪 + 随机眨眼 + 表情渐变
+func process_character(delta: float) -> void:
+	if skeleton == null or not is_instance_valid(skeleton):
+		return
+	# look_enabled=false 时完全停写头颈/眼球（npz 播放等场景，头随身体动作）
+	if camera != null and look_enabled:
+		api.look_at_point(camera.global_position, delta)
+	_process_petting(delta)
+	_process_blink(delta)
+	_process_expressions(delta)
+
+
+## 通用表情接口（远程/AI 入口）：设置一个形态键的强度（0=原样，1=完全变形）。
+## 所有含该 blend shape 的 MeshInstance3D 都会被设置（含配饰上的空壳键，无副作用）。
+## duration > 0 时从当前值线性渐变到目标值（每帧在 _process_expressions 推进），
+## 渐变途中再次调用会从当前插值位置重新出发；duration = 0 时立即生效。
+## 请求值会记入 _remote_expressions 作为基准：摸头期间 笑い 被临时占用，
+## 摸头结束后按该基准自动恢复。返回值：命中网格数量（0 = 模型没有该键）。
+func set_expression(shape_name: String, value: float, duration: float = 0.0) -> int:
+	var targets := _expression_targets(shape_name)
+	_remote_expressions[shape_name] = value
+	if duration <= 0.0:
+		_transitions.erase(shape_name)
+		for pair in targets:
+			(pair[0] as MeshInstance3D).set_blend_shape_value(pair[1], value)
+		return targets.size()
+	_transitions[shape_name] = {
+		"from": _current_expression_value(shape_name, targets),
+		"to": value,
+		"t": 0.0,
+		"dur": duration,
+	}
+	return targets.size()
+
+
+## 直接写入一个形态键（本地系统用，如摸头）：不记远程基准、不碰渐变状态。
+func _apply_expression(shape_name: String, value: float) -> void:
+	for pair in _expression_targets(shape_name):
+		(pair[0] as MeshInstance3D).set_blend_shape_value(pair[1], value)
+
+
+## 每帧推进表情渐变：线性插值 from -> to，到达目标后移除（值保持不再改写）。
+func _process_expressions(delta: float) -> void:
+	if _transitions.is_empty():
+		return
+	var done: Array = []
+	for shape_name in _transitions:
+		var tr: Dictionary = _transitions[shape_name]
+		tr["t"] = float(tr["t"]) + delta
+		var k := clampf(float(tr["t"]) / maxf(float(tr["dur"]), 0.0001), 0.0, 1.0)
+		var value := lerpf(float(tr["from"]), float(tr["to"]), k)
+		for pair in _expression_targets(shape_name):
+			(pair[0] as MeshInstance3D).set_blend_shape_value(pair[1], value)
+		if k >= 1.0:
+			done.append(shape_name)
+	for shape_name in done:
+		_transitions.erase(shape_name)
+
+
+## 形态键当前实际值：渐变中取插值当前位置，否则取首个命中网格的现值（无键视为 0）。
+func _current_expression_value(shape_name: String, targets: Array) -> float:
+	if _transitions.has(shape_name):
+		var tr: Dictionary = _transitions[shape_name]
+		var k := clampf(float(tr["t"]) / maxf(float(tr["dur"]), 0.0001), 0.0, 1.0)
+		return lerpf(float(tr["from"]), float(tr["to"]), k)
+	if targets.is_empty():
+		return 0.0
+	var pair: Array = targets[0]
+	return (pair[0] as MeshInstance3D).get_blend_shape_value(pair[1])
+
+
+## 摸头互动：手部关键点接近头部球体 → 表情渐入 PET_SHAPE，手离开后渐出回 0。
+## 每帧调用；接收不到手部数据（未连接/无深度）时视作未摸头，自然衰减。
+func _process_petting(delta: float) -> void:
+	var sphere := _head_sphere()
+	var radius: float = sphere[1]
+	var touching := false
+	if radius > 0.0 and hand_points_provider.is_valid():
+		var nearest := _nearest_hand_distance(sphere[0])
+		if _pet_petting:
+			# 已在摸头：手退到迟滞圈外才算离开
+			if nearest > radius * pet_exit_scale:
+				_pet_petting = false
+				_pet_contact_t = 0.0
+				print("character_controller: 摸头结束")
+			touching = true
+		elif nearest <= radius:
+			# 进入触发圈，需持续 pet_sustain 秒才确认（手扫过不触发）
+			_pet_contact_t += delta
+			if _pet_contact_t >= pet_sustain:
+				_pet_petting = true
+				print("character_controller: 摸头开始")
+		else:
+			_pet_contact_t = 0.0
+	# 表情线性渐变：渐入/渐出各按固定时长，到端点后保持。
+	# 完全空闲（没在摸头、强度已归零）时不再每帧改写 笑い，否则远程表情
+	# 永远会被压成 0；摸头占用结束后，按远程基准值把表情渐变回来。
+	var step := delta / (pet_fade_in_time if touching else pet_fade_out_time)
+	var fading := touching or _pet_strength > 0.0
+	if touching:
+		_pet_strength = minf(_pet_strength + step, 1.0)
+		if _transitions.has(PET_SHAPE):
+			_transitions.erase(PET_SHAPE)  # 摸头占用期间停掉远程渐变，避免双写
+	else:
+		_pet_strength = maxf(_pet_strength - step, 0.0)
+	if fading:
+		_apply_expression(PET_SHAPE, _pet_strength)
+	if not touching and _pet_strength <= 0.0 and not _transitions.has(PET_SHAPE):
+		var remote_value: float = float(_remote_expressions.get(PET_SHAPE, 0.0))
+		var current := _current_expression_value(PET_SHAPE, _expression_targets(PET_SHAPE))
+		if remote_value > 0.0 and absf(current - remote_value) > 0.001:
+			_transitions[PET_SHAPE] = {
+				"from": current,
+				"to": remote_value,
+				"t": 0.0,
+				"dur": pet_fade_out_time,
+			}
+
+
+## 头部球体 [中心(世界坐标), 半径(米)]。
+## 优先以两眼中点为锚、两眼间距为尺度（自动跟随头部姿势与模型缩放）；
+## 找不到眼球骨骼时回退 head 骨骼，以 head→颈部骨距为尺度；都缺失则半径 0（永不触发）。
+func _head_sphere() -> Array:
+	var center := Vector3.ZERO
+	var unit := 0.0
+	if _pet_eye_l >= 0 and _pet_eye_r >= 0:
+		var l := _bone_world_pos(_pet_eye_l)
+		var r := _bone_world_pos(_pet_eye_r)
+		center = (l + r) * 0.5
+		unit = l.distance_to(r)
+	if unit <= 0.0 and _pet_head >= 0:
+		center = _bone_world_pos(_pet_head)
+		if _pet_neck >= 0:
+			unit = center.distance_to(_bone_world_pos(_pet_neck))
+	return [center + Vector3.UP * (unit * pet_head_up_scale), unit * pet_radius_scale]
+
+
+## 手部关键点到头部球心的最近距离（无手部数据时返回 INF）。
+func _nearest_hand_distance(center: Vector3) -> float:
+	var nearest := INF
+	for p in hand_points_provider.call():
+		if p is Vector3:
+			nearest = minf(nearest, center.distance_to(p))
+	return nearest
+
+
+## 骨骼关节点的世界坐标（与 look_at_point 的取法一致）。
+func _bone_world_pos(idx: int) -> Vector3:
+	return skeleton.to_global(skeleton.get_bone_global_pose(idx).origin)
+
+
+## 随机眨眼：sin 曲线驱动一次“闭→睁”，间隔随机。
+## 优先形态键（まばたき），模型没有该键时回退骨骼摆动。
+## 摸头表情（笑い）眯眼期间暂停眨眼；若眨到一半被摸头打断，立即复位睁眼。
+func _process_blink(delta: float) -> void:
+	if not blink_enabled:
+		return
+	if _pet_strength > pet_blink_block_strength:
+		if _blink_phase >= 0.0:
+			_blink_phase = -1.0
+			_blink_t = 0.0
+			_next_blink = randf_range(blink_interval_min, blink_interval_max)
+			if not _blink_targets.is_empty():
+				for pair in _blink_targets:
+					(pair[0] as MeshInstance3D).set_blend_shape_value(pair[1], 0.0)
+			else:
+				api.set_blink(0.0)
+		return
+	if _blink_phase < 0.0:
+		_blink_t += delta
+		if _blink_t >= _next_blink:
+			_blink_phase = 0.0
+		return
+	_blink_phase += delta / blink_duration
+	var amount := sin(minf(_blink_phase, 1.0) * PI)
+	if not _blink_targets.is_empty():
+		for pair in _blink_targets:
+			(pair[0] as MeshInstance3D).set_blend_shape_value(pair[1], amount)
+	else:
+		api.set_blink(amount)
+	if _blink_phase >= 1.0:
+		_blink_phase = -1.0
+		_blink_t = 0.0
+		_next_blink = randf_range(blink_interval_min, blink_interval_max)
+
+
+# 收集含 まばたき 形态键的网格（从骨架 owner 找到 glb 场景根再整树遍历）
+func _collect_blink_meshes() -> void:
+	_blink_targets = _expression_targets(BLINK_SHAPE)
+	if _blink_targets.is_empty():
+		push_warning("character_controller: 模型没有 %s 形态键，眨眼回退骨骼摆动" % BLINK_SHAPE)
+	else:
+		print("character_controller: 眨眼走形态键，命中 %d 个网格" % _blink_targets.size())
+
+
+func _expression_targets(shape_name: String) -> Array:
+	if _expression_cache.has(shape_name):
+		return _expression_cache[shape_name]
+	var targets: Array = []
+	if skeleton != null and is_instance_valid(skeleton):
+		var root: Node = skeleton.owner
+		if root == null:
+			root = skeleton
+		for n in root.find_children("*", "MeshInstance3D", true, false):
+			var mi := n as MeshInstance3D
+			var idx := mi.find_blend_shape_by_name(shape_name)
+			if idx >= 0:
+				targets.append([mi, idx])
+	_expression_cache[shape_name] = targets
+	return targets

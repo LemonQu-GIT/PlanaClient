@@ -1,0 +1,86 @@
+import asyncio
+import os
+
+import websockets
+
+from ai_main import ai_main
+from relay import control_channel
+from relay.audio_relay import (
+    _bgm_stream_task,
+    _handle_audio_phone,
+    broadcast_model_position,
+)
+from relay.sensor_relay import _handle_sensor_producer, _handle_sensor_subscriber
+from relay.stats import _stats_task
+from relay.stream_relay import _handle_stream_producer, _handle_stream_subscriber
+
+# 统一中继服务器（原 server.py + stream_server.py 合并）：
+# 单端口（默认 8765），按 URL path 区分四种角色：
+#
+#   iPhone (Swift)
+#     WebSocketClient -> ws://<pc>:8765/phone      发布传感器帧（JPEG+深度+位姿）
+#     StreamClient    -> ws://<pc>:8765/subscribe   订阅 Godot 回传画面（JPEG）
+#     AudioClient     -> ws://<pc>:8765/audio       上行麦克风（Whisper 转写）/下行测试音频
+#   Godot (receiver.gd)
+#     socket          -> ws://127.0.0.1:8765/sensor   订阅传感器帧
+#     return_socket   -> ws://127.0.0.1:8765/publish  发布回传画面
+#   hand_tracker.py
+#     relay           -> ws://127.0.0.1:8765/sensor   订阅传感器帧
+#                        （连接后发文本 "hand-tracker" 标识，转发时剥离深度）
+#   Python 指令通道（AI 主循环 / send_expression.py 手动测试脚本）
+#     control_client  -> ws://127.0.0.1:8765/control  Godot 收命令、回报结果
+#
+# 各链路的实现拆在同目录 relay/ 包里（见 relay/__init__.py）。
+
+
+def _forward_model_position(payload: dict):
+    """Godot 上报的模型发声点位置（receiver.gd 约 10Hz）转发到手机 /audio。
+
+    手机端空间音频需要声源的 ARKit 世界坐标；/audio 连接本就是双向的，
+    以 JSON 文本随路下发。返回协程由 control_channel 自动调度。
+    """
+    position = payload.get("p")
+    if payload.get("type") == "model_pos" and isinstance(position, list) and len(position) == 3:
+        return broadcast_model_position(position)
+
+
+control_channel.on_message(_forward_model_position)
+
+
+async def handle(websocket):
+    path = websocket.request.path
+    if path.endswith("/publish"):
+        await _handle_stream_producer(websocket)
+    elif path.endswith("/subscribe"):
+        await _handle_stream_subscriber(websocket)
+    elif path.endswith("/phone"):
+        await _handle_sensor_producer(websocket)
+    elif path.endswith("/audio"):
+        # await _bgm_stream_task(websocket)  # 先发一段测试音频，建立抖动缓冲
+        await _handle_audio_phone(websocket)
+    elif path.endswith("/control"):
+        await control_channel._handle_control_client(websocket)
+    else:
+        # /sensor 及无路径的旧客户端一律按传感器订阅端处理
+        await _handle_sensor_subscriber(websocket)
+
+
+async def main() -> None:
+    host = os.environ.get("PLANA_WS_HOST", "0.0.0.0")
+    port = int(os.environ.get("PLANA_WS_PORT", "8765"))
+    print(f"unified relay listening on ws://{host}:{port}")
+    print("  phone  publishes sensors to       /phone")
+    print("  godot / hand-tracker subscribe    /sensor")
+    print("  godot publishes return stream to  /publish")
+    print("  phone subscribes return stream at /subscribe")
+    print("  phone audio (asr+test bgm) at     /audio")
+    print("  control commands (expressions) at /control")
+    # compression=None：默认的 permessage-deflate 会对 JPEG/深度载荷逐帧做空转压缩，
+    # CPU 开销大而 JPEG 几乎压不动；深度压缩改在转发时显式完成。
+    control_channel.set_main_loop(asyncio.get_running_loop())
+    async with websockets.serve(handle, host, port, max_size=64 * 1024 * 1024, compression=None):
+        await asyncio.gather(asyncio.Future(), _stats_task(), ai_main())
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

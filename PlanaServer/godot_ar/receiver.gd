@@ -1,0 +1,731 @@
+extends Control
+
+# 主控制器（协调层）：负责组装各模块并驱动帧循环，具体逻辑见各模块：
+#   ar_shaders.gd       着色器源码
+#   depth_data.gd       深度解码与采样
+#   pose_tracker.gd     ARKit 位姿坐标系转换与积分
+#   sensor_client.gd    /sensor 传感器 WebSocket（图像/深度/位姿原始帧）
+#   hand_client.gd      手部追踪 WebSocket + 手部碰撞球同步
+#   control_client.gd   /control 控制 WebSocket（Python 下发表情等指令）
+#   frame_publisher.gd  渲染画面 JPEG 回传
+#   model_stage.gd      模型加载/等比缩放/变换/地面阴影/Halo 浮动
+#   occlusion_manager.gd 深度遮挡材质与深度纹理
+#   dof_controller.gd   摄像头背景景深
+
+const HAND_OVERLAY_SCRIPT := preload("res://hand_overlay.gd")
+const CHARACTER_CONTROLLER_SCRIPT := preload("res://character_controller.gd")
+const SKIRT_CLOTH_SCRIPT := preload("res://skirt_cloth.gd")
+const SPRING_BONES_SCRIPT := preload("res://spring_bones.gd")
+
+# 拆分出的模块（preload 引用，避免依赖 class_name 全局缓存）
+const SensorClientScript := preload("res://sensor_client.gd")
+const HandClientScript := preload("res://hand_client.gd")
+const ControlClientScript := preload("res://control_client.gd")
+const FramePublisherScript := preload("res://frame_publisher.gd")
+const DepthDataScript := preload("res://depth_data.gd")
+const PoseTrackerScript := preload("res://pose_tracker.gd")
+const ModelStageScript := preload("res://model_stage.gd")
+const ArdyMotionClientScript := preload("res://ardy_motion_client.gd")
+const DEBUG_ARDY_NPZ := ""  # 填 npz 路径 = 启动即循环播放（重定向调试开关）；空 = 走实时流
+const OcclusionManagerScript := preload("res://occlusion_manager.gd")
+const DofControllerScript := preload("res://dof_controller.gd")
+const AmbientLightEstimatorScript := preload("res://ambient_light_estimator.gd")
+const KeyLightDetectorScript := preload("res://key_light_detector.gd")
+const CastShadowControllerScript := preload("res://cast_shadow_controller.gd")
+const HaloGlowScript := preload("res://halo_glow.gd")
+
+const DEFAULT_FOV_DEGREES := 60.0
+# 旧版 iPhone 应用不发原始分辨率时的回退（现役 LiDAR 机型 capturedImage 均为 1920x1440）
+const FALLBACK_RAW_IMAGE_WIDTH := 1920.0
+
+# 是否在摄像头画面上绘制手部关键点蓝线（hand_overlay）；运行时也可调 hand_overlay.set_draw_enabled()
+const SHOW_HAND_OVERLAY := false
+
+# 环境色温自动估计：定期把摄像头帧缩成小图取平均色，经亮度归一后作为模型全局染色，
+# 指数平滑避免画面内容突变导致颜色跳变。关掉后可回退到手动指定的 AMBIENT_TINT_FALLBACK。
+const AMBIENT_AUTO_ENABLED := true
+const AMBIENT_TINT_FALLBACK := Color(0.9, 0.87, 0.72)  # 手动模式下的暖色示例
+const AMBIENT_SAMPLE_INTERVAL := 0.5                   # 采样间隔（秒）
+const AMBIENT_SMOOTH := 0.8                            # 每次采样向目标色趋近的比例
+const AMBIENT_SATURATION := 0.5                       # 染色饱和度折减，1.0 = 直接用画面平均色
+
+# 地面贴合平滑（model_position.y 由深度反投影驱动）
+const GROUND_SMOOTH := 0.3           # 地面高度平滑系数（每帧趋近比例）
+const GROUND_MAX_STEP := 0.05        # 每帧允许的最大高度变化（米），防止遮挡时瞬移
+const GROUND_JUMP_REJECT := 0.3      # 单帧高度跳变超过此值视为遮挡，仅按最大步进逼近
+
+# 鼠标拖拽移动速度（米/像素）
+const DRAG_FORWARD_SPEED := 0.003    # 前后方向（主要）
+const DRAG_LATERAL_SPEED := 0.0025   # 左右方向（辅助）
+
+# 每个目标网格都是一个独立的布料任务，可单独调整物理参数。
+# sample_cell（米）：>0 = 抽稀模拟——只模拟按空间网格采样的质点子集，渲染网格保留
+# 全部原始顶点（UV/顶点色/索引原样，材质不会错），每个顶点绑到最近粗三角形跟随变形。
+# 大网格（头发/外套）必开，否则 CPU 逐顶点模拟会卡；0 = 全量模拟。
+# simulation_interval（秒）：>0 = 固定模拟步长；0 = 自动（质点多 33ms / 少 16ms）。
+const CLOTH_TASKS := [
+	{"mesh": "skirt", "damping": 0.8, "constraint_iterations": 5, "structural_stiffness": 0.9, "bending_stiffness": 0.7, "gravity": 9.8, "rest_position_strength": 0.08, "rest_position_damping": 0.35},
+	{"mesh": "Hair", "damping": 0.7, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 0.1, "gravity": 0.0, "pin_edge": "top", "pin_y_margin": 0.2, "rest_position_strength": 1.0, "rest_position_damping": 0.35, "sample_cell": 0.04, "simulation_interval": 0.033},
+	{"mesh": "Jacket", "damping": 0.86, "constraint_iterations": 1, "structural_stiffness": 0.8, "bending_stiffness": 0.55, "gravity": 7.0, "pin_edge": "top", "pin_y_margin": 0.4, "rest_position_strength": 0.8, "rest_position_damping": 0.35, "sample_cell": 0.04, "simulation_interval": 0.033},
+	{"mesh": "acc hair", "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "pin_region": {"min": Vector3(-0.13, 1.25, -0.10), "max": Vector3(-0.025, 1.38, 0.10)}, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033},
+]
+
+# 模块实例
+var sensor_client := SensorClientScript.new()
+var hand_client: HandClientScript
+var control_client := ControlClientScript.new()
+var frame_publisher := FramePublisherScript.new()
+var depth_data := DepthDataScript.new()
+var pose_tracker := PoseTrackerScript.new()
+var model_stage := ModelStageScript.new()
+var occlusion: OcclusionManagerScript
+var ambient_estimator  # 环境溢色估计（ambient_light_estimator.gd）
+var key_light_detector  # 三渲二关键光源检测（key_light_detector.gd）
+var cast_shadow  # 模型投影阴影（cast_shadow_controller.gd）
+var halo_glow  # Halo 辉光（halo_glow.gd）
+var dof: DofControllerScript
+
+# UI 与渲染节点
+var started_at := 0.0
+var frames := 0
+var last_error := ""
+var camera_texture: ImageTexture
+var latest_image := Image.new()
+var virtual_camera := Camera3D.new()
+var world_root := Node3D.new()
+var preview_viewport := SubViewport.new()
+var model_view := TextureRect.new()
+var camera_view := TextureRect.new()
+var status_label := Label.new()
+var hand_overlay: Control
+
+# 角色动画 / 物理模拟
+var character_controller  # 角色控制器（character_controller.gd 的实例）
+var motion_client  # ARDY 实时动作流客户端（ardy_motion_client.gd，Python 经 /control 推帧）
+var cloth_simulators: Array = []  # 仍使用布料模拟的对象
+var spring_simulator  # 头发/大衣/配饰共享的弹簧骨模拟器
+
+# 编辑器（未追踪到 AR 位姿时）的环视视角
+var editor_target := Vector3(0.0, 0.0, -2.0)
+var editor_yaw := 0.0
+var editor_pitch := 0.08
+var editor_distance := 3.0
+var orbit_dragging := false
+var pan_dragging := false
+var view_initialized := false
+
+# 地面贴合状态
+var ground_y := 0.0
+var ground_y_ready := false
+
+# 环境色温估计状态
+var _ambient_tint := Color(1.0, 1.0, 1.0)
+var _ambient_timer := 0.0
+
+# 模型位置上报（手机端空间音频声源坐标，ARKit 世界坐标）
+const MODEL_POS_INTERVAL := 0.1  # 上报间隔（秒），10Hz 对缓慢移动的模型足够
+var _model_pos_timer := 0.0
+var _voice_bone_idx := -1
+var _voice_bone_resolved := false
+
+
+func _ready() -> void:
+	started_at = Time.get_ticks_msec() / 1000.0
+	_build_interface()
+	_build_preview()
+	_build_hand_overlay()
+	sensor_client.frame_received.connect(_on_sensor_frame)
+	sensor_client.touch_received.connect(_on_touch_message)
+	sensor_client.settings_received.connect(_on_stream_settings)
+	sensor_client.connect_socket()
+	control_client.command_received.connect(_on_control_command)
+	control_client.connect_socket()
+	hand_client = HandClientScript.new()
+	hand_client.setup(hand_overlay, depth_data, virtual_camera, preview_viewport)
+	hand_client.connect_socket()
+	# 摸头互动：把手部关键点世界坐标的获取方式注入角色控制器
+	if character_controller != null:
+		character_controller.hand_points_provider = hand_client.get_world_points
+	frame_publisher.setup(self)
+	frame_publisher.connect_socket()
+	RenderingServer.frame_post_draw.connect(_on_frame_post_draw)
+	set_process(true)
+	set_physics_process(true)
+
+
+func _build_interface() -> void:
+	var background := ColorRect.new()
+	background.color = Color("#080b10")
+	background.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	background.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(background)
+
+	camera_view.name = "LiveCamera"
+	camera_view.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	camera_view.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	camera_view.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+	camera_view.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
+	camera_view.modulate = Color.WHITE
+	camera_view.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	camera_view.visible = true
+	add_child(camera_view)
+	camera_texture = ImageTexture.create_from_image(Image.create(1, 1, false, Image.FORMAT_RGB8))
+	camera_view.texture = camera_texture
+	dof = DofControllerScript.new()
+	dof.build(camera_view, virtual_camera, self, DepthDataScript.DEPTH_UV_ROTATION)
+
+	# 模型层显示节点：透明 SubViewport 渲染的模型经它合成到背景上，材质挂模型
+	# 层景深（dof.build_model_layer）。不用 SubViewportContainer 直接显示，是因为
+	# 合成结果需要过一道 canvas_item 着色器才能参与景深模糊
+	model_view.name = "ModelView"
+	model_view.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	model_view.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	model_view.stretch_mode = TextureRect.STRETCH_SCALE
+	model_view.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
+	model_view.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(model_view)
+
+	# 左上角极简 HUD（NVIDIA 风格）：单行小字 = 状态 / FPS / 手数，黑描边保证亮背景下可读
+	status_label.position = Vector2(10, 8)
+	status_label.add_theme_font_size_override("font_size", 14)
+	status_label.add_theme_color_override("font_color", Color("#8ef0c7"))
+	status_label.add_theme_constant_override("outline_size", 4)
+	status_label.add_theme_color_override("font_outline_color", Color(0.0, 0.0, 0.0, 0.55))
+	status_label.text = "Disconnected"
+	add_child(status_label)
+
+
+func _build_preview() -> void:
+	preview_viewport.transparent_bg = true
+	preview_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	preview_viewport.size = _canvas_size()
+	preview_viewport.msaa_3d = Viewport.MSAA_4X
+	# SubViewport 挂在根节点下只负责渲染（不经容器显示），画面由 model_view 合成；
+	# 尺寸每帧与画布同步（原 SubViewportContainer.stretch 的职责）
+	add_child(preview_viewport)
+	preview_viewport.add_child(world_root)
+	model_view.texture = preview_viewport.get_texture()
+	world_root.add_child(virtual_camera)
+	virtual_camera.current = true
+	virtual_camera.fov = DEFAULT_FOV_DEGREES
+	virtual_camera.near = 0.01
+	virtual_camera.far = 50.0
+	# 关键光由摄像头亮斑检测得到（见 key_light_detector.gd），仅用于模型投影阴影；
+	# 模型材质本身是 unshaded 平光（自定义着色器不读任何灯光，也不用场景 DirectionalLight3D）
+	model_stage.setup(world_root)
+	model_stage.load_scene()
+	if model_stage.last_error != "":
+		last_error = model_stage.last_error
+	occlusion = OcclusionManagerScript.new()
+	occlusion.setup(depth_data, DepthDataScript.DEPTH_UV_ROTATION, DepthDataScript.DEPTH_UV_SCALE)
+	occlusion.prepare(model_stage.imported_scene)
+
+	# 无阴影环境光影响（纯着色器近似 GI：无投影、无明暗阴影，只改变颜色）
+	# 全局色温：默认从摄像头画面自动估计（见 _update_ambient_tint）；
+	# 需要固定色温时把 AMBIENT_AUTO_ENABLED 设为 false，用 AMBIENT_TINT_FALLBACK 手动指定。
+	if not AMBIENT_AUTO_ENABLED:
+		occlusion.set_ambient_tint(AMBIENT_TINT_FALLBACK)
+	# 局部溢色：从摄像头画面 + 深度图自动提取彩色溢色源（如被灯光照亮的绿植），
+	# 色块中心经深度反投影得到世界坐标，模型靠近的一侧自动被染上对应颜色。
+	ambient_estimator = AmbientLightEstimatorScript.new()
+	ambient_estimator.setup(depth_data, virtual_camera, preview_viewport)
+	ambient_estimator.lights_updated.connect(occlusion.set_env_lights)
+
+	# 关键光：从摄像头画面检测很亮的区域（灯/窗户/屏幕），深度反投影出世界坐标
+	# 并跨帧记忆位置，作为模型投影阴影的光源（模型挡住光源时地面/墙面出现投影）。
+	key_light_detector = KeyLightDetectorScript.new()
+	key_light_detector.setup(depth_data, virtual_camera, preview_viewport)
+	key_light_detector.lights_updated.connect(occlusion.set_key_lights)
+
+	if occlusion.depth_texture != null:
+		dof.set_depth_texture(occlusion.depth_texture)
+	dof.set_skeleton(model_stage.skeleton)
+	# 模型层景深：与背景共享对焦距离/景深总量（须先于 cast_shadow.build，
+	# 后者要把胶囊/相机基写进 dof.model_material）
+	dof.build_model_layer(model_view, preview_viewport, self)
+
+	# 模型投影阴影：把骨骼胶囊在最强关键光下的剪影投到带深度的摄像头背景上
+	# （复用背景景深材质，逐帧解析骨架 → 胶囊 → 着色器 uniform）
+	cast_shadow = CastShadowControllerScript.new()
+	cast_shadow.build([dof.material, dof.model_material], virtual_camera, model_stage.skeleton, preview_viewport, DepthDataScript.DEPTH_UV_SCALE)
+	# Halo 辉光：掩码视口 + 合成层加法混合（须在 occlusion.prepare 之后，材质工厂才可用）
+	halo_glow = HaloGlowScript.new()
+	halo_glow.build(self, model_stage, occlusion, virtual_camera)
+	halo_glow.process(_canvas_size())
+	_setup_character_controller()
+	_setup_motion_client()
+	_setup_cloth()
+	_setup_spring_bones()
+	_update_editor_camera()
+
+
+func _build_hand_overlay() -> void:
+	hand_overlay = HAND_OVERLAY_SCRIPT.new()
+	hand_overlay.name = "HandOverlay"
+	hand_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	hand_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	hand_overlay.set_draw_enabled(SHOW_HAND_OVERLAY)
+	add_child(hand_overlay)
+
+
+func _setup_character_controller() -> void:
+	if model_stage.skeleton == null:
+		return
+	character_controller = CHARACTER_CONTROLLER_SCRIPT.new()
+	character_controller.name = "CharacterController"
+	world_root.add_child(character_controller)
+	character_controller.setup(model_stage.skeleton, virtual_camera)
+
+
+func _setup_motion_client() -> void:
+	# ARDY 实时动作：Python 端（relay/ardy_motion.py）经 /control 推帧，本端
+	# 缓冲/插值/重定向后驱动 DEF 骨；无帧或停流时自动交回头部给 look_at。
+	if model_stage.skeleton == null:
+		return
+	motion_client = ArdyMotionClientScript.new()
+	motion_client.setup(model_stage.skeleton, model_stage)
+	# 重定向调试开关：非空则启动即循环播放该 npz（走与实时流相同的重定向路径，
+	# 便于对照 viser 排查映射；调试完置空即恢复实时流）。
+	if DEBUG_ARDY_NPZ != "" and FileAccess.file_exists(DEBUG_ARDY_NPZ):
+		motion_client.load_npz_loop(DEBUG_ARDY_NPZ)
+
+
+func _setup_cloth() -> void:
+	if model_stage.imported_scene == null:
+		return
+	cloth_simulators.clear()
+	for task in CLOTH_TASKS:
+		var mesh_name: String = task["mesh"]
+		var mesh_instance := ModelStageScript.find_mesh_instance(model_stage.imported_scene, mesh_name)
+		if mesh_instance == null:
+			push_warning("receiver: 未找到 %s 网格，跳过布料模拟" % mesh_name)
+			continue
+		var cloth = SKIRT_CLOTH_SCRIPT.new()
+		cloth.name = "%sCloth" % mesh_name.replace(" ", "_")
+		world_root.add_child(cloth)
+		cloth.configure(task)
+		if not cloth.setup(model_stage.skeleton, mesh_instance):
+			cloth.queue_free()
+			continue
+		var base_mat := mesh_instance.mesh.surface_get_material(0)
+		if base_mat is StandardMaterial3D:
+			cloth.set_material(occlusion.make_material(base_mat as StandardMaterial3D))
+		cloth_simulators.append(cloth)
+
+
+func _setup_spring_bones() -> void:
+	if model_stage.imported_scene == null:
+		return
+	spring_simulator = SPRING_BONES_SCRIPT.new()
+	spring_simulator.name = "SpringBones"
+	world_root.add_child(spring_simulator)
+	# 已改为布料模拟的网格（skirt/Hair/Jacket）不再由弹簧骨驱动，避免双重运动；
+	# 刘海/横发/围巾/发饰等仍走弹簧系统（其顶点不在布料网格上）
+	spring_simulator.configure({
+		"stiffness": 0.3,
+		"damping": 0.78,
+		"gravity": 1.0,
+		"wind_enabled": true,
+		"wind_strength": 0.2,
+		"wind_gust": 0.7,
+		"wind_speed": 0.2,
+		"excluded_chain_bases": ["スカート", "後ろ髪", "ロングコート"]
+	})
+	spring_simulator.setup(model_stage.skeleton)
+
+
+func _process(delta: float) -> void:
+	# 模型视口分辨率跟随画布（原 SubViewportContainer.stretch 的职责），保证
+	# 1:1 像素映射——贴地/手部碰撞球都依赖 virtual_camera.unproject 的视口尺寸
+	var canvas := _canvas_size()
+	if preview_viewport.size != canvas:
+		preview_viewport.size = canvas
+	model_stage.update_halo(delta)
+	if halo_glow != null:
+		halo_glow.process(canvas)
+	if AMBIENT_AUTO_ENABLED:
+		_update_ambient_tint(delta)
+	if ambient_estimator != null:
+		ambient_estimator.source_image = latest_image
+		ambient_estimator.update(delta)
+	if key_light_detector != null:
+		key_light_detector.source_image = latest_image
+		key_light_detector.update(delta)
+	if cast_shadow != null:
+		cast_shadow.update(delta, occlusion.key_lights)
+		# 真实投影阴影激活时调暗地面假阴影贴片，避免双重阴影
+		model_stage.set_ground_shadow_opacity(0.18 * (1.0 - 0.8 * cast_shadow.strength))
+	sensor_client.poll()
+	control_client.poll(delta)
+	if not pose_tracker.has_pose:
+		_update_editor_camera()
+	elif pan_dragging or not ground_y_ready:
+		# 只在拖拽移动模型、或首次尚未贴地时，才根据深度更新模型高度；
+		# 平时深度变化（如手挡在镜头前）不改变模型位置。
+		_apply_depth_grounding()
+	hand_client.poll(delta)
+	frame_publisher.poll(delta)
+	dof.update(delta, latest_image.get_size(), depth_data.has_data, model_stage.imported_scene != null)
+	_model_pos_timer += delta
+	if _model_pos_timer >= MODEL_POS_INTERVAL:
+		_model_pos_timer = 0.0
+		_send_model_pos()
+	_update_hud()
+
+
+func _physics_process(delta: float) -> void:
+	hand_client.sync_colliders(cloth_simulators, spring_simulator)
+	# ARDY 动作流：先写身体骨骼。头颈骨不在映射表里（HEAD_BONES），look_at
+	# 相机注视常开、与动作互不冲突；眼球/眨眼/表情系统同样不受影响
+	if motion_client != null:
+		motion_client.process_motion(delta)
+	if character_controller != null:
+		character_controller.process_character(delta)
+	if spring_simulator != null:
+		spring_simulator.process_spring(delta)
+	for cloth in cloth_simulators:
+		cloth.process_cloth(delta)
+
+
+# 传感器帧：解码图像与深度，更新位姿
+func _on_sensor_frame(metadata: Dictionary, image_bytes: PackedByteArray, depth_bytes: PackedByteArray) -> void:
+	if image_bytes.size() > 0:
+		var image := Image.new()
+		if image.load_jpg_from_buffer(image_bytes) == OK:
+			latest_image = image
+			camera_texture.set_image(image)
+		else:
+			last_error = "JPEG decode failed"
+	var depth_meta: Variant = metadata.get("depth")
+	if depth_bytes.size() > 0 and depth_meta is Dictionary:
+		var dw := int(depth_meta.get("width", 0))
+		var dh := int(depth_meta.get("height", 0))
+		if dw > 0 and dh > 0:
+			# 具体体积校验交给 DepthData.decode 按编码自行处理（压缩后体积可小于像素数）
+			depth_data.update_from_bytes(depth_bytes, dw, dh, str(depth_meta.get("encoding", "float32-meters")))
+			occlusion.update_depth_texture()
+			dof.sync_depth_texture(occlusion.depth_texture, Vector2(depth_data.width, depth_data.height))
+	_update_virtual_camera_fov(metadata)
+	var position: Variant = pose_tracker.update_pose(metadata, float(metadata.get("timestamp", 0.0)), virtual_camera)
+	if position != null and not view_initialized:
+		editor_target = pose_tracker.integrated_position + pose_tracker.integrated_rotation * Vector3(0.0, 0.0, -2.0)
+		view_initialized = true
+	frames += 1
+
+
+# 竖屏图像的垂直 FOV（度）由真实内参决定。fx 是原始 capturedImage（横屏
+# rawWidth x rawHeight）的焦距，竖屏图像的高度对应原图的长边，因此
+# vfov = 2*atan(rawWidth/2/fx)。参数无效或结果超出合理范围时返回 0。
+static func compute_vertical_fov(fx: float, raw_width: float) -> float:
+	if fx <= 1.0 or raw_width <= 1.0:
+		return 0.0
+	var vfov := 2.0 * rad_to_deg(atan(raw_width * 0.5 / fx))
+	return vfov if vfov > 30.0 and vfov < 120.0 else 0.0
+
+
+# 虚拟相机 FOV 自校准：写死的 60° 与真机不符（如 14 Pro 及之后主摄竖屏 ≈70°）。
+# FOV 偏差会让所有深度反投影（贴地/手部碰撞球/光源定位）沿错误角度射线，
+# 收敛点系统性偏离真实表面数厘米到十几厘米，且随相机俯仰角变化——表现为
+# “俯视拖动时贴地、平视时脚陷进地里”。
+func _update_virtual_camera_fov(metadata: Dictionary) -> void:
+	var camera_meta: Variant = metadata.get("camera")
+	if not camera_meta is Dictionary:
+		return
+	var intrinsics: Variant = camera_meta.get("intrinsics")
+	if not intrinsics is Dictionary:
+		return
+	var values: Array = intrinsics.get("values", [])
+	if values.is_empty():
+		return
+	var vfov := compute_vertical_fov(float(values[0]), float(camera_meta.get("rawWidth", FALLBACK_RAW_IMAGE_WIDTH)))
+	if vfov > 0.0 and absf(vfov - virtual_camera.fov) > 0.01:
+		virtual_camera.fov = vfov
+
+
+func _on_frame_post_draw() -> void:
+	frame_publisher.capture_and_send()
+
+
+# 画布设计尺寸（stretch=canvas_items 下 Control 坐标系的大小），模型视口须与
+# 之一致才能保证 1:1 像素映射
+func _canvas_size() -> Vector2i:
+	var sz := get_window().content_scale_size
+	if sz.x <= 0 or sz.y <= 0:
+		return Vector2i(720, 1280)
+	return sz
+
+
+# 从摄像头画面估计环境色温：小图平均色 -> 亮度归一（只取色相，不改变模型亮度）
+# -> 向白色折减饱和度（防止画面里大面积彩色物体把模型染过头）-> 指数平滑应用
+func _update_ambient_tint(delta: float) -> void:
+	_ambient_timer += delta
+	if _ambient_timer < AMBIENT_SAMPLE_INTERVAL:
+		return
+	_ambient_timer = 0.0
+	if occlusion == null or latest_image.is_empty():
+		return
+	var small := latest_image.duplicate()
+	small.resize(16, 16, Image.INTERPOLATE_BILINEAR)
+	var r := 0.0
+	var g := 0.0
+	var b := 0.0
+	for y in 16:
+		for x in 16:
+			var c: Color = small.get_pixel(x, y)
+			r += c.r
+			g += c.g
+			b += c.b
+	r /= 256.0
+	g /= 256.0
+	b /= 256.0
+	var lum := 0.2126 * r + 0.7152 * g + 0.0722 * b
+	if lum < 0.003:
+		return  # 画面近乎全黑，没有色温信息，保持当前染色
+	var target := Color(r / lum, g / lum, b / lum)
+	target = Color.WHITE.lerp(target, AMBIENT_SATURATION)
+	_ambient_tint = _ambient_tint.lerp(target, AMBIENT_SMOOTH)
+	occlusion.set_ambient_tint(_ambient_tint)
+
+
+# 用深度图把模型脚底贴合到场景地面上
+func _apply_depth_grounding() -> void:
+	if not depth_data.has_data or model_stage.imported_scene == null:
+		return
+	var probe := Vector3(
+		model_stage.model_position.x,
+		ground_y if ground_y_ready else model_stage.model_position.y,
+		model_stage.model_position.z)
+	if virtual_camera.is_position_behind(probe):
+		return
+	var screen_px: Vector2 = virtual_camera.unproject_position(probe)
+	var vs := Vector2(preview_viewport.size)
+	# 平视时脚底常落在视口外（视角超过半 FOV），此前直接放弃更新会让错误高度
+	# 永远无法修正。钳制到视口边缘继续采样：列方向不变，地面近似平坦时边缘点
+	# 的反投影高度仍是地面高度。
+	var clamped_px := Vector2(
+		clampf(screen_px.x, 0.0, vs.x - 1.0),
+		clampf(screen_px.y, 0.0, vs.y - 1.0))
+	var uv := clamped_px / vs
+	var d: float = depth_data.sample(uv, DepthDataScript.DEPTH_SAMPLE_RADIUS, DepthDataScript.DEPTH_GROUND_PERCENTILE)
+	if not is_finite(d):
+		return
+	var world := virtual_camera.project_position(clamped_px, d)
+	var target_y := world.y
+	if not is_finite(target_y):
+		return
+	if not ground_y_ready:
+		ground_y = target_y
+		ground_y_ready = true
+	else:
+		var delta := target_y - ground_y
+		if absf(delta) > GROUND_JUMP_REJECT:
+			delta = clampf(delta, -GROUND_MAX_STEP, GROUND_MAX_STEP)
+		ground_y += delta * GROUND_SMOOTH
+	model_stage.set_model_position(Vector3(
+		model_stage.model_position.x,
+		ground_y + ModelStageScript.MODEL_GROUND_OFFSET,
+		model_stage.model_position.z))
+
+
+# ---------- iPhone 触摸拖动：把手机屏幕拖动转成与鼠标一致的平移/旋转/缩放 ----------
+var touch_active := false
+var touch_last := Vector2.ZERO
+
+func _on_touch_message(message: Dictionary) -> void:
+	var action := str(message.get("action", ""))
+	match action:
+		"down":
+			touch_active = true
+			touch_last = _touch_viewport_pos(message)
+			if int(message.get("button", 0)) == 1:
+				orbit_dragging = true
+			else:
+				pan_dragging = true
+		"move":
+			if not touch_active:
+				return
+			var pos := _touch_viewport_pos(message)
+			var relative := pos - touch_last
+			touch_last = pos
+			_apply_drag_motion(relative)
+		"up":
+			touch_active = false
+			orbit_dragging = false
+			pan_dragging = false
+		"zoom":
+			var factor := clampf(float(message.get("scale", 1.0)), 0.1, 10.0)
+			model_stage.set_model_scale(clampf(model_stage.model_scale * factor, 0.01, 100.0))
+
+
+func _touch_viewport_pos(message: Dictionary) -> Vector2:
+	# iPhone 发来 0..1 归一化坐标（原点左上），映射到 Godot 视口像素
+	var vp_size := get_viewport().get_visible_rect().size
+	return Vector2(float(message.get("x", 0.0)), float(message.get("y", 0.0))) * vp_size
+
+
+func _apply_drag_motion(relative: Vector2) -> void:
+	if orbit_dragging:
+		model_stage.set_model_rotation(Vector3(
+			model_stage.model_rotation.x + relative.y * 0.01,
+			model_stage.model_rotation.y + relative.x * 0.01,
+			model_stage.model_rotation.z))
+	elif pan_dragging:
+		_apply_pan_motion(relative)
+
+
+func _apply_pan_motion(relative: Vector2) -> void:
+	var basis := virtual_camera.global_transform.basis
+	var fwd := -basis.z
+	fwd.y = 0.0
+	fwd = fwd.normalized() if fwd.length() > 0.0001 else Vector3.FORWARD
+	var right := basis.x
+	right.y = 0.0
+	right = right.normalized() if right.length() > 0.0001 else Vector3.RIGHT
+	# 垂直拖拽控制前后（主要），水平拖拽控制左右（辅助）
+	var offset := fwd * (-relative.y) * DRAG_FORWARD_SPEED + right * relative.x * DRAG_LATERAL_SPEED
+	model_stage.set_model_position(model_stage.model_position + offset)
+
+
+# ---------- iPhone 下发串流设置：只消费 return 部分（回传流），见 frame_publisher.gd ----------
+
+func _on_stream_settings(message: Dictionary) -> void:
+	frame_publisher.apply_stream_settings(message)
+
+
+# ---------- 模型位置上报：/control -> Python -> 手机 /audio，空间音频声源坐标 ----------
+
+## 把模型发声点换算到 ARKit 世界坐标后低频上报；手机端用它 + ARKit 相机位姿
+## 计算"声音相对头部"的方向。无 ARKit 位姿（编辑器模式）时跳过，手机端沿用
+## 上一次位置/默认正前方。
+func _send_model_pos() -> void:
+	if model_stage.imported_scene == null:
+		return
+	var map: Variant = pose_tracker.godot_to_arkit_map(virtual_camera)
+	if map == null:
+		return
+	var p: Vector3 = map * _voice_origin_godot()
+	control_client.send_message({
+		"type": "model_pos",
+		"p": [p.x, p.y, p.z],
+	})
+
+
+## 发声点世界坐标（Godot 世界）：优先头部骨骼（跟随动作/蹲起姿态），
+## 骨骼缺失时退回模型原点（脚底）沿模型朝向上移 90% 身高。
+func _voice_origin_godot() -> Vector3:
+	if model_stage.skeleton != null:
+		if not _voice_bone_resolved:
+			_voice_bone_resolved = true
+			for bone_name in ["DEF-head", "head", "ヘッド"]:
+				_voice_bone_idx = model_stage.skeleton.find_bone(bone_name)
+				if _voice_bone_idx >= 0:
+					break
+		if _voice_bone_idx >= 0:
+			return model_stage.skeleton.to_global(
+				model_stage.skeleton.get_bone_global_pose(_voice_bone_idx).origin)
+	return model_stage.imported_scene.global_transform * Vector3(
+		0.0, ModelStageScript.TARGET_MODEL_HEIGHT * 0.9, 0.0)
+
+
+# ---------- Python 控制通道：表情等指令（/control，见 control_client.gd） ----------
+
+func _on_control_command(message: Dictionary) -> void:
+	match str(message.get("type", "")):
+		"set_expression":
+			if character_controller == null:
+				return
+			var shape := str(message.get("shape", ""))
+			# duration > 0 时 Godot 端按秒数渐变；返回命中网格数供 Python 端排查键名
+			var targets: int = character_controller.set_expression(
+				shape, float(message.get("value", 0.0)), float(message.get("duration", 0.0)))
+			control_client.send_message({
+				"type": "set_expression_result",
+				"shape": shape,
+				"targets": targets,
+			})
+		"set_motion_frames":
+			# ARDY 动作帧（ardy_api_server.py 每个自回归窗一批，经 /control 转发）
+			if motion_client != null:
+				motion_client.on_frames(message)
+		"motion_stop":
+			if motion_client != null:
+				motion_client.on_stop()
+		"play_npz":
+			# 播放离线动作 npz（循环）；播放期间实时流被忽略（ai_main.play_motion_npz）
+			if motion_client != null:
+				motion_client.load_npz_loop(str(message.get("path", "")))
+		"stop_npz":
+			# 退出 npz 回放，恢复实时流
+			if motion_client != null:
+				motion_client.exit_npz_loop()
+		"set_head_look":
+			# 暂停/恢复头部实时看向相机（眼睛/眨眼/表情不受影响）。
+			# 暂停：注视停写 + 头颈骨回 rest，动作的头颈旋转接管（头发经 MCH 链跟随）；
+			# 恢复：注视平滑重新接管（每帧覆盖动作写入）。
+			if character_controller != null:
+				character_controller.look_enabled = bool(message.get("enabled", true))
+				if not character_controller.look_enabled and character_controller.api != null:
+					for bn in ["MCH-ROT-neck", "ORG-spine.004", "DEF-spine.004"]:
+						character_controller.api.reset_bone(bn)
+			if motion_client != null:
+				motion_client.set_head_look(bool(message.get("enabled", true)))
+		"control_presence":
+			pass   # 中继广播的 /control 在线数量（ardy 动作服务用来判断 Godot 是否在线），无需处理
+		_:
+			print("receiver: 未知控制命令 type=%s" % str(message.get("type", "")))
+
+
+func _update_editor_camera() -> void:
+	var horizontal := cos(editor_pitch) * editor_distance
+	var camera_offset := Vector3(sin(editor_yaw) * horizontal, sin(editor_pitch) * editor_distance, cos(editor_yaw) * horizontal)
+	virtual_camera.position = editor_target + camera_offset
+	virtual_camera.look_at(editor_target, Vector3.UP)
+
+
+func _update_hud() -> void:
+	var elapsed: float = maxf((Time.get_ticks_msec() / 1000.0) - started_at, 0.001)
+	var fps: float = frames / elapsed
+	var state := "Connected"
+	if sensor_client.is_connecting():
+		state = "Connecting"
+	elif not sensor_client.connected:
+		state = "Disconnected"
+	# 手机端下发了回传码率目标时，附带当前 JPEG 质量与实测码率（码率闭环是否工作）
+	var extra := ""
+	if frame_publisher.target_frame_bytes > 0:
+		extra = "  |  Q %.2f  %.1f Mbps" % [frame_publisher.jpeg_quality, frame_publisher.measured_mbps]
+	status_label.text = "%s  |  %d FPS  |  Hands %d  |  FOV %.0f°%s" % [state, roundi(fps), hand_client.hand_count, virtual_camera.fov, extra]
+	status_label.add_theme_color_override("font_color", Color("#8ef0c7") if sensor_client.connected else Color("#ff7a7a"))
+
+
+func _input(event: InputEvent) -> void:
+	if event.is_action_pressed("reset_view"):
+		pose_tracker.reset()
+		editor_target = Vector3(0.0, 0.0, -2.0)
+		editor_yaw = 0.0
+		editor_pitch = 0.08
+		editor_distance = 3.0
+		view_initialized = false
+		ground_y = 0.0
+		ground_y_ready = false
+		model_stage.reset_transform()
+		_update_editor_camera()
+	elif event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
+		get_tree().quit()
+	elif event is InputEventMouseButton:
+		if event.button_index == MOUSE_BUTTON_LEFT:
+			pan_dragging = event.pressed
+		elif event.button_index == MOUSE_BUTTON_RIGHT:
+			orbit_dragging = event.pressed
+		elif event.pressed and event.button_index == MOUSE_BUTTON_WHEEL_UP:
+			model_stage.set_model_scale(minf(model_stage.model_scale * 1.1, 100.0))
+		elif event.pressed and event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+			model_stage.set_model_scale(maxf(model_stage.model_scale / 1.1, 0.01))
+	elif event is InputEventMouseMotion:
+		if orbit_dragging:
+			model_stage.set_model_rotation(Vector3(
+				model_stage.model_rotation.x + event.relative.y * 0.01,
+				model_stage.model_rotation.y + event.relative.x * 0.01,
+				model_stage.model_rotation.z))
+		elif pan_dragging:
+			_apply_pan_motion(event.relative)
