@@ -646,6 +646,25 @@ func _on_control_command(message: Dictionary) -> void:
 		"motion_stop":
 			if motion_client != null:
 				motion_client.on_stop()
+		"play_npz":
+			# 播放离线动作 npz（循环）；播放期间实时流被忽略（ai_main.play_motion_npz）
+			if motion_client != null:
+				motion_client.load_npz_loop(str(message.get("path", "")))
+		"stop_npz":
+			# 退出 npz 回放，恢复实时流
+			if motion_client != null:
+				motion_client.exit_npz_loop()
+		"set_head_look":
+			# 暂停/恢复头部实时看向相机（眼睛/眨眼/表情不受影响）。
+			# 暂停：注视停写 + 头颈骨回 rest，动作的头颈旋转接管（头发经 MCH 链跟随）；
+			# 恢复：注视平滑重新接管（每帧覆盖动作写入）。
+			if character_controller != null:
+				character_controller.look_enabled = bool(message.get("enabled", true))
+				if not character_controller.look_enabled and character_controller.api != null:
+					for bn in ["MCH-ROT-neck", "ORG-spine.004", "DEF-spine.004"]:
+						character_controller.api.reset_bone(bn)
+			if motion_client != null:
+				motion_client.set_head_look(bool(message.get("enabled", true)))
 		"control_presence":
 			pass   # 中继广播的 /control 在线数量（ardy 动作服务用来判断 Godot 是否在线），无需处理
 		_:

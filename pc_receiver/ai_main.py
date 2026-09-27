@@ -24,8 +24,8 @@ import random
 
 from relay import ardy_motion, audio_relay, control_channel, tts_client
 
-SPEAK_INTERVAL_SEC = 15.0   # 每次问候的间隔
-SPEAK_LOOP_ENABLED = False   # 诊断结束，恢复问候循环
+SPEAK_INTERVAL_SEC = 10.0   # 每次问候的间隔
+SPEAK_LOOP_ENABLED = True   # 诊断结束，恢复问候循环
 LIP_SHAPE = "あ"            # 口型形态键（张嘴，expression_catalog.gd 中的真键）
 LIP_MAX = 0.7               # 口型强度上限
 LIP_GAIN = 4.0              # RMS -> 表情值的增益（语音块 RMS 通常 0.02~0.25）
@@ -57,6 +57,7 @@ MOTION_SWITCH_SEC_MAX = 30.0
 
 _speak_lock = asyncio.Lock()   # 防止上一段还没说完下一轮又叠加推流
 _motion_task = None            # 动作编排任务引用（防 GC）
+_npz_playing = False           # Godot 正在循环播放离线动作 npz（编排/说话不切动作）
 
 
 def _make_mouth_driver():
@@ -86,8 +87,8 @@ async def _motion_choreography() -> None:
         try:
             await asyncio.sleep(
                 random.uniform(MOTION_SWITCH_SEC_MIN, MOTION_SWITCH_SEC_MAX))
-            if _speak_lock.locked():
-                continue
+            if _npz_playing or _speak_lock.locked():
+                continue   # npz 播放中/说话中：动作由对应流程控制，编排让位
             choice = last
             while choice == last:
                 choice = random.choice(MOTION_REPERTOIRE)
@@ -108,13 +109,60 @@ async def _speak_once() -> None:
         print(
             "ai_main: TTS failed (GPT-SoVITS API started? see relay/tts_client.py header)")
         return
-    # 说话期间动作切到"边说边打手势"；说完随机回到编排池（跳跃/走动/跳舞/待机）
-    await ardy_motion.set_prompt(ardy_motion.TALK_PROMPT)
+    # 说话期间动作切到"边说边打手势"；说完随机回到编排池（跳跃/走动/跳舞/待机）。
+    # npz 播放期间不动 prompt（Godot 在播离线动作，实时流被忽略）
+    if not _npz_playing:
+        await ardy_motion.set_prompt(ardy_motion.TALK_PROMPT)
     sent = await audio_relay.stream_pcm_to_phones(pcm, "tts", drive)
     await rest()
-    await ardy_motion.set_prompt(random.choice(MOTION_REPERTOIRE))
+    if not _npz_playing:
+        await ardy_motion.set_prompt(random.choice(MOTION_REPERTOIRE))
     if not sent:
         print("ai_main: phone audio not on /audio, speech not delivered")
+
+
+async def play_motion_npz(path: str) -> None:
+    """让 Godot 循环播放离线动作 npz（如跳舞），并暂停 ardy 实时生成。
+
+    npz 先用 generate_motion_offline.py 离线产出；播放期间动作编排与说话
+    都不切 prompt，且自动暂停头部看向相机（大幅舞蹈下注视会扭脖子穿模）。
+    配 resume_live_motion() 恢复实时动作流。
+    """
+    global _npz_playing
+    _npz_playing = True
+    await ardy_motion.stop()   # 暂停实时生成（服务没开也不影响 Godot 播 npz）
+    await pause_head_look()
+    sent = await control_channel.send_command({"type": "play_npz", "path": path})
+    print(f"ai_main: play npz {path} (delivered={sent})")
+
+
+async def resume_live_motion() -> None:
+    """退出 npz 回放，恢复 ardy 实时动作流、动作编排与头部注视。"""
+    global _npz_playing
+    _npz_playing = False
+    await control_channel.send_command({"type": "stop_npz"})
+    await resume_head_look()
+    ardy_motion.start()
+    print("ai_main: resumed live motion")
+
+
+async def set_head_look(enabled: bool) -> None:
+    """暂停/恢复头部实时看向相机（眼睛/眨眼/表情不受影响）。
+
+    暂停后头颈骨由身体动作自然带动（动作不映射头颈骨）；恢复后注视平滑
+    重新接管。独立方法，可随时手动调用。
+    """
+    await control_channel.send_command({"type": "set_head_look", "enabled": enabled})
+
+
+async def pause_head_look() -> None:
+    """暂停头部看向相机。"""
+    await set_head_look(False)
+
+
+async def resume_head_look() -> None:
+    """恢复头部看向相机。"""
+    await set_head_look(True)
 
 
 async def ai_main() -> None:
@@ -122,11 +170,12 @@ async def ai_main() -> None:
     global _motion_task
     ardy_motion.start()   # 转发给 ardy_api_server.py（独立进程）；Godot 接入 /control 后自动推帧
     _motion_task = asyncio.get_running_loop().create_task(_motion_choreography())
+
     if not SPEAK_LOOP_ENABLED:
         print("ai_main: greeting loop disabled (diagnostic mode), motion choreography only")
         return
     while True:
-        await asyncio.sleep(SPEAK_INTERVAL_SEC)
+        # await play_motion_npz(r"E:\PlanaClient\pc_receiver\motions\ball.npz")
         try:
             if _speak_lock.locked():
                 print("ai_main: previous speech still streaming, skip this cycle")
@@ -136,3 +185,4 @@ async def ai_main() -> None:
         except Exception as error:
             # 循环常驻，单次失败只记录不退出
             print(f"ai_main error: {error}")
+        await asyncio.sleep(SPEAK_INTERVAL_SEC)

@@ -118,7 +118,8 @@ func setup(sk: Skeleton3D, cam: Camera3D) -> void:
 func process_character(delta: float) -> void:
 	if skeleton == null or not is_instance_valid(skeleton):
 		return
-	if camera != null:
+	# look_enabled=false 时完全停写头颈/眼球（npz 播放等场景，头随身体动作）
+	if camera != null and look_enabled:
 		api.look_at_point(camera.global_position, delta)
 	_process_petting(delta)
 	_process_blink(delta)

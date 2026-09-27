@@ -28,15 +28,17 @@ extends RefCounted
 ##   c.process_motion(delta)       # 每帧调用（在 character_controller 之前）
 ##   c.active                      # true 时建议停用 look_at（头颈骨被动作接管）
 
-# cskel27 源骨名 → 本模型 DEF 蒙皮骨（教程 §6.2 映射表）。
-# Neck/Head 与 spine.004/005 的对应需按实际模型目检校准（打印 rest 高度即可判断）。
+# cskel27 源骨名 → 本模型目标骨（教程 §6.2 映射表；值为字符串或字符串数组）。
+# Neck/Head 同时映射 DEF/ORG/MCH 三条头颈链：头 mesh 走 DEF 链，头发挂在
+# MCH 链的 head(208) 下（_bones.txt：spine_fk.003→MCH-ROT-neck→neck→
+# MCH-ROT-head→head→发根），三条一起动头发才跟头。
 const BONE_MAP := {
 	"Spine": "DEF-spine",
 	"Spine1": "DEF-spine.001",
 	"Spine2": "DEF-spine.002",
 	"Spine3": "DEF-spine.003",
-	"Neck": "DEF-spine.004",
-	"Head": "DEF-spine.005",
+	"Neck": ["DEF-spine.004", "ORG-spine.004", "MCH-ROT-neck"],
+	"Head": ["DEF-spine.005", "ORG-spine.005", "MCH-ROT-head"],
 	"LeftShoulder": "DEF-shoulder.L", "RightShoulder": "DEF-shoulder.R",
 	"LeftArm": "DEF-upper_arm.L", "RightArm": "DEF-upper_arm.R",
 	"LeftForeArm": "DEF-forearm.L", "RightForeArm": "DEF-forearm.R",
@@ -47,9 +49,9 @@ const BONE_MAP := {
 	"LeftToeBase": "DEF-toe.L", "RightToeBase": "DEF-toe.R",
 }
 
-# 头颈不由动作驱动：Neck/Head 的世界旋转照常算出，但写入的是 look_at 系统
-# 接管的骨骼时会被相机注视覆盖。改为把它们从映射中剔除，头部/眼球完全交给
-# character_controller 的实时看向相机逻辑（MCH-ROT-neck + ORG/DEF-spine.004）。
+# 头颈骨的归属切换：look_at 开启时注视系统每帧后写覆盖这些骨（动作写入被
+# 覆盖，等效于不写），关闭时动作的头颈旋转生效（头发经 MCH 链跟随）。
+# 由 set_head_look() 切换；默认 false = 动作驱动头颈（配合暂停注视）。
 const HEAD_BONES := ["Neck", "Head"]
 
 # 附属映射目标（让"挂在不同骨架分支上的东西"跟着躯干一起动，_dump_clothes_
@@ -110,6 +112,26 @@ var _feet_origin := [Vector3.ZERO, Vector3.ZERO]   # 脚踝轨迹原点（[左,�
 # 不同的两副骨架做不到脚贴地）。setup 时预计算，process_motion 末尾覆盖腿骨姿势。
 var _leg_ik := {}                 # "L"/"R" -> 求解所需常量字典
 var _gT_frame := {}               # 本帧各映射骨全局旋转 Basis（锚点与 IK 查询用）
+var _look_driven := {}            # 头颈骨 g_idx -> true（注视系统所有物）
+var _look_owns_head := false      # true = 注视接管头颈（动作跳过）；false = 动作驱动
+
+# 头部限位（穿模防护）：对齐 look_at 的安全包络（max_yaw 60 / pitch_up 55 /
+# pitch_down 45），对"头相对胸口"的旋转增量做欧拉限位——舞蹈甩头超出颈椎
+# 自然范围的部分被削掉。相对 rest 头姿计增量，rest 姿势下零修正。
+const HEAD_YAW_LIMIT_DEG := 60.0
+const HEAD_PITCH_UP_DEG := 55.0
+const HEAD_PITCH_DOWN_DEG := 45.0
+const HEAD_ROLL_LIMIT_DEG := 30.0
+const HEAD_TOTAL_LIMIT_DEG := 75.0   # 总摆角上限（对角方向也兜住）
+var head_clamp_enabled := true
+var _chest_idx := -1              # 胸段参考骨（DEF-spine.003）
+var _head_probe_idx := -1         # 头部限位探针（DEF-spine.005）
+var _head_rel_rest := {}          # 头颈目标骨 g_idx -> 相对胸口的 rest 旋转（Basis）
+
+## 切换头颈骨归属：true = look_at 相机注视接管；false = 动作的头颈旋转生效
+## （头发经 MCH 链跟随）。配 receiver 的 "set_head_look" 命令。
+func set_head_look(enabled: bool) -> void:
+	_look_owns_head = enabled
 
 # --- setup 时缓存的常量（骨名 -> 数据都用 Godot 骨骼索引做键） ---
 var _src_of_gidx := {}            # 映射骨 g_idx -> 源骨索引
@@ -146,14 +168,17 @@ func setup(sk: Skeleton3D, model_stage) -> void:
 		_parent_of[i] = skeleton.get_bone_parent(i)
 
 	for src_name in BONE_MAP:
-		if src_name in HEAD_BONES:
-			continue   # 头颈交给 look_at 相机注视（见 HEAD_BONES 注释）
-		var g_idx := skeleton.find_bone(BONE_MAP[src_name])
-		if g_idx < 0:
-			push_warning("ArdyMotionClient: 找不到骨骼 %s，跳过" % BONE_MAP[src_name])
-			continue
-		_src_of_gidx[g_idx] = src_idx[src_name]
-		_apply_order.append(g_idx)
+		var tlist: Array = BONE_MAP[src_name] if BONE_MAP[src_name] is Array \
+			else [BONE_MAP[src_name]]
+		for tname in tlist:
+			var g_idx := skeleton.find_bone(tname)
+			if g_idx < 0:
+				push_warning("ArdyMotionClient: 找不到骨骼 %s，跳过" % tname)
+				continue
+			_src_of_gidx[g_idx] = src_idx[src_name]
+			_apply_order.append(g_idx)
+			if src_name in HEAD_BONES:
+				_look_driven[g_idx] = true   # 注视系统所有物（set_head_look 切换归属）
 	# 附属目标（衣服/骨盆/手臂锚点链，见 EXTRA_TARGETS 注释）
 	for src_name in EXTRA_TARGETS:
 		for target in EXTRA_TARGETS[src_name]:
@@ -181,6 +206,20 @@ func setup(sk: Skeleton3D, model_stage) -> void:
 			cur = _parent_of[cur]
 		_anchor_ancestor[g_idx] = anc
 		_anchor_path[g_idx] = path
+
+	# 头部限位基准：胸段参考骨 + 探针（DEF 头骨）+ 各头颈目标骨相对胸口的 rest 旋转
+	_chest_idx = skeleton.find_bone(BONE_MAP["Spine3"])
+	_head_probe_idx = skeleton.find_bone(BONE_MAP["Head"][0] if BONE_MAP["Head"] is Array \
+		else BONE_MAP["Head"])
+	if _chest_idx >= 0:
+		for src_name in HEAD_BONES:
+			var tlist: Array = BONE_MAP[src_name] if BONE_MAP[src_name] is Array \
+				else [BONE_MAP[src_name]]
+			for tname in tlist:
+				var gi := skeleton.find_bone(tname)
+				if gi >= 0:
+					_head_rel_rest[gi] = _rest_global_basis[_chest_idx].inverse() \
+						* _rest_global_basis[gi]
 
 	if TPOSE_FIX:
 		# 逐骨 rest 段方向对齐 cskel27 T-pose（方向取自 joints.p 实测值）。
@@ -320,6 +359,21 @@ func on_stop() -> void:
 	if skeleton != null:
 		for g_idx in _apply_order:
 			skeleton.reset_bone_pose(g_idx)   # 停流时回 rest（硬切；后续可改渐变）
+
+
+## 退出 npz 循环回放（清缓冲回 rest），恢复实时流消费（配 "stop_npz" 命令）。
+func exit_npz_loop() -> void:
+	_loop_mode = false
+	_frames.clear()
+	_cursor = 0
+	_motion_id = -1
+	_playhead = -1.0
+	active = false
+	if _model_stage != null:
+		_model_stage.set_motion_offset(Vector3.ZERO)
+	if skeleton != null:
+		for g_idx in _apply_order:
+			skeleton.reset_bone_pose(g_idx)
 
 
 # ------------------------------------------------------- npz 调试回放 ----
@@ -496,7 +550,13 @@ func process_motion(delta: float) -> void:
 	if _model_stage != null:
 		_model_stage.set_motion_offset(root_delta)
 
+	var _head_delta_ready := false
+	var _head_delta := Basis.IDENTITY   # 本帧头部限位的世界系修正增量
+
 	for g_idx in _apply_order:
+		if _look_owns_head and _look_driven.has(g_idx):
+			continue   # 注视接管期间动作不写头颈骨（look_at 每帧覆盖，避免打架）
+		var src_name: String = SOURCE_NAMES[_src_of_gidx[g_idx]]
 		var parent_g: int = _parent_of[g_idx]
 		var g_source: Quaternion = f0["rots"][_src_of_gidx[g_idx]]
 		if _frames.size() >= 2:
@@ -505,6 +565,21 @@ func process_motion(delta: float) -> void:
 		# 全部用 Basis 复合（= 标准矩阵乘法，语义无歧义；四元数 * 的顺序别扭）。
 		var gT_basis: Basis = Basis(g_source) * Basis(_tpose_fix.get(g_idx, Quaternion.IDENTITY)) \
 			* _rest_global_basis[g_idx]
+
+		# 头部限位：以 DEF 头骨为探针，在"胸口 × rest 头姿"坐标系里先限总摆角
+		# 再限欧拉分量（对齐 look_at 包络），得出一个世界系修正增量，统一应用到
+		# 全部 Head 目标（DEF/ORG/MCH 三链同步修正，头 mesh 与头发一致）。
+		# rest 姿势零修正；look_at 接管期间跳过（注视有自己的限位）。
+		if src_name == "Spine3" and g_idx == _chest_idx \
+				and head_clamp_enabled and not _look_owns_head and _head_probe_idx >= 0:
+			var gs_head: Quaternion = f0["rots"][_src_of_gidx[_head_probe_idx]]
+			if _frames.size() >= 2:
+				gs_head = gs_head.slerp(f1["rots"][_src_of_gidx[_head_probe_idx]], alpha)
+			_head_delta = _compute_head_clamp_delta(gT_basis, gs_head)
+			_head_delta_ready = true
+		elif src_name == "Head" and head_clamp_enabled and not _look_owns_head \
+				and _head_delta_ready:
+			gT_basis = _head_delta * gT_basis
 
 		# 锚点：最近映射祖先的本帧全局 × 沿途 rest 旋转积；无映射祖先时 path
 		# 已是从骨架根到父骨的完整 rest 链（其上方全部静止）
@@ -592,3 +667,31 @@ func _aligned_swing(a_from: Vector3, a_to: Vector3) -> Quaternion:
 	if (Basis(q) * nf).distance_to(nt) > 1e-3:
 		q = q.inverse()
 	return q
+
+
+## 头部限位：返回世界系修正增量（左乘到各 Head 目标的 gT 上）。
+## 以 DEF 头骨为探针：先限"头相对胸口的 rest 增量"的总摆角，再按 look_at 包络
+## （yaw/pitch/roll）限欧拉分量；未超限时返回单位阵。
+func _compute_head_clamp_delta(chest_gT: Basis, gS_head: Quaternion) -> Basis:
+	var gT_probe: Basis = Basis(gS_head) \
+		* Basis(_tpose_fix.get(_head_probe_idx, Quaternion.IDENTITY)) \
+		* _rest_global_basis[_head_probe_idx]
+	var rel: Basis = chest_gT.inverse() * gT_probe
+	var excess: Basis = _head_rel_rest[_head_probe_idx].inverse() * rel
+	var q: Quaternion = excess.get_rotation_quaternion()
+	var ang := q.get_angle()
+	var axis := q.get_axis()
+	if ang > PI:   # 转角以短方向计
+		axis = -axis
+		ang = TAU - ang
+	if ang > deg_to_rad(HEAD_TOTAL_LIMIT_DEG):
+		excess = Basis(Quaternion(axis, deg_to_rad(HEAD_TOTAL_LIMIT_DEG)))
+	var e: Vector3 = excess.get_euler(EULER_ORDER_YXZ)
+	var c := Vector3(
+		clampf(e.x, -deg_to_rad(HEAD_PITCH_DOWN_DEG), deg_to_rad(HEAD_PITCH_UP_DEG)),
+		clampf(e.y, -deg_to_rad(HEAD_YAW_LIMIT_DEG), deg_to_rad(HEAD_YAW_LIMIT_DEG)),
+		clampf(e.z, -deg_to_rad(HEAD_ROLL_LIMIT_DEG), deg_to_rad(HEAD_ROLL_LIMIT_DEG)))
+	if (c - e).length() > 1e-6:
+		excess = Basis.from_euler(c, EULER_ORDER_YXZ)
+	# 世界系增量：使 gT_probe -> chest · rel_rest · excess_clamped
+	return chest_gT * excess * _head_rel_rest[_head_probe_idx].inverse() * chest_gT.inverse()

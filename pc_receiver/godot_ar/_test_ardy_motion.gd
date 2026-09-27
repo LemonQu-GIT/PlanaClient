@@ -25,6 +25,7 @@ func _run() -> void:
 
 	var client = ClientScript.new()
 	client.setup(sk, null)
+	client.head_clamp_enabled = false   # 假骨架随机 rest 会触发限位，A/B 验证的是数学本身
 	if client._apply_order.size() < 12:
 		_fail("映射骨数量异常: %d" % client._apply_order.size())
 
@@ -75,6 +76,7 @@ func _run() -> void:
 	var stage := FakeStage.new()
 	var client_c = ClientScript.new()
 	client_c.setup(sk, stage)
+	client_c.head_clamp_enabled = false
 	client_c.on_frames(_make_frames(0, 10, {}, Vector3(0.0, 0.954, 0.0)))   # 首窗建立 root 原点
 	client_c.on_frames(_make_frames(10, 10, {}, Vector3(0.2, 0.854, -0.3)))  # 后续帧离开原点
 	client_c.process_motion(0.5)   # playhead 越过第一批（origin 值）进入第二批
