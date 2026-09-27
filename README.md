@@ -67,7 +67,7 @@ PlanaClient/
 │  └─ Models/                 #   传感器帧数据模型
 ├─ PlanaClient.xcodeproj      # Xcode 工程（GitHub Actions 用它出 IPA）
 ├─ PlanaModel/                # 角色模型的 Blender 源文件
-├─ pc_receiver/               # PC 端
+├─ PlanaServer/               # PC 端
 │  ├─ server.py               #   统一中继服务器（8765，总入口）
 │  ├─ ai_main.py              #   AI 主循环（随 server.py 自动拉起）
 │  ├─ ardy_api_server.py      #   ARDY 动作生成独立服务（8766）
@@ -76,7 +76,7 @@ PlanaClient/
 │  ├─ motions/                #   离线动作 npz（如 dance.npz）
 │  ├─ relay/                  #   传感器/回传/音频/控制各链路实现 + TTS 客户端
 │  ├─ godot_ar/               #   Godot 4 AR 渲染工程（含 scene.glb 模型）
-│  ├─ engine/                 #   仓库自带的 Godot 4.7.2 可执行文件
+│  ├─ engine/                 #   Godot 4.7.2 可执行文件（自行下载，不入库）
 │  └─ TUTORIAL.md             #   ARDY 集成教程（生成→重定向→推流细节）
 └─ .github/workflows/         # iOS IPA 构建工作流
 ```
@@ -90,13 +90,13 @@ PlanaClient/
 - iPhone：建议带 LiDAR 的机型（深度遮挡与贴地依赖 LiDAR）
 - 外部组件：
   - [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS)（v2pro 版，api_v2 模式）
-  - NVIDIA ARDY 仓库本地安装（默认路径 `E:\ardy`，含本地 LLM2Vec 文本编码器与权重准备，详见 [pc_receiver/TUTORIAL.md](pc_receiver/TUTORIAL.md)）
-  - MediaPipe：`pip install mediapipe`，并把 [`hand_landmarker.task`](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task) 模型文件放到 `pc_receiver/` 目录
+  - NVIDIA ARDY 仓库本地安装（默认路径 `E:\ardy`，含本地 LLM2Vec 文本编码器与权重准备，详见 [PlanaServer/TUTORIAL.md](PlanaServer/TUTORIAL.md)）
+  - MediaPipe：`pip install mediapipe`，并把 [`hand_landmarker.task`](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task) 模型文件放到 `PlanaServer/` 目录
 
 ### 1. 安装 PC 依赖
 
 ```powershell
-cd pc_receiver
+cd PlanaServer
 pip install -r requirements.txt
 pip install mediapipe      # 手部追踪用（未列入 requirements.txt）
 ```
@@ -115,7 +115,7 @@ Plana 的 GPT/SoVITS 权重不需要手动加载：首次合成时 `relay/tts_cl
 **② 统一中继服务器（总入口，含 AI 主循环）**
 
 ```powershell
-cd pc_receiver
+cd PlanaServer
 python server.py
 ```
 
@@ -138,10 +138,10 @@ python ardy_api_server.py
 ```powershell
 python run_godot.py
 # 或者直接：
-pc_receiver\engine\Godot_v4.7.2-stable_win64.exe --path pc_receiver\godot_ar
+PlanaServer\engine\Godot_v4.7.2-stable_win64.exe --path PlanaServer\godot_ar
 ```
 
-Godot 4.7.2 可执行文件已放在 `pc_receiver/engine/`，无需另外安装。
+将 Godot 4.7.2 可执行文件（官网 portable zip）放到 `PlanaServer/engine/`（该目录不入库，需自行下载）。
 
 **⑥ 离线烘焙动作（可选）**
 
@@ -150,7 +150,7 @@ Godot 4.7.2 可执行文件已放在 `pc_receiver/engine/`，无需另外安装�
 python generate_motion_offline.py
 ```
 
-产出的 npz 放进 `pc_receiver/motions/`，运行时由 `ai_main.play_motion_npz(path)` 触发 Godot 循环播放（跳舞期间暂停实时生成）。
+产出的 npz 放进 `PlanaServer/motions/`，运行时由 `ai_main.play_motion_npz(path)` 触发 Godot 循环播放（跳舞期间暂停实时生成）。
 
 ### 3. iPhone 端安装与连接
 
@@ -210,9 +210,9 @@ Windows 防火墙需放行 Python 的专用网络入站。
 
 ### 代码内常量
 
-- `pc_receiver/ai_main.py` 顶部：`SPEAK_LOOP_ENABLED`（问候循环开关，**仓库默认 False = 诊断模式，只跑动作编排不出声**，改成 True 后每 15 秒随机说一句日语问候）、`SPEAK_INTERVAL_SEC`、口型参数（`LIP_SHAPE`/`LIP_GAIN` 等）、动作池 `MOTION_REPERTOIRE`
-- `pc_receiver/godot_ar/receiver.gd` 顶部：环境光自动染色、地面贴合平滑、手部关键点叠加等开关
-- `pc_receiver/relay/tts_client.py` 顶部：TTS 全部配置（均可用上表环境变量覆盖）
+- `PlanaServer/ai_main.py` 顶部：`SPEAK_LOOP_ENABLED`（问候循环开关，**仓库默认 False = 诊断模式，只跑动作编排不出声**，改成 True 后每 15 秒随机说一句日语问候）、`SPEAK_INTERVAL_SEC`、口型参数（`LIP_SHAPE`/`LIP_GAIN` 等）、动作池 `MOTION_REPERTOIRE`
+- `PlanaServer/godot_ar/receiver.gd` 顶部：环境光自动染色、地面贴合平滑、手部关键点叠加等开关
+- `PlanaServer/relay/tts_client.py` 顶部：TTS 全部配置（均可用上表环境变量覆盖）
 
 ## WebSocket 协议
 
@@ -259,4 +259,4 @@ Godot 还会以约 10 Hz 上报 `model_pos`（模型发声点世界坐标），�
 ## Roadmap
 
 - 接入 LLM 对话（麦克风上行 + Whisper 语音识别，链路已就绪）
-- 更多表情与材质打磨（见 [pc_receiver/TODO.md](pc_receiver/TODO.md)）
+- 更多表情与材质打磨（见 [PlanaServer/TODO.md](PlanaServer/TODO.md)）

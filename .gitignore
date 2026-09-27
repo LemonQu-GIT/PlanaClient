@@ -5,7 +5,11 @@ PlanaModel/
 DerivedData/
 *.xcuserstate
 xcuserdata/
-pc_receiver/engine/
-pc_receiver/old_model/
+PlanaServer/engine/
+PlanaServer/old_model/
+PlanaServer/godot_ar/_*
+!PlanaServer/godot_ar/_test_cloth_harness.gd
+!PlanaServer/godot_ar/_test_cloth_harness.gd.uid
+.godot/
 __pycache__/
 *.pyc
