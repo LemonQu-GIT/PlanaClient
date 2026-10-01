@@ -186,6 +186,9 @@ func configure(params: Dictionary) -> void:
 	structural_stiffness = clampf(float(params.get("structural_stiffness", structural_stiffness)), 0.0, 1.0)
 	bending_stiffness = clampf(float(params.get("bending_stiffness", bending_stiffness)), 0.0, 1.0)
 	pin_y_margin = maxf(0.0, float(params.get("pin_y_margin", pin_y_margin)))
+	# 不可伸长解算每 tick 最大轮数：gravity 越大每帧注入的拉伸越多，需要的
+	# 轮数也越多（轮数不足时残留在稳态位置上，表现为布料被重力拉长）
+	_nonstretch_iterations = maxi(1, int(params.get("nonstretch_iterations", _nonstretch_iterations)))
 	hand_collide_enabled = bool(params.get("hand_collide_enabled", hand_collide_enabled))
 	hand_push_strength = clampf(float(params.get("hand_push_strength", hand_push_strength)), 0.0, 1.0)
 	grab_enabled = bool(params.get("grab_enabled", grab_enabled))

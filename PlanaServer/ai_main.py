@@ -179,7 +179,8 @@ async def ai_main() -> None:
                 print("ai_main: previous speech still streaming, skip this cycle")
                 continue
             async with _speak_lock:
-                await _speak_once()
+                pass
+                # await _speak_once()
         except Exception as error:
             # 循环常驻，单次失败只记录不退出
             print(f"ai_main error: {error}")

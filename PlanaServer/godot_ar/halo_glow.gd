@@ -6,8 +6,9 @@ extends RefCounted
 #           材质、放进仅掩码视口可见的第 2 视觉层；每帧同步节点变换（浮动动画）
 #           与 blend shape（表情切换 halo 形状），掩码与真身逐像素一致。
 #   掩码视口  低分辨率透明 SubViewport，相机只渲染第 2 层，输出干净的 Halo 剪影。
-#   叠加层    掩码做螺旋模糊后以加法混合叠在模型层之上（HUD 之下），光晕自然漫到
-#           摄像头背景与模型身上，串流画面（根视口合成）同样可见。
+#   叠加层    掩码做盘形模糊后以加法混合叠在摄像头背景之上、模型层之下——模型
+#           不透明像素把光晕盖住（模型遮挡辉光），模型透明处光晕漫到背景上；
+#           串流画面（根视口合成）同样可见。
 # 为什么不用 Environment 辉光见 ar_shaders.HALO_GLOW_SHADER_SRC 注释。
 # 真身光环另经 occlusion.boost_mesh_materials 做 albedo_boost 自发光提亮。
 
@@ -79,8 +80,9 @@ func build(receiver: Control, model_stage, occlusion, camera: Camera3D) -> bool:
 	mat.set_shader_parameter("radius", HALO_GLOW_RADIUS)
 	_overlay.material = mat
 	receiver.add_child(_overlay)
-	# 紧贴模型层之上、HUD 之下（_build_interface 的背景/摄像头/模型层之后）
-	receiver.move_child(_overlay, receiver.model_view.get_index() + 1)
+	# 紧贴摄像头背景之上、模型层之下：模型不透明像素直接盖住光晕 → 模型遮挡辉光；
+	# 模型透明处光晕照常漫到背景上
+	receiver.move_child(_overlay, receiver.camera_view.get_index() + 1)
 
 	occlusion.boost_mesh_materials(_halo, HALO_ALBEDO_BOOST)
 	return true
