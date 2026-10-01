@@ -68,13 +68,21 @@ const DRAG_LATERAL_SPEED := 0.0025   # 左右方向（辅助）
 const CLOTH_TASKS := [
 	{"mesh": "skirt", "damping": 0.8, "constraint_iterations": 5, "structural_stiffness": 0.9, "bending_stiffness": 0.7, "gravity": 9.8, "rest_position_strength": 0.08, "rest_position_damping": 0.35},
 	#{"mesh": "Hair", "damping": 0.7, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 0.1, "gravity": 0.0, "pin_edge": "top", "pin_y_margin": 0.2, "rest_position_strength": 1.0, "rest_position_damping": 0.35, "sample_cell": 0.04, "simulation_interval": 0.033, "rest_normal_blend": 0.5},
+	# ↑ 长发（Hair）已退回弹簧骨模拟：布料版抽稀后乱糟糟且 CPU 开销大；
+	# 不穿模由 spring_bones.gd 的脊柱碰撞球负责（後ろ髪 11 链 × 8 骨）。
 	#{"mesh": "Jacket", "damping": 0.86, "constraint_iterations": 1, "structural_stiffness": 0.8, "bending_stiffness": 0.55, "gravity": 7.0, "pin_edge": "top", "pin_y_margin": 0.4, "rest_position_strength": 0.8, "rest_position_damping": 0.35, "sample_cell": 0.04, "simulation_interval": 0.033},
 	{"mesh": "acc hair", "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "pin_region": {"min": Vector3(-0.13, 1.25, -0.10), "max": Vector3(-0.025, 1.38, 0.10)}, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033},
 	# acc shirt（胸口蝴蝶结+双飘带）：网格是 16 个不连通岛，两条飘带（各 ~600 顶点）
 	# 与结在拓扑上不相连，pin_y_margin=0.10 让钉扎带（y>=0.948）覆盖飘带顶端，
-	# 否则飘带无钉扎直接掉出屏幕。另外静止姿态下整体位于髋部碰撞球内部
-	# （球 r=0.16，顶点最远 0.150），身体碰撞必须关掉；胸部本来也没有碰撞体可用。
-	{"mesh": "acc shirt", "damping": 0.85, "constraint_iterations": 2, "structural_stiffness": 0.9, "bending_stiffness": 0.6, "gravity": 9.8, "pin_edge": "top", "pin_y_margin": 0.10, "rest_position_strength": 0.3, "rest_position_damping": 0.35, "simulation_interval": 0.033, "body_collide_enabled": false},
+	# 否则飘带无钉扎直接掉出屏幕。structural_stiffness=1.0 走不可伸长解算，
+	# 软约束（0.9）收敛慢会让领结/飘带被重力纵向拉长。静止姿态下整体位于髋部
+	# 碰撞球内部（球 r=0.16，顶点最远 0.150），身体碰撞必须关掉；胸部本来也没有碰撞体可用。
+	# gravity=2.0（不是 9.8）：缎带是轻质配饰，全重力下每帧注入的拉伸连不可伸长
+	# 解算也压不平，长边稳态伸长 13%（局部 3 倍）＝肉眼可见的"拉长"；2.0 下配合
+	# 12 轮解算伸长降到 0.1%。也不能为 0——模型里没有围巾网格，acc shirt 蒙皮挂在
+	# スカーフ 骨上，gravity=0 时飘带悬浮、没有回复锚，被任何残余激励（动作流/
+	# 手碰撞）拽动后只靠弱 rest 弹簧回位，欠阻尼持续上下振荡（曾"启动后一直跳动"）。
+	{"mesh": "acc shirt", "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.2, "nonstretch_iterations": 12, "pin_edge": "top", "pin_y_margin": 0.10, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033, "body_collide_enabled": false},
 ]
 
 # 模块实例
@@ -326,8 +334,12 @@ func _setup_spring_bones() -> void:
 	spring_simulator = SPRING_BONES_SCRIPT.new()
 	spring_simulator.name = "SpringBones"
 	world_root.add_child(spring_simulator)
-	# 已改为布料模拟的网格（skirt/Hair/Jacket）不再由弹簧骨驱动，避免双重运动；
-	# 刘海/横发/围巾/发饰等仍走弹簧系统（其顶点不在布料网格上）
+	# 已改为布料模拟的网格（skirt/Jacket）不再由弹簧骨驱动，避免双重运动；
+	# 长后髪（後ろ髪）走弹簧骨：布料版抽稀后乱且卡，穿模由脊柱碰撞球防住；
+	# 刘海/横发/发饰等也走弹簧系统（其顶点不在布料网格上）。
+	# スカーフ 必须排除：模型没有围巾网格，acc shirt（蝴蝶结布料）蒙皮全挂在
+	# スカーフ 骨上，弹簧空摆这些骨没有视觉对象跟随，只会每帧拽布料钉扎点，
+	# 是布料持续抖动的激励源（布料自身钉在骨架上由 _update_pins 跟随）。
 	spring_simulator.configure({
 		"stiffness": 0.3,
 		"damping": 0.78,
@@ -336,7 +348,7 @@ func _setup_spring_bones() -> void:
 		"wind_strength": 0.2,
 		"wind_gust": 0.7,
 		"wind_speed": 0.2,
-		"excluded_chain_bases": ["スカート", "後ろ髪", "ロングコート"]
+		"excluded_chain_bases": ["スカート", "ロングコート", "スカーフ"]
 	})
 	spring_simulator.setup(model_stage.skeleton)
 

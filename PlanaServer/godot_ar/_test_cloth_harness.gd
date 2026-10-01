@@ -192,6 +192,123 @@ func _run() -> void:
 			bad3 += 1
 	_check(bad3 == 0, "抓取释放后质点位置全部有限")
 
+	# 9) 弹簧骨长发穿模回归：後ろ髪 恢复弹簧驱动，抬头 50° 跑 90 帧后，
+	#    每根发骨到各躯干碰撞球的距离不得小于 min(半径, 静止距离)（软推允许小容差）。
+	#    此前只有 4 个上身后碰撞球，长发会从肚子里穿出来。
+	var spring_sim = (spring as GDScript).new()
+	get_root().add_child(spring_sim)
+	spring_sim.setup(skel)
+	var hair_entries := []
+	for e in spring_sim._entries:
+		if skel.get_bone_name(e["bone"]).begins_with("後ろ髪"):
+			hair_entries.append(e)
+	_check(hair_entries.size() >= 88, "後ろ髪弹簧骨 %d 根（11 链 × 8）" % hair_entries.size())
+	_check(spring_sim._body_colliders.size() >= 9, "身体碰撞球 %d 个（含脊柱 5 球）" % spring_sim._body_colliders.size())
+	var head_idx := skel.find_bone("head")
+	_check(head_idx >= 0, "head 骨存在")
+	# 後ろ髪7 白名单：该发包在限位角度内绕不开 head 球，满力推会打转，已豁免
+	var scarf7_flag := -1
+	for e in spring_sim._entries:
+		if skel.get_bone_name(e["bone"]) == "後ろ髪7":
+			scarf7_flag = 1 if e["no_body_collide"] else 0
+	_check(scarf7_flag == 1, "後ろ髪7 已豁免身体碰撞（白名单生效）")
+	skel.set_bone_pose_rotation(head_idx, Quaternion(Vector3.RIGHT, deg_to_rad(-50.0)))
+	for f in 90:
+		spring_sim.process_spring(1.0 / 60.0)
+	var worst := 0.0
+	var worst_info := ""
+	for e in hair_entries:
+		if e["parent_spring"] < 0:
+			# 链根骨焊死在头骨上（如后颈挂点），位置由骨骼动画决定，
+			# 弹簧系统无权移动——极端抬头时骨架自身都会与胸口相交，不属于穿模
+			continue
+		var tip: Vector3 = skel.get_bone_global_pose(e["bone"]).origin
+		var rest_tip: Vector3 = e["rest_tip"]
+		for bc in spring_sim._body_colliders:
+			var cp: Vector3 = skel.get_bone_global_pose(bc["idx"]).origin
+			var cr: float = bc["radius"]
+			var limit := minf(cr, rest_tip.distance_to(cp))
+			var viol := limit - tip.distance_to(cp)
+			if viol > worst:
+				worst = viol
+				worst_info = "%s vs %s: d=%.3f limit=%.3f (cr=%.2f rest_d=%.3f) tip=(%.2f,%.2f,%.2f)" % [
+					skel.get_bone_name(e["bone"]), skel.get_bone_name(bc["idx"]),
+					tip.distance_to(cp), limit, cr, rest_tip.distance_to(cp), tip.x, tip.y, tip.z]
+	_check(worst <= 0.03, "抬头 50°：发骨未穿入躯干（最大越界 %.3f m <= 0.03）" % worst)
+	if worst > 0.03:
+		printerr("  worst: ", worst_info)
+	# 9b) 抬头保持时的旋转回归：绕不开碰撞球的骨若不停挣扎会持续打转
+	#     （静止参考用移动球心曾致後ろ髪7 达 0.295 rad/帧 ≈ 每秒 8 圈）。
+	#     保持抬头 240 帧，任一发骨的平均帧间旋转必须低于自然摆动水平
+	#     （风+弹簧无碰撞基线 ~0.005 rad/帧）。
+	var prev_rot := {}
+	for e in spring_sim._entries:
+		if skel.get_bone_name(e["bone"]).begins_with("後ろ髪"):
+			prev_rot[e["bone"]] = skel.get_bone_pose_rotation(e["bone"])
+	var spin_sum := {}
+	for f in 240:
+		spring_sim.process_spring(1.0 / 60.0)
+		for b in prev_rot.keys():
+			var r: Quaternion = skel.get_bone_pose_rotation(b)
+			spin_sum[b] = float(spin_sum.get(b, 0.0)) + r.angle_to(prev_rot[b])
+			prev_rot[b] = r
+	var worst_spin := 0.0
+	var worst_spin_name := ""
+	for b in spin_sum.keys():
+		var avg_spin: float = spin_sum[b] / 240.0
+		if avg_spin > worst_spin:
+			worst_spin = avg_spin
+			worst_spin_name = skel.get_bone_name(b)
+	_check(worst_spin < 0.01, "抬头保持：发骨无持续打转（最大平均 %.4f rad/帧 %s < 0.01）" % [worst_spin, worst_spin_name])
+	skel.set_bone_pose_rotation(head_idx, Quaternion.IDENTITY)
+	spring_sim.free()
+
+	# 10) acc shirt 抖动回归：生产配置下弹簧骨与布料同跑。模型没有围巾网格，
+	#     acc shirt 蒙皮全挂在 スカーフ 骨上——若弹簧空摆这些骨（未排除），钉扎点
+	#     每帧被拽，gravity 不足以锚定时布料持续上下振荡不衰减。
+	#     排除生效 + gravity=9.8 锚定后，静止布料的质点速度必须衰减到近零。
+	var spring_prod = (spring as GDScript).new()
+	get_root().add_child(spring_prod)
+	spring_prod.configure({
+		"stiffness": 0.3, "damping": 0.78, "gravity": 1.0,
+		"wind_enabled": true, "wind_strength": 0.2, "wind_gust": 0.7, "wind_speed": 0.2,
+		"excluded_chain_bases": ["スカート", "ロングコート", "スカーフ"],
+	})
+	spring_prod.setup(skel)
+	var scarf_in_spring := 0
+	for e in spring_prod._entries:
+		if skel.get_bone_name(e["bone"]).begins_with("スカーフ"):
+			scarf_in_spring += 1
+	_check(scarf_in_spring == 0, "スカーフ 骨已从弹簧链排除（残留 %d 根）" % scarf_in_spring)
+	var shirt_idx := -1
+	for ci in cloths.size():
+		if cloths[ci].name.begins_with("acc shirt"):
+			shirt_idx = ci
+			break
+	_check(shirt_idx >= 0, "acc shirt 布料实例存在")
+	if shirt_idx >= 0:
+		var shirt = cloths[shirt_idx]
+		var free_n := 0
+		for i in shirt._n:
+			if shirt._inv_mass[i] > 0.0:
+				free_n += 1
+		for f in 300:
+			spring_prod.process_spring(1.0 / 60.0)
+			shirt.process_cloth(1.0 / 60.0)
+		var worst_v := 0.0
+		for f in 60:
+			spring_prod.process_spring(1.0 / 60.0)
+			shirt.process_cloth(1.0 / 60.0)
+			var vsum := 0.0
+			for i in shirt._n:
+				if shirt._inv_mass[i] <= 0.0:
+					continue
+				var v: Vector3 = shirt._pos[i] - shirt._prev[i]
+				vsum += v.length_squared()
+			worst_v = maxf(worst_v, sqrt(vsum / maxf(1.0, float(free_n))))
+		_check(worst_v < 0.0005, "acc shirt 静止收敛（60 帧最大质点速度 %.6f m/tick < 0.0005，自由 %d 质点）" % [worst_v, free_n])
+	spring_prod.free()
+
 	print("")
 	if _fail == 0:
 		print("ALL PASS")

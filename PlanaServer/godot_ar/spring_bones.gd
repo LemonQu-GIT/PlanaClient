@@ -32,19 +32,39 @@ var hand_collider_radius_bonus := 0.02  # 在关键点半径之上附加的骨�
 # ---- 身体碰撞（让头发/裙子不穿入身体，身体是刚性、排斥更强）----
 var body_collide_enabled := true
 var body_collider_strength := 0.9       # 身体刚性，单帧最大旋离弧度（比手更大）
-# 身体碰撞骨：名称 → 半径（骨骼局部空间单位，即缩放前的模型单位；可在检查器/运行时改）
+# 身体碰撞骨：名称 → 半径（骨骼局部空间单位，即缩放前的模型单位；可在检查器/运行时改）。
+# 脊柱从骨盆到头一圈球：长后髪（11 链 × 8 骨，发梢垂到膝高）在抬头时会整体
+# 摆向躯干前方——没有腹部/胸口球时会直接从肚子里穿出来。
 const BODY_COLLIDERS := [
-	{"bone": "neck", "radius": 0.12},        # 脖子：防止后侧头发穿入脖颈
-	{"bone": "ORG-spine.004", "radius": 0.30},  # 上胸/肩颈：防止头发穿入上背部
-	{"bone": "ORG-shoulder.L", "radius": 0.13}, # 左肩
-	{"bone": "ORG-shoulder.R", "radius": 0.13}, # 右肩
+	{"bone": "head", "radius": 0.11},          # 头：抬头/低头时长发扫过后脑不穿颅
+	{"bone": "neck", "radius": 0.12},          # 脖子：防止后侧头发穿入脖颈
+	{"bone": "ORG-spine.004", "radius": 0.30}, # 上胸/肩颈：防止头发穿入上背部
+	{"bone": "ORG-shoulder.L", "radius": 0.13},# 左肩
+	{"bone": "ORG-shoulder.R", "radius": 0.13},# 右肩
+	{"bone": "ORG-spine.003", "radius": 0.16}, # 胸口：长发从胸口穿出
+	{"bone": "ORG-spine.002", "radius": 0.14}, # 腰部
+	{"bone": "ORG-spine.001", "radius": 0.14}, # 腹部：抬头时发梢从肚子穿出
+	{"bone": "ORG-spine", "radius": 0.16},     # 骨盆
 ]
 
 # 每根弹簧骨一份运行时状态，按「链根 → 链梢」顺序展开存储
 var _entries: Array = []
 
+# 碰撞接触中的角度限位回收：碰撞把骨尖推出体外、限位又把骨尖往「跟随父骨的
+# 目标姿态」拉，两者方向相反。若限位硬性生效，链永远弯不出绕开身体所需的角度
+# （长发穿肚子的元凶）。因此接触中按慢速率收回、松开后按快速率收回，都不突跳。
+const CONTACT_RECOVER_RATE := 4.0   # 未接触时超限角的收回速率（弧度/秒）
+const CONTACT_RECOVER_RATE_SLOW := 0.5  # 接触中超限角的收回速率（弧度/秒），远小于碰撞推力
+var _contact := false               # 本帧该骨是否被碰撞体推出过
+
+# 身体碰撞白名单（精确骨名）：这些骨不做身体碰撞检测。它们在限位允许的角度内
+# 绕不开碰撞球（如後ろ髪7 的后颈短发包，抬头时被 head 球压住），满力推只会和
+# 弹簧回正拉锯、以每秒数圈的速率打转——宁可接受这一撮穿模，换其余头发满力
+# 防穿模且不打转。
+const NO_BODY_COLLIDE_BONES := ["後ろ髪7"]
+
 # 身体碰撞骨（setup 时解析好索引，避免每帧查找）
-var _body_colliders: Array = []   # [{ "idx": int, "radius": float }]
+var _body_colliders: Array = []   # [{ "idx": int, "radius": float, "rest_pos": Vector3 }]
 
 # 平滑随机噪声，用来驱动风力和风向的「自然」起伏
 var _noise := FastNoiseLite.new()
@@ -130,7 +150,11 @@ func _build_entries() -> void:
 		var name := skeleton.get_bone_name(i)
 		if taken.has(name):
 			continue
-		if single.search(name) != null:
+		var sm := single.search(name)
+		# 单节链同样尊重 excluded_chain_bases：acc shirt（胸口蝴蝶结）的蒙皮
+		# 全部挂在 スカーフ 骨上而模型里并没有围巾网格，弹簧摆这些骨没有
+		# 任何视觉对象跟随，只会每帧拽布料的钉扎点，是布料持续抖动的激励源
+		if sm != null and not excluded_chain_bases.has(sm.get_string(1)):
 			var chain := PackedInt32Array()
 			chain.append(i)
 			chains.append(chain)
@@ -158,13 +182,17 @@ func _build_entries() -> void:
 				"chain_id": ci,
 				"anchor": parent if prev < 0 else -1,
 				"parent_spring": prev,
+				"next_spring": -1,
 				"rest": rest,
 				"max": max_rad + (tip_rad if is_tip else 0.0),
 				"cur": skeleton.get_bone_global_pose(b).basis.get_rotation_quaternion(),
 				"vel": Vector3.ZERO,
 				"sway": sway,
 				"rest_tip": skeleton.get_bone_global_pose(b).origin,
+				"no_body_collide": NO_BODY_COLLIDE_BONES.has(skeleton.get_bone_name(b)),
 			})
+			if prev >= 0:
+				_entries[prev]["next_spring"] = _entries.size() - 1
 			prev = _entries.size() - 1
 
 
@@ -176,7 +204,10 @@ func _build_body_colliders() -> void:
 		if idx < 0:
 			push_warning("SpringBones: 找不到身体碰撞骨 %s，已跳过" % bc["bone"])
 			continue
-		_body_colliders.append({"idx": idx, "radius": float(bc["radius"])})
+		# rest_pos：静止姿态下的球心。「静止贴合深度」参考必须用静止球心——
+		# head/neck 等球随姿态移动，若用当前球心，球一移动 rest_d 就被动变小，
+		# 贴身头发被误判"比静止更深"而遭持续推挤（抬头头发打转的元凶）
+		_body_colliders.append({"idx": idx, "radius": float(bc["radius"]), "rest_pos": _bone_pos(idx)})
 
 
 # 每帧驱动一次。delta 为秒。
@@ -225,18 +256,22 @@ func _step(f: int, down: Vector3, wind_dir: Vector3, wind_mag: float, delta: flo
 		var step := vlen * delta
 		cur = (Quaternion(vel / vlen, step) * cur).normalized()
 
+	# 碰撞先于角度限位：限位把骨尖往目标姿态拉、碰撞把骨尖往体外推，方向相反，
+	# 顺序错了限位会每帧把刚推出的骨尖又拉回体内。白名单骨不做身体碰撞。
+	_contact = false
+	if not colliders.is_empty():
+		cur = _resolve_collisions(e, cur, colliders, hand_collider_strength, hand_collider_radius_bonus)
+	if not body_colliders.is_empty() and not e["no_body_collide"]:
+		cur = _resolve_body_collisions(e, cur, body_colliders)
+
 	var dev := _q_angle(cur, goal)
 	var maxa: float = e["max"]
 	if dev > maxa and maxa > 0.0:
-		cur = goal.slerp(cur, maxa / dev).normalized()
-
-	# 手部碰撞：把骨尖沿枢轴软推开，避免手直接穿过头发/裙子
-	if not colliders.is_empty():
-		cur = _resolve_collisions(e, cur, colliders, hand_collider_strength, hand_collider_radius_bonus)
-
-	# 身体碰撞（带静止参考，避免把静止姿态顶变形）：避免头发/裙子穿入身体
-	if not body_colliders.is_empty():
-		cur = _resolve_body_collisions(e, cur, body_colliders)
+		# 超限角按限速收回（接触中用慢速率），不再一帧拉回——既允许链为绕开
+		# 身体临时弯出更大角度，松开后也平滑回正不突跳
+		var rate := CONTACT_RECOVER_RATE_SLOW if _contact else CONTACT_RECOVER_RATE
+		var back := minf(dev - maxa, rate * delta)
+		cur = goal.slerp(cur, (dev - back) / dev).normalized()
 
 	e["cur"] = cur
 	skeleton.set_bone_pose_rotation(e["bone"], (parent_rot.inverse() * cur).normalized())
@@ -282,22 +317,47 @@ func _prepare_colliders() -> Array:
 	return out
 
 
-# 身体碰撞骨本身就是模型内骨骼，取当前全局位姿（骨骼局部空间）作为碰撞球位置。
+# 身体碰撞骨本身就是模型内骨骼，取当前全局位姿（骨骼局部空间）作为碰撞球位置，
+# 并透传 setup 时记录的静止球心 rest_pos 供「静止贴合深度」参考使用。
 func _prepare_body_colliders() -> Array:
 	var out: Array = []
 	if not body_collide_enabled or _body_colliders.is_empty():
 		return out
 	for bc in _body_colliders:
-		out.append({"pos": _bone_pos(bc["idx"]), "radius": float(bc["radius"])})
+		out.append({"pos": _bone_pos(bc["idx"]), "radius": float(bc["radius"]), "rest_pos": bc["rest_pos"]})
 	return out
 
 
-# 把当前骨尖相对碰撞球的位置拟合成一次软排斥旋转，
-# 让骨尖沿枢轴旋离碰撞球，实现“手推不开头发/裙子”的触感。
+# 骨段末端：旋转该骨时真正被移动的点——链中下一节的关节位置；
+# 链末梢没有下一节，沿末段方向按其长度延长一节近似。
+func _tip_pos(e: Dictionary) -> Vector3:
+	var ns: int = e["next_spring"]
+	if ns >= 0:
+		return _bone_pos(_entries[ns]["bone"])
+	var bl := _bone_pos(e["bone"])
+	return bl + (bl - _pivot_pos(e))
+
+
+# 骨段末端的静止位置（身体碰撞的静止参考用），与 _tip_pos 的运行时点配对
+func _rest_tip_of(e: Dictionary) -> Vector3:
+	var ns: int = e["next_spring"]
+	if ns >= 0:
+		return _entries[ns]["rest_tip"]
+	var rt: Vector3 = e["rest_tip"]
+	var pps: int = e["parent_spring"]
+	if pps >= 0:
+		return rt + (rt - _entries[pps]["rest_tip"])
+	return rt  # 单节链：无父节可参照，退回本关节
+
+
+# 把骨段末端沿枢轴软推开。枢轴＝该骨自身的原点（骨骼旋转的不动点），
+# 被推出的点＝骨段末端（_tip_pos）。旧实现测试本关节位置却旋转本骨自身——
+# 本关节位置由父骨决定、不随本骨旋转移动，推力永远作用不到被测点，
+# 深穿透时完全失效（长发穿肚子的真正元凶）。
 func _resolve_collisions(e: Dictionary, cur: Quaternion, colliders: Array, strength: float, radius_bonus: float) -> Quaternion:
-	var bl := _bone_pos(e["bone"])   # 当前骨节位置（骨骼空间）
-	var pl := _pivot_pos(e)          # 该骨围绕的枢轴（骨骼空间）
-	var r := bl - pl
+	var pivot := _bone_pos(e["bone"])   # 旋转枢轴＝本骨原点（不动点）
+	var tip := _tip_pos(e)              # 骨段末端＝被推出的点
+	var r := tip - pivot
 	var rlen := r.length()
 	if rlen < 0.0001:
 		return cur
@@ -305,12 +365,12 @@ func _resolve_collisions(e: Dictionary, cur: Quaternion, colliders: Array, stren
 	for c in colliders:
 		var cp: Vector3 = c["pos"]
 		var cr: float = float(c["radius"]) + radius_bonus
-		var dv := bl - cp
+		var dv := tip - cp
 		var d := dv.length()
 		if d >= cr or d < 0.0001:
 			continue
-		var n := dv / d                        # 从碰撞球指向骨尖的方向
-		var axis := rdir.cross(n)              # 绕此轴旋转可把骨尖推开
+		var n := dv / d                        # 从碰撞球指向骨段末端的方向
+		var axis := rdir.cross(n)              # 绕此轴旋转可把末端推开
 		var alen := axis.length()
 		if alen < 0.0001:
 			continue
@@ -318,29 +378,32 @@ func _resolve_collisions(e: Dictionary, cur: Quaternion, colliders: Array, stren
 		var ratio := (cr - d) / cr             # 0~1，嵌入越深推得越狠
 		var ang := clampf(ratio * strength, 0.0, 0.8)
 		cur = (Quaternion(axis, ang) * cur).normalized()
+		_contact = true
 	return cur
 
 
-# 身体碰撞：与手部碰撞类似，但带了「静止参考」——只有当骨尖比静止时更深入身体
-# 才会施加排斥，从而不会把本来就贴身的头发/裙摆从静止姿态里顶出来。
+# 身体碰撞：与手部碰撞类似，但带了「静止参考」——只有当骨段末端比静止时更深入
+# 身体才会施加排斥，从而不会把本来就贴身的头发/裙摆从静止姿态里顶出来。
 func _resolve_body_collisions(e: Dictionary, cur: Quaternion, body_colliders: Array) -> Quaternion:
-	var bl := _bone_pos(e["bone"])
-	var pl := _pivot_pos(e)
-	var r := bl - pl
+	var pivot := _bone_pos(e["bone"])
+	var tip := _tip_pos(e)
+	var r := tip - pivot
 	var rlen := r.length()
 	if rlen < 0.0001:
 		return cur
 	var rdir := r / rlen
-	var rest_tip: Vector3 = e.get("rest_tip", bl)
+	var rest_tip := _rest_tip_of(e)
 	for c in body_colliders:
 		var cp: Vector3 = c["pos"]
 		var cr: float = float(c["radius"])
-		var dv := bl - cp
+		var dv := tip - cp
 		var d := dv.length()
 		if d < 0.0001:
 			continue
-		# 静止时骨尖到身体球心的距离；只允许比静止更深入时才排斥
-		var rest_d := (rest_tip - cp).length()
+		# 静止姿态下末端到静止球心的距离；只允许比静止更深入时才排斥。
+		# 必须用静止球心——当前球心随姿态移动，球一动 rest_d 就被动变小，
+		# 贴身头发被误判深入而遭持续推挤
+		var rest_d := (rest_tip - (c["rest_pos"] as Vector3)).length()
 		var limit := minf(cr, rest_d)
 		if d >= limit:
 			continue
@@ -353,6 +416,7 @@ func _resolve_body_collisions(e: Dictionary, cur: Quaternion, body_colliders: Ar
 		var ratio := (limit - d) / maxf(limit, 0.0001)
 		var ang := clampf(ratio * body_collider_strength, 0.0, 0.5)
 		cur = (Quaternion(axis, ang) * cur).normalized()
+		_contact = true
 	return cur
 
 
