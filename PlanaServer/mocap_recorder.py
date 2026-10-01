@@ -30,7 +30,6 @@ conda pro 环境运行：python mocap_recorder.py
 import argparse
 import asyncio
 import json
-import os
 import struct
 import sys
 import threading
@@ -44,6 +43,8 @@ import numpy as np
 import websockets
 from websockets.exceptions import ConnectionClosed
 
+from relay.config_util import load_config
+
 import mediapipe as mp
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
@@ -52,7 +53,7 @@ from mediapipe.tasks.python import vision
 # 常量与骨架定义
 # ---------------------------------------------------------------------------
 
-RELAY_URL = os.environ.get("PLANA_WS_URL", "ws://127.0.0.1:8765/sensor")
+RELAY_URL = str(load_config()["sensor"]["url"])
 MODEL_PATH = Path(__file__).resolve().parent / "pose_landmarker_full.task"
 MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
              "pose_landmarker_full/float16/latest/pose_landmarker_full.task")

@@ -1,47 +1,61 @@
 """AI 主逻辑循环入口（必须跑在 server 进程内，server.py 启动时自动拉起）。
 
-当前循环：每 10 秒随机挑一句日语问候 -> GPT-SoVITS api_v2 合成语音 ->
-把完整语音发送到手机（/audio 下行，48k s16 stereo PCM；手机收齐后一次播放），
-推流过程中按每块音频的 RMS 音量实时驱动 "あ" 口型（0~0.5，指数平滑），
-说完渐变回 0。
+复刻自桌宠项目（E:/Azalea/pet/ai.py）的大脑-对话双模型架构，适配到 AR 场景：
 
-GPT-SoVITS API 服务器由用户自行启动（推荐命令见 relay/tts_client.py 文件头）。
+  每轮循环取"Godot 回传流的最新一帧"当眼睛（/publish 总线上的 JPEG，即手机
+  屏幕上的 AR 合成画面：真实环境 + 模型本体），按优先级组装触发语境：
+      用户说话（Whisper 语音转文字，relay/events.py 队列）
+      > 摸头（Godot character_controller.gd 检测手部贴头，经 /control 上报）
+      > 计划触发（大脑自己排的 schedule）
+      > 空闲主动说话
+  先过"大脑"模型（control）：带工具调用，输出行为 JSON（chat/motion/schedule）；
+  chat 行为再交给"对话"模型生成回复（带相关长期记忆检索），最后
+  GPT-SoVITS 合成语音推流到手机（/audio 下行），推流中按 RMS 驱动 "あ" 口型。
+  长期记忆：对话后由 LLM 抽取值得保存的信息写入 FAISS（memory_utils.py），
+  对话前按大脑给的 info 检索注入。桌宠特有的移动/爬窗等动作不做。
+
+GPT-SoVITS API 服务器由用户自行启动（推荐命令见 relay/tts_client.py 文件头；
+长期记忆还需要 embedding 服务，见 config.json 的 llm.embedding_endpoint）。
 ARDY 动作模型不在本进程加载：另开终端跑 `python ardy_api_server.py`
 （HTTP API + 自回归生成，经 /control 总线推帧给 Godot；本进程经
 relay/ardy_motion.py 的 HTTP 薄客户端控制它，服务没开时只打一条警告）。
 
-之后接入真正的 AI：改写 ai_main() 的循环体即可，可用接口：
-    tts_client.synthesize_pcm(text)                     # 合成语音（48k s16 stereo）
-    audio_relay.stream_pcm_to_phones(pcm, label, cb)    # 推流到手机（cb 收每块 RMS）
-    control_channel.set_expression(shape, value, dur)   # 表情控制
-    control_channel.on_message(handler)                 # 收 Godot 上报
-    control_channel.set_expression_threadsafe(...)      # 从线程驱动
-    ardy_motion.start() / set_prompt(...) / stop()      # ARDY 动作流（转发给 ardy_api_server.py）
-    MOTION_REPERTOIRE / _motion_choreography()          # 动作编排（随机跳跃/走动/跳舞/待机）
+所有配置在 configs/config.json（relay/config_util.py 加载）。
 """
 import asyncio
 import random
+import time
+import traceback
+from datetime import datetime
 
-from relay import ardy_motion, audio_relay, control_channel, tts_client
+from openai.types.chat import ChatCompletionMessageParam
 
-SPEAK_INTERVAL_SEC = 10.0   # 每次问候的间隔
-SPEAK_LOOP_ENABLED = False   # 诊断结束，恢复问候循环
+from relay import (
+    ardy_motion,
+    audio_relay,
+    control_channel,
+    events,
+    stream_relay,
+    tts_client,
+)
+from relay.config_util import load_config
+import ai_utils
+import memory_utils
+
+config = load_config()
+
 LIP_SHAPE = "あ"            # 口型形态键（张嘴，expression_catalog.gd 中的真键）
 LIP_MAX = 0.7               # 口型强度上限
 LIP_GAIN = 4.0              # RMS -> 表情值的增益（语音块 RMS 通常 0.02~0.25）
 LIP_SMOOTH = 1.0            # 每块（200ms）向目标值趋近的比例，平滑口型
 LIP_RELEASE_SEC = 0.0       # 说完后台嘴的渐变时长
 
-GREETINGS = [
-    "おはようございます、先生！今日もよろしくお願いしますね。",
-    "こんにちは！先生、お仕事お疲れ様です。",
-    "あの、先生、ちょっとお話しませんか？",
-    "こんばんは。今日も一日、お疲れ様でした。",
-    "先生、おかえりなさい！ずっと待ってました。",
-    "ねえねえ、先生、お茶でも飲みませんか？",
-    "ふふ、先生の顔を見ると安心します。",
-    "先生、無理しないでくださいね。休んでください。",
-]
+FRAME_MAX_AGE_SEC = 30.0    # 回传帧超过该秒数视为过期（Godot 没在跑），不喂给大脑
+
+# 主动说话的基础间隔（秒），由 llm.talk_frequency 决定；空闲轮次会自动拉长
+TALK_FREQUENCY_SLEEP = {"low": 20.0, "high": 5.0}
+SLEEP_TIME_DEFAULT = 10.0
+SLEEP_TIME_MAX = 90.0       # 空闲间隔拉长上限（用户说话/摸头随时打断，不会迟钝）
 
 # 动作编排池（英文 prompt：LLM2Vec 编码器英文最佳）。换动作在下一生成窗生效，
 # ardy 侧自然过渡不重启。走动会真的在摆放点附近走动（LOCK_ROOT_XZ=false）。
@@ -58,6 +72,11 @@ MOTION_SWITCH_SEC_MAX = 30.0
 _speak_lock = asyncio.Lock()   # 防止上一段还没说完下一轮又叠加推流
 _motion_task = None            # 动作编排任务引用（防 GC）
 _npz_playing = False           # Godot 正在循环播放离线动作 npz（编排/说话不切动作）
+
+
+def _base_sleep_time() -> float:
+    return TALK_FREQUENCY_SLEEP.get(
+        str(config["llm"].get("talk_frequency", "normal")), SLEEP_TIME_DEFAULT)
 
 
 def _make_mouth_driver():
@@ -79,8 +98,8 @@ def _make_mouth_driver():
 async def _motion_choreography() -> None:
     """动作编排：每 18~30 秒随机切换跳跃/走动/跳舞/待机。
 
-    说话期间跳过切换（动作由 _speak_once 切到 TALK_PROMPT），说完由
-    _speak_once 随机回到编排池，本任务只负责无语音时段的轮换。
+    说话期间跳过切换（动作由 _speak_text 切到 TALK_PROMPT），说完由
+    _speak_text 随机回到编排池，本任务只负责无语音时段的轮换。
     """
     last = None
     while True:
@@ -94,31 +113,41 @@ async def _motion_choreography() -> None:
                 choice = random.choice(MOTION_REPERTOIRE)
             last = choice
             await ardy_motion.set_prompt(choice)
-            print(f"ai_main: motion -> {choice[:48]}...")
+            ai_utils.log(f"ai_main: motion -> {choice[:48]}...", "INFO", save=False)
         except Exception as error:
-            print(f"ai_main choreography error: {error}")
+            ai_utils.log(f"ai_main choreography error: {error}", "ERROR")
 
 
-async def _speak_once() -> None:
-    """一个周期：随机问候 -> TTS 合成 -> 推流到手机 + 口型驱动 + 动作切换。"""
-    text = random.choice(GREETINGS)
-    print(f"ai_main: speaking: {text}")
-    drive, rest = _make_mouth_driver()
-    pcm = await tts_client.synthesize_pcm(text)
-    if not pcm:
-        print(
-            "ai_main: TTS failed (GPT-SoVITS API started? see relay/tts_client.py header)")
-        return
-    # 说话期间动作切到"边说边打手势"；说完随机回到编排池（跳跃/走动/跳舞/待机）。
-    # npz 播放期间不动 prompt（Godot 在播离线动作，实时流被忽略）
-    if not _npz_playing:
-        await ardy_motion.set_prompt(ardy_motion.TALK_PROMPT)
-    sent = await audio_relay.stream_pcm_to_phones(pcm, "tts", drive)
-    await rest()
-    if not _npz_playing:
-        await ardy_motion.set_prompt(random.choice(MOTION_REPERTOIRE))
-    if not sent:
-        print("ai_main: phone audio not on /audio, speech not delivered")
+async def _speak_text(text: str) -> bool:
+    """统一说话出口：GPT-SoVITS 合成 -> 推流手机 + 口型 + 说话动作。
+
+    对话模型直接用 tts.text_lang（默认 zh）回复并按同一语言合成——日语参考
+    音频跨语言合成中文，不经过翻译。说话期间持有 _speak_lock（动作编排据此让位）。
+    """
+    if not text:
+        return False
+    speak_text = str(text)
+
+    async with _speak_lock:
+        ai_utils.log(f"ai_main: speaking: {speak_text}", "EVENT")
+        drive, rest = _make_mouth_driver()
+        pcm = await tts_client.synthesize_pcm(speak_text)
+        if not pcm:
+            ai_utils.log("ai_main: TTS failed (GPT-SoVITS API started? "
+                         "see relay/tts_client.py header)", "ERROR")
+            return False
+        # 说话期间动作切到"边说边打手势"；说完随机回到编排池（跳跃/走动/跳舞/待机）。
+        # npz 播放期间不动 prompt（Godot 在播离线动作，实时流被忽略）
+        if not _npz_playing:
+            await ardy_motion.set_prompt(ardy_motion.TALK_PROMPT)
+        sent = await audio_relay.stream_pcm_to_phones(pcm, "tts", drive)
+        await rest()
+        if not _npz_playing:
+            await ardy_motion.set_prompt(random.choice(MOTION_REPERTOIRE))
+        if not sent:
+            ai_utils.log("ai_main: phone audio not on /audio, speech not delivered",
+                         "WARNING", save=False)
+        return True
 
 
 async def play_motion_npz(path: str) -> None:
@@ -133,7 +162,7 @@ async def play_motion_npz(path: str) -> None:
     await ardy_motion.stop()   # 暂停实时生成（服务没开也不影响 Godot 播 npz）
     await pause_head_look()
     sent = await control_channel.send_command({"type": "play_npz", "path": path})
-    print(f"ai_main: play npz {path} (delivered={sent})")
+    ai_utils.log(f"ai_main: play npz {path} (delivered={sent})", "INFO")
 
 
 async def resume_live_motion() -> None:
@@ -143,7 +172,7 @@ async def resume_live_motion() -> None:
     await control_channel.send_command({"type": "stop_npz"})
     await resume_head_look()
     ardy_motion.start()
-    print("ai_main: resumed live motion")
+    ai_utils.log("ai_main: resumed live motion", "INFO")
 
 
 async def set_head_look(enabled: bool) -> None:
@@ -165,23 +194,315 @@ async def resume_head_look() -> None:
     await set_head_look(True)
 
 
+def _latest_frame() -> bytes | None:
+    """Godot 回传流最新一帧 JPEG（手机屏幕上的 AR 合成画面）。
+
+    超过 FRAME_MAX_AGE_SEC 没有新帧（Godot 没在跑/没接 /publish）时视为
+    没有画面，让大脑只凭文本语境决策。
+    """
+    if not stream_relay.STREAM_LATEST:
+        return None
+    age = time.monotonic() - stream_relay.STREAM_LAST_TIME
+    if age > FRAME_MAX_AGE_SEC:
+        return None
+    return bytes(stream_relay.STREAM_LATEST)
+
+
+def _frame_or_none_text(frame: bytes | None) -> str:
+    return "" if frame is not None else "（当前拿不到画面，不要描述你看到的东西。）"
+
+
+async def ai_brain_core() -> None:
+    """大脑主循环（用户消息 > 摸头 > 计划 > 空闲主动说话）。"""
+    control_sys_prompt = ai_utils.control_sys_prompt
+    chat_sys_prompt = ai_utils.chat_sys_prompt
+
+    fcm = await asyncio.to_thread(ai_utils.load_context, "control_context")
+    if fcm:
+        control_messages: list[ChatCompletionMessageParam] = fcm
+    else:
+        control_messages: list[ChatCompletionMessageParam] = [
+            {"role": "system", "content": control_sys_prompt}]
+        await asyncio.to_thread(
+            ai_utils.save_context, control_messages, "control_context")
+
+    fcm_chat = await asyncio.to_thread(ai_utils.load_context, "chat_context")
+    if fcm_chat:
+        chat_messages: list[ChatCompletionMessageParam] = fcm_chat
+    else:
+        chat_messages: list[ChatCompletionMessageParam] = [
+            {"role": "system", "content": chat_sys_prompt}]
+        await asyncio.to_thread(ai_utils.save_context, chat_messages, "chat_context")
+
+    last_activity_time = time.time()
+
+    manager = await asyncio.to_thread(memory_utils.MemoryManager)
+
+    base_sleep = _base_sleep_time()
+
+    schedule: list[dict] = []
+    schedule_run = None
+
+    consecutive_failures = 0
+    no_respond_loops = 0
+    # 休眠轮询里取到但还没处理的触发事件（带到下一轮循环顶，防止 pop 后丢失）
+    pending_user_msg: str | None = None
+    pending_head_pat = False
+
+    while True:
+        this_round_user_msg = pending_user_msg
+        pending_user_msg = None
+        if this_round_user_msg is None:
+            this_round_user_msg = events.pop_user_message()
+        this_round_head_pat = pending_head_pat or events.pop_head_pat()
+        pending_head_pat = False
+
+        user_triggered = this_round_user_msg is not None
+        head_pat_triggered = bool(this_round_head_pat)
+
+        try:
+            ai_utils.log(
+                f"开始新一轮循环 (用户消息触发: {user_triggered}, "
+                f"摸头触发: {head_pat_triggered}, 计划触发: {schedule_run is not None})",
+                "INFO", save=False)
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            now_time = time.time()
+
+            frame = _latest_frame()
+
+            # ========= 优先级：用户聊天 > 摸头 > 计划触发 > 常规 idle =========
+            # 全部统一进入 control_reply 大脑决策，不再绕过大脑
+            if user_triggered and this_round_user_msg:
+                no_respond_loops = 0
+                user_text = this_round_user_msg
+                ai_utils.log(f"处理用户消息：{user_text}", "INFO")
+                assembled_content = (
+                    f"现在是 {now}。用户对你说了一句话（语音转文字），消息内容为：\n"
+                    f"'''{user_text}'''\n请根据画面判断你的行为。"
+                    + _frame_or_none_text(frame))
+                schedule_run = None
+
+            elif head_pat_triggered:
+                no_respond_loops = 0
+                ai_utils.log("处理摸头事件", "INFO")
+                assembled_content = (
+                    f"现在是 {now}。用户伸手摸了摸你的头。请根据画面判断你的行为。"
+                    + _frame_or_none_text(frame))
+                schedule_run = None
+
+            elif schedule_run:
+                no_respond_loops += 1
+                ai_utils.log(
+                    f"计划触发: {schedule_run['content']} (计划时间: "
+                    f"{datetime.fromtimestamp(schedule_run['time']).strftime('%Y-%m-%d %H:%M:%S')})",
+                    "INFO")
+                assembled_content = (
+                    f"计划触发: {schedule_run['content']} "
+                    f"(计划时间: {datetime.fromtimestamp(schedule_run['time']).strftime('%Y-%m-%d %H:%M:%S')})")
+                schedule.remove(schedule_run)
+                schedule_run = None
+            else:
+                no_respond_loops += 1
+                assembled_content = (
+                    f"现在是 {now}，距离你上一次做出行为过去了"
+                    f"{now_time - last_activity_time:.2f}秒。请根据画面判断你的行为。"
+                    + _frame_or_none_text(frame))
+
+            if config["llm"]["talk_frequency"] == "low":
+                assembled_content = "用户希望普拉纳尽量少说话。" + assembled_content
+            elif config["llm"]["talk_frequency"] == "high":
+                assembled_content = "用户希望普拉纳尽量多说话。" + assembled_content
+
+            content_parts: list[dict] = [
+                {"type": "text", "text": assembled_content}]
+            if frame is not None:
+                content_parts.append(ai_utils.image_part(frame))
+            control_messages.append({"role": "user", "content": content_parts})
+
+            control_reply = str(await asyncio.to_thread(
+                ai_utils.run_llm_with_tools, control_messages))
+            ai_utils.remove_image(control_messages)
+            control_messages = ai_utils.truncate_context(
+                control_messages, sys_prompt=control_sys_prompt)
+
+            if control_reply:
+                last_activity_time = time.time()
+                control_reply_json = ai_utils.format_response(control_reply)
+                if isinstance(control_reply_json, dict):
+                    control_reply_json = [control_reply_json]
+
+                if control_reply_json and isinstance(control_reply_json, list):
+                    # 第一遍：chat 任务先跑对话模型（含记忆检索）拿到回复文本
+                    for task in control_reply_json:
+                        if not isinstance(task, dict) or task.get("action") != "chat":
+                            continue
+                        reason = task.get("reason", "")
+                        info = task.get("info", [])
+
+                        if user_triggered and this_round_user_msg:
+                            ai_utils.log(
+                                f"正在处理用户消息，原因: {reason} "
+                                f"{'记忆：' if info else ''}{', '.join(info)}", "EVENT")
+                        else:
+                            ai_utils.log(
+                                f"正在处理对话任务，原因: {reason} "
+                                f"{'记忆：' if info else ''}{', '.join(info)}", "EVENT")
+
+                        retrieved_mems = await asyncio.to_thread(
+                            manager.retrieve_for_chat, info)
+                        if retrieved_mems:
+                            mem_text = "\n".join(
+                                f"- {m.get('content', '')}" for m in retrieved_mems)
+                            mem_sys_prompt = {
+                                "role": "system",
+                                "content": f"[相关历史记忆]:\n{mem_text}",
+                            }
+                            chat_messages.append(mem_sys_prompt)  # type:ignore
+
+                        chat_frame = _latest_frame()
+                        if user_triggered and this_round_user_msg:
+                            chat_user_prompt_text = (
+                                f"现在是:{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}。"
+                                f"用户对你说（语音转文字）：\n'''{this_round_user_msg}'''\n"
+                                f"大脑给出的对话原因：{reason}" + _frame_or_none_text(chat_frame))
+                        elif head_pat_triggered:
+                            chat_user_prompt_text = (
+                                f"现在是:{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}。"
+                                f"用户摸了摸你的头。大脑给出的对话原因：{reason}"
+                                + _frame_or_none_text(chat_frame))
+                        else:
+                            chat_user_prompt_text = (
+                                f"现在是:{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}。"
+                                f"大脑指令对话原因：{reason}" + _frame_or_none_text(chat_frame))
+
+                        chat_parts: list[dict] = [
+                            {"type": "text", "text": chat_user_prompt_text}]
+                        if chat_frame is not None:
+                            chat_parts.append(ai_utils.image_part(chat_frame))
+                        chat_messages.append(
+                            {"role": "user", "content": chat_parts})  # type:ignore
+
+                        chat_reply = await asyncio.to_thread(
+                            ai_utils.run_llm_with_tools, chat_messages)
+                        ai_utils.remove_image(chat_messages)
+                        chat_messages = ai_utils.truncate_context(
+                            chat_messages, sys_prompt=chat_sys_prompt)
+
+                        if chat_reply:
+                            reply_text = str(chat_reply)
+                            task["reply_text"] = reply_text
+                            if user_triggered and this_round_user_msg:
+                                mem_for = this_round_user_msg
+                            else:
+                                mem_for = reason
+                            new_memories = await asyncio.to_thread(
+                                manager.generate_memories, mem_for, chat_reply)
+                            for mem in new_memories:
+                                if isinstance(mem, dict):
+                                    mem_content = mem.get("content")
+                                    if mem_content is None:
+                                        continue
+                                    await asyncio.to_thread(
+                                        manager.add_memory,
+                                        content=mem_content,
+                                        type=mem.get("type", "fact"),
+                                        importance=mem.get("importance", 5),
+                                    )
+                                    ai_utils.log(
+                                        f"新记忆已添加: {mem_content}", "INFO")
+
+                    # 第二遍：按顺序执行行为（说话/排计划/切动作）
+                    for task in control_reply_json:
+                        if not isinstance(task, dict):
+                            continue
+                        action = task.get("action")
+                        if action == "chat":
+                            last_activity_time = now_time
+                            reply_text = task.get("reply_text", "")
+                            if not reply_text:
+                                continue
+                            await _speak_text(reply_text)
+                        elif action == "schedule":
+                            time_str = task.get("time")
+                            content = task.get("content")
+                            if time_str and content:
+                                parse_time = ai_utils.parse_time(
+                                    int(now_time), str(time_str))
+                                schedule.append(
+                                    {"time": parse_time, "content": content})
+                                ai_utils.log(
+                                    f"成功添加计划: {time_str} - {content}", "EVENT")
+                        elif action == "motion":
+                            prompt = task.get("prompt")
+                            if prompt and not _npz_playing:
+                                last_activity_time = now_time
+                                await ardy_motion.set_prompt(str(prompt))
+
+            await asyncio.to_thread(
+                ai_utils.save_context, control_messages, "control_context")
+            await asyncio.to_thread(ai_utils.save_context, chat_messages, "chat_context")
+
+            ai_utils.log(f"本轮结束，休眠 {base_sleep + (no_respond_loops // 4) * 5:.0f}s",
+                         "INFO", save=False)
+            consecutive_failures = 0
+
+        except Exception:
+            consecutive_failures += 1
+            backoff = min(base_sleep * consecutive_failures, 60)
+            ai_utils.log(
+                f"本轮执行异常 (连续失败 {consecutive_failures} 次, "
+                f"将退避 {backoff}s 后继续)\n{traceback.format_exc()}", "ERROR")
+            await asyncio.sleep(backoff)
+            continue
+
+        # ---- 休眠：每秒检查一次触发事件与到期计划，随时打断 ----
+        sleep_secs = base_sleep + (no_respond_loops // 4) * 5
+        sleep_secs = min(sleep_secs, SLEEP_TIME_MAX)
+        for _ in range(int(sleep_secs)):
+            now_time = time.time()
+            for task in schedule:
+                if now_time >= task["time"]:
+                    schedule_run = task
+                    break
+            if schedule_run is not None:
+                break
+            got_msg = events.pop_user_message()
+            if got_msg is not None:
+                pending_user_msg = got_msg
+                break
+            if events.pop_head_pat():
+                pending_head_pat = True
+                break
+            await asyncio.sleep(1)
+
+
+async def ai_brain_loop() -> None:
+    """大脑循环的看门狗：崩溃后退避重启；llm.enabled=false 时待机。"""
+    crash_count = 0
+    while True:
+        try:
+            if config["llm"]["enabled"]:
+                await ai_brain_core()
+            else:
+                ai_utils.log("LLM 未启用（config.json llm.enabled=false），"
+                             "跳过 AI 决策执行", "INFO", save=False)
+                while not config["llm"]["enabled"]:
+                    await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            crash_count += 1
+            backoff = min(5 * (2 ** min(crash_count, 5)), 60)
+            header = (f"AI 决策崩溃 (第 {crash_count} 次), {backoff}s 后重启\n"
+                      f"{traceback.format_exc()}")
+            ai_utils.log(header, "CRITICAL")
+            await asyncio.sleep(backoff)
+
+
 async def ai_main() -> None:
-    """AI 主循环入口（问候 + 口型 + 动作编排：随机跳跃/走动/跳舞/待机）。"""
+    """AI 主循环入口（大脑决策 + 语音 + 口型 + 动作编排）。"""
     global _motion_task
     ardy_motion.start()   # 转发给 ardy_api_server.py（独立进程）；Godot 接入 /control 后自动推帧
-    # _motion_task = asyncio.get_running_loop().create_task(_motion_choreography())
-    # await asyncio.sleep(10)
-    # await play_motion_npz(r"E:\PlanaClient\PlanaServer\motions\mocap_20260930_231616.npz")
-    while True:
-        #
-        try:
-            if _speak_lock.locked():
-                print("ai_main: previous speech still streaming, skip this cycle")
-                continue
-            async with _speak_lock:
-                pass
-                # await _speak_once()
-        except Exception as error:
-            # 循环常驻，单次失败只记录不退出
-            print(f"ai_main error: {error}")
-        await asyncio.sleep(SPEAK_INTERVAL_SEC)
+    if config["ardy"].get("motion_choreography", True):
+        _motion_task = asyncio.get_running_loop().create_task(_motion_choreography())
+    await ai_brain_loop()

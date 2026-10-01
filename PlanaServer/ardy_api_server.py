@@ -19,11 +19,11 @@ HTTP 薄客户端（接口签名不变，ai_main 无感知）。
 
 用法（与 server.py 分开的终端 / 进程）：
     python ardy_api_server.py
-环境变量：
-    PLANA_ARDY_HOME       ardy 仓库路径（默认 E:\ardy）
-    PLANA_ARDY_API_HOST   HTTP 监听地址（默认 127.0.0.1）
-    PLANA_ARDY_API_PORT   HTTP 端口（默认 8766）
-    PLANA_ARDY_RELAY_URL  中继 /control 地址（默认 ws://127.0.0.1:8765/control）
+配置（configs/config.json 的 ardy 段，relay/config_util.py 加载）：
+    home        ardy 仓库路径（默认 E:\ardy）
+    api_host    HTTP 监听地址（默认 127.0.0.1）
+    api_port    HTTP 端口（默认 8766）
+    （/control 中继地址按 relay.port 推导；idle/talk prompt 同段配置）
 
 Godot 在线检测：中继服务器在 /control 客户端接入/断开时广播 control_presence，
 本服务收到后更新 godot 标志；无 Godot 时暂停生成省 GPU（恢复后开新动作会话）。
@@ -38,19 +38,25 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import websockets
 
-ARDY_HOME = os.environ.get("PLANA_ARDY_HOME", r"E:\ardy")
-API_HOST = os.environ.get("PLANA_ARDY_API_HOST", "127.0.0.1")
-API_PORT = int(os.environ.get("PLANA_ARDY_API_PORT", "8766"))
-RELAY_URL = os.environ.get("PLANA_ARDY_RELAY_URL",
-                           "ws://127.0.0.1:8765/control")
+from relay.config_util import load_config
+from relay.log_util import log
 
-IDLE_PROMPT = os.environ.get(
-    "PLANA_MOTION_IDLE_PROMPT",
+_ardy_cfg = load_config()["ardy"]
+ARDY_HOME = str(_ardy_cfg.get("home", r"E:\ardy"))
+API_HOST = str(_ardy_cfg.get("api_host", "127.0.0.1"))
+API_PORT = int(_ardy_cfg.get("api_port", 8766))
+_relay_host = str(load_config()["relay"]["host"])
+if _relay_host in ("0.0.0.0", "", "::"):
+    _relay_host = "127.0.0.1"
+RELAY_URL = f"ws://{_relay_host}:{load_config()['relay']['port']}/control"
+
+IDLE_PROMPT = str(_ardy_cfg.get(
+    "idle_prompt",
     "standing idle, relaxed and cute, subtle weight shifts, breathing softly, "
-    "occasionally tilts head and sways gently")
-TALK_PROMPT = os.environ.get(
-    "PLANA_MOTION_TALK_PROMPT",
-    "talking cheerfully with lively hand gestures, friendly and expressive body language")
+    "occasionally tilts head and sways gently"))
+TALK_PROMPT = str(_ardy_cfg.get(
+    "talk_prompt",
+    "talking cheerfully with lively hand gestures, friendly and expressive body language"))
 
 SEND_FPS = 20.0          # core 模型输出帧率
 DIFFUSION_STEPS = 10     # 每个自回归窗的去噪步数（≤ num_base_steps）
@@ -99,8 +105,9 @@ def _load_once() -> None:
     _state["fps"] = float(model.motion_rep.fps)
     _state["names"] = list(model.motion_rep.skeleton.bone_order_names)
     _state["ready"] = True
-    print(
-        f"ardy api: model ready (fps={_state['fps']}, joints={len(_state['names'])})")
+    log(
+        f"ardy api: model ready (fps={_state['fps']}, joints={len(_state['names'])})",
+        "INFO")
 
 
 def _encode(prompt: str):
@@ -210,7 +217,7 @@ async def _control_link() -> None:
                                           max_size=64 * 1024 * 1024) as ws:
                 _ws = ws
                 was_linked = True
-                print("ardy api: linked to relay /control")
+                log("ardy api: linked to relay /control", "INFO")
                 async for message in ws:
                     # 只关心中继广播的在线数量；其他消息（表情结果等）忽略
                     try:
@@ -224,9 +231,9 @@ async def _control_link() -> None:
         finally:
             _ws = None
             if was_linked:
-                print("ardy api: relay link lost, retrying")
+                log("ardy api: relay link lost, retrying", "WARNING")
         await asyncio.sleep(2.0)
-    print("ardy api: control link exited")
+    log("ardy api: control link exited", "INFO")
 
 
 async def _send_json(payload: dict) -> bool:
@@ -247,8 +254,9 @@ async def _service_loop() -> None:
     try:
         await asyncio.to_thread(_load_once)
     except Exception as error:
-        print(
-            f"ardy api: load failed, motion disabled ({type(error).__name__}: {error})")
+        log(
+            f"ardy api: load failed, motion disabled ({type(error).__name__}: {error})",
+            "ERROR")
         return
 
     import torch  # noqa: _generate_window 内部也需要
@@ -271,7 +279,7 @@ async def _service_loop() -> None:
             # 暂停生成省 GPU。丢弃当前会话：恢复后开新 motion_id，
             # Godot 端按 motion_id 变化硬重同步（教程 §6.6 缓冲策略）。
             if motion_tensor is not None:
-                print(f"ardy api: generation paused ({reason})")
+                log(f"ardy api: generation paused ({reason})", "INFO", save=False)
             motion_tensor = None
             motion_id = None
             next_deadline = None
@@ -303,12 +311,13 @@ async def _service_loop() -> None:
             else:
                 next_deadline = now   # 落后了：立即补生成，不无限追赶
         except Exception as error:
-            print(
-                f"ardy api: generation error ({type(error).__name__}: {error})")
+            log(
+                f"ardy api: generation error ({type(error).__name__}: {error})",
+                "ERROR", save=False)   # 持续失败时每窗一条，不进文件防刷屏
             motion_tensor = None   # 出错即重开会话，避免带着坏缓冲续写
             next_deadline = None
             await asyncio.sleep(1.0)
-    print("ardy api: service loop exited")
+    log("ardy api: service loop exited", "INFO")
 
 
 # ---------------------------------------------------------------- HTTP API ----

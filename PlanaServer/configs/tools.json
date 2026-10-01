@@ -1,0 +1,31 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "get_current_time",
+      "description": "获取用户电脑上当前的日期、星期和时分秒。",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "run_command",
+      "description": "在用户的电脑上执行 shell 命令并返回输出。会真实影响用户电脑，仅在用户明确要求时使用。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "要执行的命令"
+          }
+        },
+        "required": ["command"]
+      }
+    }
+  }
+]

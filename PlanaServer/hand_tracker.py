@@ -1,6 +1,5 @@
 import asyncio
 import json
-import os
 import struct
 import time
 from pathlib import Path
@@ -10,15 +9,19 @@ import numpy as np
 import websockets
 from websockets.exceptions import ConnectionClosed
 
+from relay.config_util import load_config
+from relay.log_util import log
+
 import mediapipe as mp
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 
 # 连接到统一中继服务器（server.py，单端口 8765），订阅 iPhone 相机帧
-RELAY_URL = os.environ.get("PLANA_WS_URL", "ws://127.0.0.1:8765/sensor")
+_cfg = load_config()
+RELAY_URL = str(_cfg["sensor"]["url"])
 # 供 Godot 连接的手部关键点推送服务
-HAND_HOST = os.environ.get("PLANA_HAND_HOST", "127.0.0.1")
-HAND_PORT = int(os.environ.get("PLANA_HAND_PORT", "8767"))
+HAND_HOST = str(_cfg["hand_tracker"]["host"])
+HAND_PORT = int(_cfg["hand_tracker"]["port"])
 # MediaPipe HandLandmarker 模型（首次运行前需放到本目录）
 MODEL_PATH = Path(__file__).resolve().parent / "hand_landmarker.task"
 # 丢弃积压帧时，每次探测 socket 是否还有新帧的等待时间（秒）
@@ -77,7 +80,7 @@ async def broadcast_hands(text: str) -> None:
 
 async def handle_hands_client(websocket):
     HAND_CLIENTS.add(websocket)
-    print(f"godot hand client connected (total={len(HAND_CLIENTS)})")
+    log(f"godot hand client connected (total={len(HAND_CLIENTS)})", "INFO", save=False)
     try:
         async for _ in websocket:
             pass
@@ -85,7 +88,7 @@ async def handle_hands_client(websocket):
         pass
     finally:
         HAND_CLIENTS.discard(websocket)
-        print(f"godot hand client disconnected (total={len(HAND_CLIENTS)})")
+        log(f"godot hand client disconnected (total={len(HAND_CLIENTS)})", "INFO", save=False)
 
 
 async def hand_server() -> None:
@@ -116,9 +119,10 @@ def build_payload(result, width: int, height: int, timestamp: float) -> dict:
 
 async def run_tracker() -> None:
     if not MODEL_PATH.exists():
-        print(f"缺少模型文件：{MODEL_PATH}")
-        print("请下载 hand_landmarker.task 到本目录：")
-        print("https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task")
+        log(f"缺少模型文件：{MODEL_PATH}\n"
+            "请下载 hand_landmarker.task 到本目录：\n"
+            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task",
+            "ERROR")
         return
 
     base_options = mp_python.BaseOptions(model_asset_path=str(MODEL_PATH))
@@ -131,7 +135,7 @@ async def run_tracker() -> None:
         min_tracking_confidence=0.5,
     )
     detector = vision.HandLandmarker.create_from_options(options)
-    print("HandLandmarker ready")
+    log("HandLandmarker ready", "INFO")
 
     # MediaPipe VIDEO 模式要求时间戳严格单调递增（相等也会报错）。
     # Windows 的 time.monotonic() 粒度约 15.6ms，两帧落在同一 tick 时
@@ -146,7 +150,7 @@ async def run_tracker() -> None:
                 # 身份标识：让 server.py 把本连接标记为 hand-tracker，
                 # 转发时剥离深度载荷（MediaPipe 只需要 JPEG）
                 await relay.send("hand-tracker")
-                print(f"hand tracker connected to {RELAY_URL}")
+                log(f"hand tracker connected to {RELAY_URL}", "INFO")
                 processed = 0
                 dropped_total = 0
                 last_report = time.monotonic()
@@ -188,12 +192,13 @@ async def run_tracker() -> None:
                     now = time.monotonic()
                     if now - last_report >= 2.0:
                         fps = processed / (now - last_report)
-                        print(f"hand tracker: {fps:.1f} fps, dropped {dropped_total} frames")
+                        log(f"hand tracker: {fps:.1f} fps, dropped {dropped_total} frames",
+                            "INFO", save=False)
                         processed = 0
                         dropped_total = 0
                         last_report = now
         except (ConnectionClosed, OSError) as error:
-            print(f"relay connection lost: {error}; retrying in 2s")
+            log(f"relay connection lost: {error}; retrying in 2s", "WARNING", save=False)
             await asyncio.sleep(2.0)
 
 

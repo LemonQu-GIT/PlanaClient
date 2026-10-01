@@ -1,0 +1,128 @@
+"""统一配置加载：configs/config.json。
+
+原先散落在各模块的 os.environ 配置项（PLANA_*）全部收编到 config.json；
+本模块负责加载并做缺省值兜底（DEFAULTS 深合并：config.json 缺哪个键，
+就用这里的默认值），改配置只需要改 configs/config.json 一个文件。
+
+首次运行会自动按 DEFAULTS 生成一份 config.json，之后以文件内容为准。
+"""
+import copy
+import json
+from pathlib import Path
+
+from relay.log_util import log
+
+CONFIG_PATH = Path(__file__).resolve().parent.parent / \
+    "configs" / "config.json"
+
+DEFAULTS = {
+    # 统一中继服务器（server.py 监听地址）
+    "relay": {
+        "host": "0.0.0.0",
+        "port": 8765,
+    },
+    # 传感器总线地址（hand_tracker.py / mocap_recorder.py 订阅相机帧用）
+    "sensor": {
+        "url": "ws://127.0.0.1:8765/sensor",
+    },
+    # 手部关键点推送服务（hand_tracker.py）
+    "hand_tracker": {
+        "host": "127.0.0.1",
+        "port": 8767,
+    },
+    # 音频链路：手机麦克风上行（Whisper ASR）与下行播放采样率
+    "audio": {
+        "sample_rate": 16000,
+        "asr_model": "large-v3-turbo",
+        "asr_language": "zh",
+        "bgm_sample_rate": 48000,
+        "bgm_path": r"C:\Users\lemon\Desktop\BGM\優しさの記憶.m4a",
+    },
+    # GPT-SoVITS api_v2（服务器由用户自行启动，见 怎么跑代码？.md）
+    "tts": {
+        "api": "http://127.0.0.1:9880",
+        "ref_audio": r"F:\planatts\参考音频\NP0035_Work_Talk_5.ogg.wav",
+        "ref_text": "理解しました。 先生は今、 特にやるべきことがないのですね。 暇なのですね。",
+        # text_lang：合成语言，同时决定对话模型的回复语言（日语参考音频能跨语言
+        # 合成中文，不需要翻译步骤）
+        "text_lang": "zh",
+        # ref_lang：参考音频/参考文本的语言（发给 api_v2 时参数名叫 prompt_lang）
+        "ref_lang": "ja",
+        "gpt_model": "GPT_weights_v2/Plana-e15.ckpt",
+        "sovits_model": "SoVITS_weights_v2/Plana_e16_s208.pth",
+        "timeout": 120,
+    },
+    # ARDY 实时动作服务（ardy_api_server.py 独立进程）
+    "ardy": {
+        "home": r"E:\ardy",
+        "api_host": "127.0.0.1",
+        "api_port": 8766,
+        "api_url": "http://127.0.0.1:8766",
+        "idle_prompt": ("standing idle, relaxed and cute, subtle weight shifts, "
+                        "breathing softly, occasionally tilts head and sways gently"),
+        "talk_prompt": ("talking cheerfully with lively hand gestures, "
+                        "friendly and expressive body language"),
+        # AI 主循环是否启动随机动作编排（空闲时随机跳跃/走动/跳舞/待机）
+        "motion_choreography": True,
+    },
+    # AI 大脑（对话/记忆）与视觉
+    "llm": {
+        "enabled": True,
+        # OpenAI 兼容端点；模型需要支持图像输入（看 Godot 回传画面）
+        "endpoint": "http://localhost:11434/v1",
+        "api_key": "ollama",
+        "model": "gemma4:31b-cloud",
+        # "none"/"minimal"/"low"/"medium"/"high"；留空则不传该参数
+        "reasoning_effort": "none",
+        # 主动说话频率：low=20s normal=10s high=5s（空闲时间会自动拉长）
+        "talk_frequency": "normal",
+        # 长期记忆检索用的 embedding 服务（OpenAI 兼容 /v1/embeddings）
+        "embedding_endpoint": "http://127.0.0.1:8002/v1/embeddings",
+        "embedding_model": "bge-small-zh-v1.5",
+        "embedding_api_key": "embedding-api-key",
+        # 长期记忆与对话上下文的存放目录
+        "memory_dir": "./memory",
+        # 控制大脑/对话模型保留的最近消息条数
+        "max_recent": 15,
+        # 工具开关（与 configs/tools.json 里的工具名对应）
+        "tools": {
+            "get_current_time": True,
+            "run_command": False,
+        },
+    },
+}
+
+_cache: dict | None = None
+
+
+def _deep_merge(base: dict, override: dict) -> None:
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(base.get(key), dict):
+            _deep_merge(base[key], value)
+        else:
+            base[key] = value
+
+
+def load_config(reload: bool = False) -> dict:
+    """加载 config.json（进程内缓存）；文件缺失/损坏时退回内置默认值。"""
+    global _cache
+    if _cache is not None and not reload:
+        return _cache
+    merged = copy.deepcopy(DEFAULTS)
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            file_cfg = json.load(f)
+    except FileNotFoundError:
+        log(f"config: {CONFIG_PATH} 不存在，按内置默认值生成", "WARNING")
+        try:
+            CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(merged, f, ensure_ascii=False, indent=4)
+        except OSError as error:
+            log(f"config: 默认 config.json 写入失败（{error}），继续用内存默认值", "WARNING")
+    except ValueError as error:
+        log(f"config: {CONFIG_PATH} 解析失败（{error}），使用内置默认值", "WARNING")
+    else:
+        _deep_merge(merged, file_cfg)
+    _cache = merged
+    return _cache

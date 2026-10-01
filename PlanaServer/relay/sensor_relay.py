@@ -7,6 +7,7 @@ import zlib
 from websockets.exceptions import ConnectionClosed
 
 from .queue_util import _enqueue
+from .log_util import log
 
 # 传感器链路：每订阅者一条容量为 1 的发送队列，永远只保留最新一帧，
 #   发送慢的下游会自动丢弃旧帧，绝不阻塞 iPhone 的读循环；
@@ -115,7 +116,7 @@ def _broadcast_touch(message: str, sender) -> None:
 
 async def _handle_sensor_producer(websocket) -> None:
     """iPhone 传感器发布端（/phone）。"""
-    print("phone sensor publisher connected")
+    log("phone sensor publisher connected", "INFO", save=False)
     try:
         async for message in websocket:
             if isinstance(message, str):
@@ -128,17 +129,17 @@ async def _handle_sensor_producer(websocket) -> None:
                 if isinstance(payload, dict) and payload.get("type") in ("touch", "stream_settings"):
                     _broadcast_touch(message, websocket)
                     continue
-                print("text:", message)
+                log(f"text: {message}", "WARNING", save=False)
                 continue
             if len(message) < 4:
-                print("short binary packet")
+                log("short binary packet", "WARNING", save=False)
                 continue
 
             metadata_size = struct.unpack(">I", message[:4])[0]
             metadata_start = 4
             metadata_end = metadata_start + metadata_size
             if metadata_end > len(message):
-                print("invalid metadata length")
+                log("invalid metadata length", "WARNING", save=False)
                 continue
             metadata = json.loads(message[metadata_start:metadata_end])
 
@@ -151,7 +152,7 @@ async def _handle_sensor_producer(websocket) -> None:
             depth_bytes = message[depth_start:depth_end]
 
             if len(image_bytes) != metadata["imageByteCount"] or len(depth_bytes) != metadata.get("depthByteCount", 0):
-                print("truncated binary packet")
+                log("truncated binary packet", "WARNING", save=False)
                 continue
 
             _broadcast_sensor_frame(
@@ -159,9 +160,9 @@ async def _handle_sensor_producer(websocket) -> None:
             SENSOR_STATS["frames"] += 1
             SENSOR_STATS["in_bytes"] += len(message)
     except ConnectionClosed as error:
-        print(f"phone sensor publisher closed: code={error.code}")
+        log(f"phone sensor publisher closed: code={error.code}", "INFO", save=False)
     finally:
-        print("phone sensor publisher disconnected")
+        log("phone sensor publisher disconnected", "INFO", save=False)
 
 
 async def _handle_sensor_subscriber(websocket) -> None:
@@ -175,16 +176,15 @@ async def _handle_sensor_subscriber(websocket) -> None:
     touch_queue = asyncio.Queue(maxsize=64)
     TOUCH_QUEUES[websocket] = touch_queue
     asyncio.create_task(_touch_sender(websocket, touch_queue))
-    print(f"sensor subscriber connected (total={len(SENSOR_QUEUES)})")
+    log(f"sensor subscriber connected (total={len(SENSOR_QUEUES)})", "INFO", save=False)
     try:
         async for message in websocket:
             if isinstance(message, str):
                 if message.strip().lower() == "hand-tracker":
                     SENSOR_KINDS[websocket] = "hand-tracker"
-                    print(
-                        "sensor subscriber identified as hand-tracker (depth stripped)")
+                    log("sensor subscriber identified as hand-tracker (depth stripped)", "INFO")
                 else:
-                    print("text:", message)
+                    log(f"text: {message}", "WARNING", save=False)
     except ConnectionClosed:
         pass
     finally:
@@ -194,4 +194,4 @@ async def _handle_sensor_subscriber(websocket) -> None:
         task = SENSOR_SENDERS.pop(websocket, None)
         if task is not None:
             task.cancel()
-        print(f"sensor subscriber disconnected (total={len(SENSOR_QUEUES)})")
+        log(f"sensor subscriber disconnected (total={len(SENSOR_QUEUES)})", "INFO", save=False)

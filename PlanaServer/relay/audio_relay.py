@@ -7,6 +7,10 @@ from collections import deque
 
 from websockets.exceptions import ConnectionClosed
 
+from relay.config_util import load_config
+from relay import events
+from relay.log_util import log
+
 # 音频链路（iPhone 麦克风 -> Whisper 整句转写；TTS/测试音 -> iPhone）
 #
 # 独立的 WebSocket 连接（/audio），与传感器视频/触摸完全不在一条 TCP 上：
@@ -15,14 +19,16 @@ from websockets.exceptions import ConnectionClosed
 # 上行（iPhone 麦克风，16kHz）：手机端做音量 VAD——持续监测 RMS，超过阈值认为
 #   开口说话（连同之前 2s 的预滚缓冲一起算这句话），低于阈值持续几秒判为说完。
 #   每句话一次性上传：文本 "asr_begin:<总字节数>" -> 二进制分块 -> 文本 "asr_end"。
-#   本端收齐后入队，后台线程用 openai-whisper 整句转写并打印到控制台，按
+#   本端收齐后入队，后台线程用 openai-whisper 整句转写；转写文本除了打印，
+#   还会经 relay/events.py 投给 AI 主循环（作为用户说话触发 AI 决策）。按
 #   no_speech_prob 过滤幻觉。整句转写没有窗口切词问题；转写节奏由手机端
 #   VAD 的静默判定决定，积压超过几句时丢最旧保证对话实时性。
 # 下行（TTS/测试音频，48kHz/16bit/双声道 PCM）：整段分块发给 iPhone，手机
 #   收齐后经 AVAudioEngine 一次排入播放。局域网带宽充裕（约 1.5Mbps，仅为
 #   视频流的几十分之一），不做有损压缩——少一层编解码就少一类音质问题。
 
-AUDIO_SAMPLE_RATE = int(os.environ.get("PLANA_AUDIO_SR", "16000"))
+_config = load_config()
+AUDIO_SAMPLE_RATE = int(_config["audio"]["sample_rate"])
 AUDIO_PHONES = set()                                  # 在线的 iPhone 音频连接
 # websocket -> 当前整段音频确认 Future
 AUDIO_ACKS = {}
@@ -31,10 +37,10 @@ AUDIO_STATS = {"up_bytes": 0, "down_bytes": 0, "t0": time.monotonic()}
 
 # --- Whisper 整句转写（切段在手机端 VAD 完成）---
 # large-v3-turbo：large-v3 的蒸馏版（解码器 32 层减到 4 层），中文准确率接近
-# large-v3、速度快一个量级；推理约占 6GB 显存，显存吃紧时设
-# PLANA_WHISPER_MODEL=small 回退（openai-whisper 20240930 之前的版本不认 turbo）。
-ASR_MODEL = os.environ.get("PLANA_WHISPER_MODEL", "large-v3-turbo")
-ASR_LANGUAGE = os.environ.get("PLANA_WHISPER_LANGUAGE") or "zh"  # None=自动检测
+# large-v3、速度快一个量级；推理约占 6GB 显存，显存吃紧时把 config.json 的
+# audio.asr_model 设为 small 回退（openai-whisper 20240930 之前的版本不认 turbo）。
+ASR_MODEL = str(_config["audio"].get("asr_model", "large-v3-turbo"))
+ASR_LANGUAGE = str(_config["audio"].get("asr_language") or "zh")  # None=自动检测
 ASR_QUEUE_MAX = 4                                     # 待转写整句积压上限，超过丢最旧
 ASR_QUEUE = deque()                                   # 说完的整句 PCM（16k s16 mono bytes）
 ASR_LOCK = threading.Lock()
@@ -44,9 +50,9 @@ ASR_PENDING = {}
 
 # --- PC -> iPhone 测试音频 ---
 # 下行直接发 48kHz/16bit/stereo PCM（约 1.5Mbps），局域网带宽可忽略。
-BGM_SAMPLE_RATE = int(os.environ.get("PLANA_BGM_SR", "48000"))
-BGM_PATH = os.environ.get(
-    "PLANA_BGM_PATH", r"C:\Users\lemon\Desktop\BGM\優しさの記憶.m4a")
+BGM_SAMPLE_RATE = int(_config["audio"].get("bgm_sample_rate", 48000))
+BGM_PATH = str(_config["audio"].get(
+    "bgm_path", r"C:\Users\lemon\Desktop\BGM\優しさの記憶.m4a"))
 # path -> 48k stereo s16 PCM bytes（编码前缓存）
 BGM_PCM_CACHE = {}
 
@@ -147,16 +153,16 @@ def _asr_loop() -> None:
         import numpy as np
         import whisper
     except Exception as error:
-        print(f"whisper unavailable (pip install openai-whisper): {error}")
+        log(f"whisper unavailable (pip install openai-whisper): {error}", "ERROR")
         return
-    print(f"whisper: loading model '{ASR_MODEL}' ...")
+    log(f"whisper: loading model '{ASR_MODEL}' ...", "INFO")
     try:
         model = whisper.load_model(ASR_MODEL)
     except Exception as error:
-        print(f"whisper load failed: {error}")
+        log(f"whisper load failed: {error}", "ERROR")
         return
     device = next(model.parameters()).device
-    print(f"whisper: model '{ASR_MODEL}' ready on {device} (whole-utterance mode)")
+    log(f"whisper: model '{ASR_MODEL}' ready on {device} (whole-utterance mode)", "INFO")
 
     while True:
         time.sleep(0.25)
@@ -175,7 +181,7 @@ def _asr_loop() -> None:
                 condition_on_previous_text=False,  # 整句独立转写，避免复读/幻觉循环
             )
         except Exception as error:
-            print(f"whisper transcribe error: {error}")
+            log(f"whisper transcribe error: {error}", "ERROR")
             continue
         # 过滤幻觉：no_speech_prob 高的段落基本是静音/噪声里编出来的字
         kept = [s for s in result.get("segments", []) if s.get(
@@ -183,7 +189,9 @@ def _asr_loop() -> None:
         text = " ".join(s["text"].strip() for s in kept).strip()
         if text:
             lang = result.get("language", "?")
-            print(f"[ASR] ({lang}) {text}")
+            log(f"[ASR] ({lang}) {text}", "EVENT")
+            # 转写文本投给 AI 主循环：作为用户说话触发一轮大脑决策
+            events.push_user_message(text)
 
 
 def _enqueue_utterance(pcm: bytes) -> None:
@@ -191,8 +199,8 @@ def _enqueue_utterance(pcm: bytes) -> None:
     with ASR_LOCK:
         while len(ASR_QUEUE) >= ASR_QUEUE_MAX:
             dropped = ASR_QUEUE.popleft()
-            print(f"asr: queue full, dropped oldest utterance "
-                  f"({len(dropped) // 2 // AUDIO_SAMPLE_RATE}s)")
+            log(f"asr: queue full, dropped oldest utterance "
+                f"({len(dropped) // 2 // AUDIO_SAMPLE_RATE}s)", "WARNING", save=False)
         ASR_QUEUE.append(pcm)
 
 
@@ -220,7 +228,8 @@ async def _pcm_stream_task(websocket, pcm: bytes, label: str,
     pcm = _fade_edges(pcm, BGM_SAMPLE_RATE)
     bytes_per_frame = 2 * 2  # s16 * stereo channels
     duration = len(pcm) / bytes_per_frame / BGM_SAMPLE_RATE
-    print(f"{label} sending PCM: {duration:.1f}s, {len(pcm) / 1024:.0f} KB")
+    log(f"{label} sending PCM: {duration:.1f}s, {len(pcm) / 1024:.0f} KB",
+        "INFO", save=False)
     loop = asyncio.get_running_loop()
     if websocket not in AUDIO_PHONES:
         return False
@@ -254,7 +263,7 @@ async def _pcm_stream_task(websocket, pcm: bytes, label: str,
             try:
                 await volume_callback(_rms(pcm[offset:offset + chunk]))
             except Exception as error:
-                print(f"{label} volume callback error: {error}")
+                log(f"{label} volume callback error: {error}", "ERROR", save=False)
             next_t += BGM_CHUNK_SEC
             delay = next_t - loop.time()
             if delay > 0:
@@ -303,13 +312,13 @@ async def _bgm_stream_task(websocket) -> None:
                 _decode_audio_to_pcm16, BGM_PATH, BGM_SAMPLE_RATE, 2)
         pcm = BGM_PCM_CACHE[BGM_PATH]
     except Exception as error:
-        print(f"bgm decode failed ({BGM_PATH}): {error}")
+        log(f"bgm decode failed ({BGM_PATH}): {error}", "WARNING")
         return
 
     ok = await _pcm_stream_task(
         websocket, pcm, f"bgm({os.path.basename(BGM_PATH)})", None)
     if ok:
-        print("bgm streaming finished")
+        log("bgm streaming finished", "INFO", save=False)
 
 
 async def _handle_audio_phone(websocket) -> None:
@@ -318,7 +327,7 @@ async def _handle_audio_phone(websocket) -> None:
     每句话的上传顺序：文本 "asr_begin:<总字节数>" -> 二进制分块 -> "asr_end"。
     没有进行中的整句上传时到达的散块一律丢弃（防旧客户端/状态错乱）。
     """
-    print("phone audio connected")
+    log("phone audio connected", "INFO", save=False)
     AUDIO_PHONES.add(websocket)
     _ensure_asr_thread()
     try:
@@ -349,12 +358,13 @@ async def _handle_audio_phone(websocket) -> None:
                     if state is None:
                         continue
                     if len(state["buf"]) < state["expect"]:
-                        print(f"asr: utterance incomplete "
-                              f"({len(state['buf'])}/{state['expect']}B), dropped")
+                        log(f"asr: utterance incomplete "
+                            f"({len(state['buf'])}/{state['expect']}B), dropped",
+                            "WARNING", save=False)
                         continue
                     _enqueue_utterance(bytes(state["buf"][:state["expect"]]))
     except ConnectionClosed as error:
-        print(f"phone audio closed: code={error.code}")
+        log(f"phone audio closed: code={error.code}", "INFO", save=False)
     finally:
         AUDIO_PHONES.discard(websocket)
         AUDIO_ASR_MUTED.discard(websocket)
@@ -362,4 +372,4 @@ async def _handle_audio_phone(websocket) -> None:
         ack = AUDIO_ACKS.pop(websocket, None)
         if ack is not None and not ack.done():
             ack.cancel()
-        print("phone audio disconnected")
+        log("phone audio disconnected", "INFO", save=False)

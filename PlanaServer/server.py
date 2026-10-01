@@ -1,10 +1,10 @@
 import asyncio
-import os
 
 import websockets
 
 from ai_main import ai_main
-from relay import control_channel
+from relay import control_channel, events
+from relay.config_util import load_config
 from relay.audio_relay import (
     _bgm_stream_task,
     _handle_audio_phone,
@@ -34,14 +34,19 @@ from relay.stream_relay import _handle_stream_producer, _handle_stream_subscribe
 
 
 def _forward_model_position(payload: dict):
-    """Godot 上报的模型发声点位置（receiver.gd 约 10Hz）转发到手机 /audio。
+    """Godot 上报的事件转发（receiver.gd）。
 
-    手机端空间音频需要声源的 ARKit 世界坐标；/audio 连接本就是双向的，
-    以 JSON 文本随路下发。返回协程由 control_channel 自动调度。
+    - model_pos（约 10Hz）：模型发声点位置转发到手机 /audio，空间音频用；
+    - head_pat：摸头开始（character_controller.gd 检测手部贴近头部球体），
+      投给 AI 主循环的摸头队列触发一轮大脑决策。返回协程由 control_channel
+      自动调度。
     """
-    position = payload.get("p")
-    if payload.get("type") == "model_pos" and isinstance(position, list) and len(position) == 3:
-        return broadcast_model_position(position)
+    if payload.get("type") == "model_pos":
+        position = payload.get("p")
+        if isinstance(position, list) and len(position) == 3:
+            return broadcast_model_position(position)
+    elif payload.get("type") == "head_pat":
+        events.push_head_pat()
 
 
 control_channel.on_message(_forward_model_position)
@@ -66,8 +71,9 @@ async def handle(websocket):
 
 
 async def main() -> None:
-    host = os.environ.get("PLANA_WS_HOST", "0.0.0.0")
-    port = int(os.environ.get("PLANA_WS_PORT", "8765"))
+    config = load_config()
+    host = str(config["relay"]["host"])
+    port = int(config["relay"]["port"])
     print(f"unified relay listening on ws://{host}:{port}")
     print("  phone  publishes sensors to       /phone")
     print("  godot / hand-tracker subscribe    /sensor")

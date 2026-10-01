@@ -3,6 +3,8 @@ import json
 
 from websockets.exceptions import ConnectionClosed
 
+from relay.log_util import log
+
 # 控制通道（/control）：Python -> Godot 的低频指令总线，与传感器/回传流独立。
 #
 #   - Godot（control_client.gd）常驻接入本端点收命令，断线自动重连；
@@ -72,7 +74,7 @@ def set_expression_threadsafe(shape_name: str, value: float, duration: float = 0
 
 async def _handle_control_client(websocket) -> None:
     """控制通道端点（/control）：Godot 或手动测试客户端。"""
-    print("control client connected")
+    log("control client connected", "INFO", save=False)
     CONTROL_CLIENTS.add(websocket)
     await _broadcast_presence()
     try:
@@ -83,7 +85,7 @@ async def _handle_control_client(websocket) -> None:
         pass
     finally:
         CONTROL_CLIENTS.discard(websocket)
-        print(f"control client disconnected (total={len(CONTROL_CLIENTS)})")
+        log(f"control client disconnected (total={len(CONTROL_CLIENTS)})", "INFO", save=False)
         await _broadcast_presence()
 
 
@@ -103,7 +105,7 @@ def _dispatch_control_message(message: str, sender) -> None:
     try:
         payload = json.loads(message)
     except ValueError:
-        print("control text:", message)
+        log(f"control text: {message}", "WARNING", save=False)
         return
     if not isinstance(payload, dict):
         return
@@ -111,7 +113,7 @@ def _dispatch_control_message(message: str, sender) -> None:
         try:
             result = handler(payload)
         except Exception as error:
-            print(f"control handler error: {error}")
+            log(f"control handler error: {error}", "ERROR")
             continue
         if asyncio.iscoroutine(result):
             asyncio.create_task(result)
@@ -120,14 +122,9 @@ def _dispatch_control_message(message: str, sender) -> None:
 
 
 def _default_handler(payload: dict) -> None:
-    """内置的最简回报打印：让手动测试/AI 调试能直接看到 Godot 的执行结果。"""
-    if payload.get("type") == "set_expression_result":
-        shape = payload.get("shape", "?")
-        targets = payload.get("targets", 0)
-        if targets:
-            print(f"expression '{shape}' applied to {targets} mesh(es)")
-        else:
-            print(f"expression '{shape}': 模型没有该形态键")
+    """Godot 的 set_expression_result 回报不打印：口型驱动期间约每 200ms 一条，
+    纯刷屏。排查表情问题时可在这里临时加 log(...)。"""
+    return
 
 
 on_message(_default_handler)
