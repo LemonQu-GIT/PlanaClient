@@ -25,7 +25,7 @@ import random
 from relay import ardy_motion, audio_relay, control_channel, tts_client
 
 SPEAK_INTERVAL_SEC = 10.0   # 每次问候的间隔
-SPEAK_LOOP_ENABLED = True   # 诊断结束，恢复问候循环
+SPEAK_LOOP_ENABLED = False   # 诊断结束，恢复问候循环
 LIP_SHAPE = "あ"            # 口型形态键（张嘴，expression_catalog.gd 中的真键）
 LIP_MAX = 0.7               # 口型强度上限
 LIP_GAIN = 4.0              # RMS -> 表情值的增益（语音块 RMS 通常 0.02~0.25）
@@ -169,13 +169,11 @@ async def ai_main() -> None:
     """AI 主循环入口（问候 + 口型 + 动作编排：随机跳跃/走动/跳舞/待机）。"""
     global _motion_task
     ardy_motion.start()   # 转发给 ardy_api_server.py（独立进程）；Godot 接入 /control 后自动推帧
-    _motion_task = asyncio.get_running_loop().create_task(_motion_choreography())
-
-    if not SPEAK_LOOP_ENABLED:
-        print("ai_main: greeting loop disabled (diagnostic mode), motion choreography only")
-        return
+    # _motion_task = asyncio.get_running_loop().create_task(_motion_choreography())
+    # await asyncio.sleep(10)
+    # await play_motion_npz(r"E:\PlanaClient\PlanaServer\motions\mocap_20260930_231616.npz")
     while True:
-        # await play_motion_npz(r"E:\PlanaClient\PlanaServer\motions\ball.npz")
+        #
         try:
             if _speak_lock.locked():
                 print("ai_main: previous speech still streaming, skip this cycle")

@@ -63,11 +63,18 @@ const DRAG_LATERAL_SPEED := 0.0025   # 左右方向（辅助）
 # 全部原始顶点（UV/顶点色/索引原样，材质不会错），每个顶点绑到最近粗三角形跟随变形。
 # 大网格（头发/外套）必开，否则 CPU 逐顶点模拟会卡；0 = 全量模拟。
 # simulation_interval（秒）：>0 = 固定模拟步长；0 = 自动（质点多 33ms / 少 16ms）。
+# rest_normal_blend（0~1）：抽稀网格的着色法线向原始平滑法线混合的比例，
+# 缓解 toon 明暗分界随粗三角形呈锯齿（头发建议 0.5 左右）；0 = 完全跟随模拟法线。
 const CLOTH_TASKS := [
 	{"mesh": "skirt", "damping": 0.8, "constraint_iterations": 5, "structural_stiffness": 0.9, "bending_stiffness": 0.7, "gravity": 9.8, "rest_position_strength": 0.08, "rest_position_damping": 0.35},
-	{"mesh": "Hair", "damping": 0.7, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 0.1, "gravity": 0.0, "pin_edge": "top", "pin_y_margin": 0.2, "rest_position_strength": 1.0, "rest_position_damping": 0.35, "sample_cell": 0.04, "simulation_interval": 0.033},
-	{"mesh": "Jacket", "damping": 0.86, "constraint_iterations": 1, "structural_stiffness": 0.8, "bending_stiffness": 0.55, "gravity": 7.0, "pin_edge": "top", "pin_y_margin": 0.4, "rest_position_strength": 0.8, "rest_position_damping": 0.35, "sample_cell": 0.04, "simulation_interval": 0.033},
+	#{"mesh": "Hair", "damping": 0.7, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 0.1, "gravity": 0.0, "pin_edge": "top", "pin_y_margin": 0.2, "rest_position_strength": 1.0, "rest_position_damping": 0.35, "sample_cell": 0.04, "simulation_interval": 0.033, "rest_normal_blend": 0.5},
+	#{"mesh": "Jacket", "damping": 0.86, "constraint_iterations": 1, "structural_stiffness": 0.8, "bending_stiffness": 0.55, "gravity": 7.0, "pin_edge": "top", "pin_y_margin": 0.4, "rest_position_strength": 0.8, "rest_position_damping": 0.35, "sample_cell": 0.04, "simulation_interval": 0.033},
 	{"mesh": "acc hair", "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "pin_region": {"min": Vector3(-0.13, 1.25, -0.10), "max": Vector3(-0.025, 1.38, 0.10)}, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033},
+	# acc shirt（胸口蝴蝶结+双飘带）：网格是 16 个不连通岛，两条飘带（各 ~600 顶点）
+	# 与结在拓扑上不相连，pin_y_margin=0.10 让钉扎带（y>=0.948）覆盖飘带顶端，
+	# 否则飘带无钉扎直接掉出屏幕。另外静止姿态下整体位于髋部碰撞球内部
+	# （球 r=0.16，顶点最远 0.150），身体碰撞必须关掉；胸部本来也没有碰撞体可用。
+	{"mesh": "acc shirt", "damping": 0.85, "constraint_iterations": 2, "structural_stiffness": 0.9, "bending_stiffness": 0.6, "gravity": 9.8, "pin_edge": "top", "pin_y_margin": 0.10, "rest_position_strength": 0.3, "rest_position_damping": 0.35, "simulation_interval": 0.033, "body_collide_enabled": false},
 ]
 
 # 模块实例
@@ -355,7 +362,7 @@ func _process(delta: float) -> void:
 		cast_shadow.update(delta, occlusion.key_lights)
 		# 真实投影阴影激活时调暗地面假阴影贴片，避免双重阴影
 		model_stage.set_ground_shadow_opacity(0.18 * (1.0 - 0.8 * cast_shadow.strength))
-	sensor_client.poll()
+	sensor_client.poll(delta)
 	control_client.poll(delta)
 	if not pose_tracker.has_pose:
 		_update_editor_camera()

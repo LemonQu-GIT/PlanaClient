@@ -13,3 +13,4 @@ PlanaServer/godot_ar/_*
 .godot/
 __pycache__/
 *.pyc
+*.task

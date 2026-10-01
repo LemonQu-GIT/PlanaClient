@@ -3,18 +3,21 @@ import json
 import os
 import threading
 import time
+from collections import deque
 
 from websockets.exceptions import ConnectionClosed
 
-# 音频链路（iPhone 麦克风 -> Whisper 实时转写；BGM 测试音 -> iPhone）
+# 音频链路（iPhone 麦克风 -> Whisper 整句转写；TTS/测试音 -> iPhone）
 #
 # 独立的 WebSocket 连接（/audio），与传感器视频/触摸完全不在一条 TCP 上：
-#   - 大 JPEG 帧只会挤占视频连接的发送队列，永远阻塞不到小音频包（避免队头阻塞）；
-#   - PCM 16kHz/16bit/单声道 = 256 kbps，仅为视频流的约 2%，带宽上可忽略。
+#   - 大 JPEG 帧只会挤占视频连接的发送队列，永远阻塞不到小音频包（避免队头阻塞）。
 #
-# 上行（iPhone 麦克风，16kHz）：PCM 攒进 ASR 缓冲（有界，超限丢最旧保证实时性），
-#   后台线程每攒够 PLANA_ASR_WINDOW 秒就用 openai-whisper 转写一次并打印到控制台；
-#   切段时在切点附近找最安静的 20ms 下刀，避免截断词语；按 no_speech_prob 过滤幻觉。
+# 上行（iPhone 麦克风，16kHz）：手机端做音量 VAD——持续监测 RMS，超过阈值认为
+#   开口说话（连同之前 2s 的预滚缓冲一起算这句话），低于阈值持续几秒判为说完。
+#   每句话一次性上传：文本 "asr_begin:<总字节数>" -> 二进制分块 -> 文本 "asr_end"。
+#   本端收齐后入队，后台线程用 openai-whisper 整句转写并打印到控制台，按
+#   no_speech_prob 过滤幻觉。整句转写没有窗口切词问题；转写节奏由手机端
+#   VAD 的静默判定决定，积压超过几句时丢最旧保证对话实时性。
 # 下行（TTS/测试音频，48kHz/16bit/双声道 PCM）：整段分块发给 iPhone，手机
 #   收齐后经 AVAudioEngine 一次排入播放。局域网带宽充裕（约 1.5Mbps，仅为
 #   视频流的几十分之一），不做有损压缩——少一层编解码就少一类音质问题。
@@ -26,16 +29,18 @@ AUDIO_ACKS = {}
 AUDIO_ASR_MUTED = set()                               # 下行播放期间屏蔽回声上行
 AUDIO_STATS = {"up_bytes": 0, "down_bytes": 0, "t0": time.monotonic()}
 
-# --- Whisper 实时转写 ---
-ASR_MODEL = os.environ.get("PLANA_WHISPER_MODEL", "small")
+# --- Whisper 整句转写（切段在手机端 VAD 完成）---
+# large-v3-turbo：large-v3 的蒸馏版（解码器 32 层减到 4 层），中文准确率接近
+# large-v3、速度快一个量级；推理约占 6GB 显存，显存吃紧时设
+# PLANA_WHISPER_MODEL=small 回退（openai-whisper 20240930 之前的版本不认 turbo）。
+ASR_MODEL = os.environ.get("PLANA_WHISPER_MODEL", "large-v3-turbo")
 ASR_LANGUAGE = os.environ.get("PLANA_WHISPER_LANGUAGE") or "zh"  # None=自动检测
-ASR_MIN_CHUNK_SEC = float(os.environ.get(
-    "PLANA_ASR_WINDOW", "4.0"))  # 攒够几秒转写一次
-ASR_MAX_CHUNK_SEC = 8.0                               # 单次最多转写 8 秒，长段会拖慢实时性
-ASR_BUFFER_MAX_SEC = 30.0                             # 缓冲上限（转写跟不上时丢最旧）
-ASR_BUFFER = bytearray()
+ASR_QUEUE_MAX = 4                                     # 待转写整句积压上限，超过丢最旧
+ASR_QUEUE = deque()                                   # 说完的整句 PCM（16k s16 mono bytes）
 ASR_LOCK = threading.Lock()
 ASR_THREAD = {"started": False}
+# websocket -> 正在上传的整句 {"buf": bytearray, "expect": 声明的总字节数}
+ASR_PENDING = {}
 
 # --- PC -> iPhone 测试音频 ---
 # 下行直接发 48kHz/16bit/stereo PCM（约 1.5Mbps），局域网带宽可忽略。
@@ -137,23 +142,6 @@ def _ensure_asr_thread() -> None:
     threading.Thread(target=_asr_loop, daemon=True, name="whisper-asr").start()
 
 
-def _find_quiet_cut(samples, target: int, search_sec: float = 0.5) -> int:
-    """在目标切点 ±0.5s 内找能量最低的 20ms 窗口下刀，避免把词拦腰截断。"""
-    import numpy as np
-    win = int(0.02 * AUDIO_SAMPLE_RATE)
-    search = int(search_sec * AUDIO_SAMPLE_RATE)
-    lo = max(0, target - search)
-    hi = min(len(samples), target + search)
-    if hi - lo <= win:
-        return min(target, len(samples))
-    best, best_energy = target, None
-    for start in range(lo, hi - win, win):
-        energy = float(np.abs(samples[start:start + win]).mean())
-        if best_energy is None or energy < best_energy:
-            best_energy, best = energy, start + win
-    return best
-
-
 def _asr_loop() -> None:
     try:
         import numpy as np
@@ -168,25 +156,14 @@ def _asr_loop() -> None:
         print(f"whisper load failed: {error}")
         return
     device = next(model.parameters()).device
-    print(
-        f"whisper: model '{ASR_MODEL}' ready on {device}, window={ASR_MIN_CHUNK_SEC}s")
+    print(f"whisper: model '{ASR_MODEL}' ready on {device} (whole-utterance mode)")
 
     while True:
         time.sleep(0.25)
         with ASR_LOCK:
-            buffered_sec = len(ASR_BUFFER) // 2 / AUDIO_SAMPLE_RATE
-            if buffered_sec < ASR_MIN_CHUNK_SEC:
-                continue
-            take_sec = min(buffered_sec, ASR_MAX_CHUNK_SEC)
-            samples = np.frombuffer(
-                bytes(ASR_BUFFER[:int(take_sec * AUDIO_SAMPLE_RATE) * 2]), dtype=np.int16)
-            # 先在安静处切下刀，再把这段从缓冲移除
-            cut = _find_quiet_cut(samples, len(samples))
-            cut -= cut % 2  # 保持偶数字节边界
-            segment = bytes(ASR_BUFFER[:cut * 2])
-            del ASR_BUFFER[:cut * 2]
-        if len(segment) < int(1.0 * AUDIO_SAMPLE_RATE) * 2:
-            continue  # 太短的尾巴不值得一次转写
+            segment = ASR_QUEUE.popleft() if ASR_QUEUE else None
+        if segment is None:
+            continue
         # whisper 接收 float32 归一化波形
         audio = np.frombuffer(segment, dtype=np.int16).astype(
             np.float32) / 32768.0
@@ -195,7 +172,7 @@ def _asr_loop() -> None:
                 audio,
                 language=ASR_LANGUAGE,
                 fp16=(device.type == "cuda"),
-                condition_on_previous_text=False,  # 分段转写必须关掉，否则会复读/幻觉循环
+                condition_on_previous_text=False,  # 整句独立转写，避免复读/幻觉循环
             )
         except Exception as error:
             print(f"whisper transcribe error: {error}")
@@ -207,6 +184,16 @@ def _asr_loop() -> None:
         if text:
             lang = result.get("language", "?")
             print(f"[ASR] ({lang}) {text}")
+
+
+def _enqueue_utterance(pcm: bytes) -> None:
+    """说完的一句入队等待转写；转写跟不上时丢最旧，保证回应用的是最近说的话。"""
+    with ASR_LOCK:
+        while len(ASR_QUEUE) >= ASR_QUEUE_MAX:
+            dropped = ASR_QUEUE.popleft()
+            print(f"asr: queue full, dropped oldest utterance "
+                  f"({len(dropped) // 2 // AUDIO_SAMPLE_RATE}s)")
+        ASR_QUEUE.append(pcm)
 
 
 def _rms(chunk: bytes) -> float:
@@ -240,8 +227,9 @@ async def _pcm_stream_task(websocket, pcm: bytes, label: str,
     ack = loop.create_future()
     AUDIO_ACKS[websocket] = ack
     AUDIO_ASR_MUTED.add(websocket)
-    with ASR_LOCK:
-        ASR_BUFFER.clear()
+    # 下行开始即静音上行（防回声），并把上传到一半的整句丢弃：
+    # 播放期间收到的块会被跳过，凑不成完整的句子
+    ASR_PENDING.pop(websocket, None)
     try:
         await websocket.send(f"audio_begin:{len(pcm)}")
         for offset in range(0, len(pcm), AUDIO_MESSAGE_CHUNK_BYTES):
@@ -325,31 +313,52 @@ async def _bgm_stream_task(websocket) -> None:
 
 
 async def _handle_audio_phone(websocket) -> None:
-    """iPhone 音频端点（/audio）：上行麦克风 PCM -> Whisper 转写打印。"""
+    """iPhone 音频端点（/audio）：上行手机 VAD 切好的整句 PCM -> Whisper 转写。
+
+    每句话的上传顺序：文本 "asr_begin:<总字节数>" -> 二进制分块 -> "asr_end"。
+    没有进行中的整句上传时到达的散块一律丢弃（防旧客户端/状态错乱）。
+    """
     print("phone audio connected")
     AUDIO_PHONES.add(websocket)
     _ensure_asr_thread()
     try:
         async for message in websocket:
-            if isinstance(message, str) and message == "audio_ok":
-                ack = AUDIO_ACKS.get(websocket)
-                if ack is not None and not ack.done():
-                    ack.set_result(True)
-            elif isinstance(message, bytes) and message:
+            if isinstance(message, bytes) and message:
                 if websocket in AUDIO_ASR_MUTED:
                     continue
-                with ASR_LOCK:
-                    ASR_BUFFER.extend(message)
-                    # 转写跟不上时丢最旧的，保证永远处理"现在"说的话而不是积压
-                    max_bytes = int(ASR_BUFFER_MAX_SEC * AUDIO_SAMPLE_RATE) * 2
-                    if len(ASR_BUFFER) > max_bytes:
-                        del ASR_BUFFER[:len(ASR_BUFFER) - max_bytes]
-                AUDIO_STATS["up_bytes"] += len(message)
+                state = ASR_PENDING.get(websocket)
+                if state is not None:
+                    state["buf"].extend(message)
+                    AUDIO_STATS["up_bytes"] += len(message)
+            elif isinstance(message, str):
+                if message == "audio_ok":
+                    ack = AUDIO_ACKS.get(websocket)
+                    if ack is not None and not ack.done():
+                        ack.set_result(True)
+                elif message.startswith("asr_begin:"):
+                    if websocket in AUDIO_ASR_MUTED:
+                        continue
+                    try:
+                        expect = int(message[len("asr_begin:"):])
+                    except ValueError:
+                        continue
+                    if expect > 0:
+                        ASR_PENDING[websocket] = {"buf": bytearray(), "expect": expect}
+                elif message == "asr_end":
+                    state = ASR_PENDING.pop(websocket, None)
+                    if state is None:
+                        continue
+                    if len(state["buf"]) < state["expect"]:
+                        print(f"asr: utterance incomplete "
+                              f"({len(state['buf'])}/{state['expect']}B), dropped")
+                        continue
+                    _enqueue_utterance(bytes(state["buf"][:state["expect"]]))
     except ConnectionClosed as error:
         print(f"phone audio closed: code={error.code}")
     finally:
         AUDIO_PHONES.discard(websocket)
         AUDIO_ASR_MUTED.discard(websocket)
+        ASR_PENDING.pop(websocket, None)
         ack = AUDIO_ACKS.pop(websocket, None)
         if ack is not None and not ack.done():
             ack.cancel()
