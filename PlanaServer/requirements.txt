@@ -1,3 +1,11 @@
 websockets>=12.0
 numpy>=1.26.0
 opencv-python>=4.9.0
+rich>=13.0.0
+# --- AI 主循环（ai_main.py） ---
+openai>=1.40.0
+requests>=2.31.0
+faiss-cpu>=1.8.0
+# 以下为音频链路运行时依赖（缺失时功能自动降级，不装也能跑其余部分）：
+# openai-whisper（ASR，GPU 转写）  av/PyAV + soxr（音频解码重采样）
+

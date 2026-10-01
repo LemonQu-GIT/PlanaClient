@@ -14,3 +14,6 @@ PlanaServer/godot_ar/_*
 __pycache__/
 *.pyc
 *.task
+PlanaServer/memory/
+PlanaServer/latest.log
+PlanaServer/configs/config.json

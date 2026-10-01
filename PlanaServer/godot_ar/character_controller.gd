@@ -87,6 +87,10 @@ var _transitions: Dictionary = {}
 # 远程表情基准值（set_expression 记录）：摸头占用 笑い 结束后按它恢复
 var _remote_expressions: Dictionary = {}
 
+# 摸头确认开始（每次摸头会话只发一次）；receiver.gd 连接后经 /control 上报
+# {"type": "head_pat"} 给 Python，触发 AI 主循环的"摸头说话"决策
+signal head_pat_started
+
 
 func setup(sk: Skeleton3D, cam: Camera3D) -> void:
 	skeleton = sk
@@ -206,6 +210,7 @@ func _process_petting(delta: float) -> void:
 			if _pet_contact_t >= pet_sustain:
 				_pet_petting = true
 				print("character_controller: 摸头开始")
+				head_pat_started.emit()
 		else:
 			_pet_contact_t = 0.0
 	# 表情线性渐变：渐入/渐出各按固定时长，到端点后保持。

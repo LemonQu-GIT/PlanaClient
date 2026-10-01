@@ -14,18 +14,21 @@ ardy_api_server.py 文件头（python ardy_api_server.py）。
 """
 import asyncio
 import json
-import os
 import urllib.error
 import urllib.request
 
-ARDY_API_URL = os.environ.get("PLANA_ARDY_API_URL", "http://127.0.0.1:8766")
+from relay.config_util import load_config
+from relay.log_util import log
 
-IDLE_PROMPT = os.environ.get(
-    "PLANA_MOTION_IDLE_PROMPT",
-    "jumping in place, occasionally looking around, shifting weight from foot to foot")
-TALK_PROMPT = os.environ.get(
-    "PLANA_MOTION_TALK_PROMPT",
-    "talking cheerfully with lively hand gestures, friendly and expressive body language")
+_ardy_cfg = load_config()["ardy"]
+ARDY_API_URL = str(_ardy_cfg.get("api_url", "http://127.0.0.1:8766"))
+
+IDLE_PROMPT = str(_ardy_cfg.get(
+    "idle_prompt",
+    "jumping in place, occasionally looking around, shifting weight from foot to foot"))
+TALK_PROMPT = str(_ardy_cfg.get(
+    "talk_prompt",
+    "talking cheerfully with lively hand gestures, friendly and expressive body language"))
 
 _warned_offline = False    # 服务不在时只警告一次，避免刷屏
 _start_task = None         # start() 的重试任务（服务可能晚于本进程启动）
@@ -51,8 +54,9 @@ async def _request(method: str, path: str, payload: dict | None = None) -> dict 
     except (urllib.error.URLError, OSError, ValueError) as error:
         if not _warned_offline:
             _warned_offline = True
-            print(f"ardy_motion: ardy api server not reachable at {ARDY_API_URL} "
-                  f"({type(error).__name__}); start it with: python ardy_api_server.py")
+            log(f"ardy_motion: ardy api server not reachable at {ARDY_API_URL} "
+                f"({type(error).__name__}); start it with: python ardy_api_server.py",
+                "WARNING")
         return None
 
 

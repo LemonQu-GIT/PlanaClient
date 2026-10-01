@@ -290,6 +290,13 @@ func _setup_character_controller() -> void:
 	character_controller.name = "CharacterController"
 	world_root.add_child(character_controller)
 	character_controller.setup(model_stage.skeleton, virtual_camera)
+	# 摸头开始 -> /control 上报给 Python（server.py 投给 AI 主循环，触发摸头说话）
+	character_controller.head_pat_started.connect(_on_head_pat_started)
+
+
+## 摸头确认开始：上报一次 head_pat 事件（AI 端每轮循环只消费一次）
+func _on_head_pat_started() -> void:
+	control_client.send_message({"type": "head_pat"})
 
 
 func _setup_motion_client() -> void:
