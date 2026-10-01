@@ -8,8 +8,9 @@ extends Node3D
 ##
 ## 顶点数超出预算的大网格（头发/外套）可开启「抽稀模拟」（sample_cell > 0）：
 ## 只模拟按空间网格采样的质点子集，渲染网格保留全部原始顶点（UV/顶点色/索引
-## 原封不动，材质不可能错），每个原始顶点绑定到最近的粗三角形上跟随变形，
-## 法线取三个质点法线的重心插值（质点法线由相邻粗三角形面积加权，带符号修正）。
+## 原封不动，材质不可能错），每个原始顶点绑定到最近的粗三角形上跟随变形；
+## 位置偏移与法线都取三个质点法线的重心插值（跨粗三角形边界 C0 连续，无硬边），
+## 大网格的逐顶点展开用 WorkerThreadPool 分块并行，主线程只做拼接与上传。
 ##
 ## 关键前提（已实测确认）：本模型网格顶点本地坐标 == 骨架 rest 世界坐标，
 ## bind 矩阵在 rest 态恒等，因此直接用顶点原始坐标当 rest 位置即可，无需做 CPU 蒙皮。
@@ -68,10 +69,16 @@ var hand_push_strength := 0.85           # 手指推动强度 0~1，越大顶得
 # 捏合开始时吸附捏合点附近的自由质点：inv_mass 置 0 变成随手移动的运动学锚点，
 # 其余布料经距离约束挂在锚点上被拉起；捏合消失（手指张开/手离开画面）即释放，
 # 释放时保留手部最后速度让布料自然回摆。
+# 手感细节：
+# - 锚点精确贴在捏合点上（偏移相对最近质点记录），布不会悬在指尖一段距离外；
+# - 捏合信号短暂丢失（手部追踪抖动/深度失败）有宽限帧，不会一帧闪断就脱手；
+# - 抓取期间 rest_position_strength 按比例削弱，否则头发类强回位布料拉不动。
 var hand_grabs: Array = []               # [{id, pos}]：捏合中手的锚点
 var grab_enabled := true
-var grab_search_radius := 0.15           # 捏合点吸附布料的最大距离（米），捏合点离布超过此值抓不到
-var grab_patch_radius := 0.035           # 捏住时带动的邻域半径（米），捏出一小片「捏住」的布面
+var grab_search_radius := 0.25           # 捏合点吸附布料的最大距离（米），捏合点离布超过此值抓不到
+var grab_patch_radius := 0.05            # 捏住时带动的邻域半径（米），捏出一小片「捏住」的布面
+var grab_release_frames := 10            # 捏合信号丢失后仍保持抓取的模拟帧数（防抖脱手）
+var grab_rest_strength_scale := 0.3      # 抓取期间 rest_position_strength 的削弱比例
 
 # ---- 身体碰撞（髋部球 + 腿部胶囊，防止布料穿进身体/腿）----
 var body_collide_enabled := true
@@ -150,6 +157,13 @@ var _simulation_interval_actual := 0.033
 var _simulation_elapsed := 0.0
 var _dirty := true                  # 几何是否有可见变化（静止时跳过整面重建上传）
 
+# 渲染顶点展开（抽稀模式）：位置偏移沿「插值质点法线」而非粗三角形面法线，
+# 跨粗三角形边界 C0 连续，消除量化硬边；大网格用 WorkerThreadPool 分块并行展开。
+var _rest_particle_normals := PackedVector3Array()  # 静止姿态质点法线（带符号），绑定偏移的基准
+var _upload_threads := 0            # 0 = 串行展开；>0 = 并行分块数
+var _rest_normal_blend := 0.0       # 着色法线向原始平滑法线混合比例（toon 分界防锯齿）
+var _nonstretch_iterations := 4     # 不可伸长投影每 tick 最大轮数（一轮无修正即提前退出）
+
 const _DIRTY_EPS2 := 1e-8           # 位移平方低于此值视为未动（0.1mm）
 
 # 身体碰撞体定义（setup 时解析）与每帧缓存
@@ -177,6 +191,8 @@ func configure(params: Dictionary) -> void:
 	grab_enabled = bool(params.get("grab_enabled", grab_enabled))
 	grab_search_radius = maxf(0.0, float(params.get("grab_search_radius", grab_search_radius)))
 	grab_patch_radius = maxf(0.0, float(params.get("grab_patch_radius", grab_patch_radius)))
+	grab_release_frames = maxi(0, int(params.get("grab_release_frames", grab_release_frames)))
+	grab_rest_strength_scale = clampf(float(params.get("grab_rest_strength_scale", grab_rest_strength_scale)), 0.0, 1.0)
 	body_collide_enabled = bool(params.get("body_collide_enabled", body_collide_enabled))
 	body_push_strength = clampf(float(params.get("body_push_strength", body_push_strength)), 0.0, 1.0)
 	sample_cell = maxf(0.0, float(params.get("sample_cell", sample_cell)))
@@ -187,6 +203,8 @@ func configure(params: Dictionary) -> void:
 	_pin_region = params.get("pin_region", {}) as Dictionary
 	_rest_position_strength = maxf(0.0, float(params.get("rest_position_strength", 0.0)))
 	_rest_position_damping = clampf(float(params.get("rest_position_damping", 0.0)), 0.0, 1.0)
+	_rest_normal_blend = clampf(float(params.get("rest_normal_blend", 0.0)), 0.0, 1.0)
+	_nonstretch_iterations = maxi(1, int(params.get("nonstretch_iterations", 4)))
 	_structural_hard = structural_stiffness >= 0.999
 
 
@@ -205,6 +223,7 @@ func setup(sk: Skeleton3D, source_mesh: MeshInstance3D) -> bool:
 		return false
 	_build_constraints()
 	_build_vertex_triangles()
+	_compute_rest_particle_normals()
 	if _decimated:
 		_build_bindings(source_mesh)
 	_build_pins(source_mesh)
@@ -219,8 +238,10 @@ func setup(sk: Skeleton3D, source_mesh: MeshInstance3D) -> bool:
 	else:
 		push_warning("Cloth: %s 附加表面共 %d 个顶点，跳过跟随面" % [source_mesh.name, follower_budget])
 	_simulation_interval_actual = simulation_interval if simulation_interval > 0.0 else (0.033 if _n > 6000 else 0.016)
+	_upload_threads = clampi(OS.get_processor_count(), 2, 8) if _decimated and _full_n >= 6000 else 0
 	_body_bone_idx = sk.find_bone(body_collider_bone)
-	_build_collider_defs()
+	if body_collide_enabled:
+		_build_collider_defs()
 	print("Cloth: %s / %s%d 个质点 / 结构边 %d / 弯曲约束 %d / 钉扎 %d / 跟随面 %d / 身体碰撞体 %d / 步长 %.0fms" % [
 		source_mesh.name, "采样自 %d 顶点, " % _full_n if _decimated else "", _n,
 		_sa.size(), _ba.size(), _pin_idx.size(), _followers.size(),
@@ -564,6 +585,26 @@ func _build_vertex_triangles() -> void:
 			_vert_tris[v] = list
 
 
+# 静止姿态质点法线（面积加权 + 符号修正）：绑定偏移 noff 的基准方向。
+# 运行时位置偏移沿「插值质点法线」施加，与这里定义一致，rest 姿态可精确还原。
+func _compute_rest_particle_normals() -> void:
+	_rest_particle_normals.resize(_n)
+	for i in _n:
+		_rest_particle_normals[i] = Vector3.ZERO
+	var tri_count := _indices.size() / 3
+	for t in tri_count:
+		var a := _indices[t * 3 + 0]
+		var b := _indices[t * 3 + 1]
+		var c := _indices[t * 3 + 2]
+		var n := (_rest[b] - _rest[a]).cross(_rest[c] - _rest[a])
+		_rest_particle_normals[a] += n
+		_rest_particle_normals[b] += n
+		_rest_particle_normals[c] += n
+	for i in _n:
+		var nn := _rest_particle_normals[i]
+		_rest_particle_normals[i] = nn.normalized() * _normal_sign if nn.length_squared() > 0.000001 else Vector3.UP
+
+
 # 抽稀模式：把 surf0 每个原始顶点绑定到粗布料（最近质点的邻接粗三角形）
 func _build_bindings(source_mesh: MeshInstance3D) -> void:
 	_bind_tri.resize(_full_n)
@@ -616,9 +657,10 @@ func _bind_point(p: Vector3) -> Dictionary:
 	var a := _indices[best_tri * 3 + 0]
 	var b := _indices[best_tri * 3 + 1]
 	var c := _indices[best_tri * 3 + 2]
-	var nrm := (_rest[b] - _rest[a]).cross(_rest[c] - _rest[a])
-	var nl := nrm.length()
-	var noff := nrm.normalized().dot(p - best_q) if nl > 0.000001 else 0.0
+	# noff 沿「插值质点法线」定义（而非面法线），与运行时展开一致：
+	# 相邻顶点跨粗三角形边界时偏移方向连续，几何上不会出现量化硬边。
+	var rn := _rest_particle_normals[a] * best_u + _rest_particle_normals[b] * best_v2 + _rest_particle_normals[c] * best_w
+	var noff := rn.normalized().dot(p - best_q) if rn.length_squared() > 0.000001 else 0.0
 	return {"tri": best_tri, "u": best_u, "v": best_v2, "w": best_w, "noff": noff}
 
 
@@ -715,25 +757,36 @@ func _closest_on_triangle(p: Vector3, a: Vector3, b: Vector3, c: Vector3) -> Arr
 
 # 每帧根据布料当前姿态更新所有跟随面顶点
 func _update_followers() -> void:
+	var idx := _indices
+	var ppos := _pos
+	var pn := _normals
 	for f in _followers:
 		var fobj := f as Follower
+		var ft := fobj.tri
+		var fbu := fobj.bu
+		var fbv := fobj.bv
+		var fbw := fobj.bw
+		var fnoff := fobj.noff
+		var fpos := fobj.positions
+		var fao := fobj.anchor_off
 		for vi in fobj.n:
-			var code := fobj.tri[vi]
+			var code := ft[vi]
 			if code < 0:
 				# 挂点：跟随单个质点并保持静止偏移
 				var anchor := -code - 1
-				fobj.positions[vi] = _pos[anchor] + fobj.anchor_off[vi]
+				fpos[vi] = ppos[anchor] + fao[vi]
 				continue
-			var t := code
-			var i0 := _indices[t * 3 + 0]
-			var i1 := _indices[t * 3 + 1]
-			var i2 := _indices[t * 3 + 2]
-			var p0 := _pos[i0]; var p1 := _pos[i1]; var p2 := _pos[i2]
-			var nrm := (p1 - p0).cross(p2 - p0)
-			var nl := nrm.length()
-			var n := nrm / nl if nl > 0.000001 else Vector3.UP
-			var q := fobj.bu[vi] * p0 + fobj.bv[vi] * p1 + fobj.bw[vi] * p2
-			fobj.positions[vi] = q + n * fobj.noff[vi]
+			var i0 := idx[code * 3 + 0]
+			var i1 := idx[code * 3 + 1]
+			var i2 := idx[code * 3 + 2]
+			var u := fbu[vi]
+			var v := fbv[vi]
+			var w := fbw[vi]
+			# 偏移沿插值质点法线（跨三角形边界连续，避免量化硬边）
+			var nn := pn[i0] * u + pn[i1] * v + pn[i2] * w
+			var l2 := nn.length_squared()
+			var n := nn / sqrt(l2) if l2 > 0.000001 else Vector3.UP
+			fpos[vi] = ppos[i0] * u + ppos[i1] * v + ppos[i2] * w + n * fnoff[vi]
 		_recompute_follower_normals(fobj)
 		_upload_follower(fobj)
 
@@ -788,31 +841,18 @@ func _upload_mesh() -> void:
 		array_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 		return
 	_update_sim_normals()
-	var pos := PackedVector3Array()
-	pos.resize(_full_n)
-	var nrm := PackedVector3Array()
-	nrm.resize(_full_n)
-	for v in _full_n:
-		var t := _bind_tri[v]
-		if t < 0:
-			# 挂点绑定：跟随单个质点并保持静止偏移
-			var anchor := _bind_anchor[v]
-			pos[v] = _pos[anchor] + _bind_anchor_off[v]
-			var an := _normals[anchor]
-			nrm[v] = an.normalized() if an.length_squared() > 0.000001 else _full_normals[v]
-			continue
-		var i0 := _indices[t * 3 + 0]
-		var i1 := _indices[t * 3 + 1]
-		var i2 := _indices[t * 3 + 2]
-		var p0 := _pos[i0]
-		var p1 := _pos[i1]
-		var p2 := _pos[i2]
-		var n3 := (p1 - p0).cross(p2 - p0)
-		var nl := n3.length()
-		var n := n3 / nl if nl > 0.000001 else Vector3.UP
-		pos[v] = _bind_u[v] * p0 + _bind_v[v] * p1 + _bind_w[v] * p2 + n * _bind_noff[v]
-		var nn := _bind_u[v] * _normals[i0] + _bind_v[v] * _normals[i1] + _bind_w[v] * _normals[i2]
-		nrm[v] = nn.normalized() if nn.length_squared() > 0.000001 else _full_normals[v]
+	var pos: PackedVector3Array
+	var nrm: PackedVector3Array
+	if _upload_threads > 0:
+		var both := _expand_parallel()
+		pos = both[0]
+		nrm = both[1]
+	else:
+		pos = PackedVector3Array()
+		pos.resize(_full_n)
+		nrm = PackedVector3Array()
+		nrm.resize(_full_n)
+		_expand_range(0, _full_n, pos, nrm)
 	array_mesh.clear_surfaces()
 	var arrays2 := []
 	arrays2.resize(Mesh.ARRAY_MAX)
@@ -824,6 +864,87 @@ func _upload_mesh() -> void:
 		arrays2[Mesh.ARRAY_COLOR] = _full_colors
 	arrays2[Mesh.ARRAY_INDEX] = _full_indices
 	array_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays2)
+
+
+# 抽稀模式渲染顶点展开（供串行/并行共用）：把 [start, end) 内的原始顶点按绑定
+# 写入 out_pos/out_nrm（下标 v-start，调用方预分配 end-start 大小）。
+# 位置 = 重心插值 + 插值质点法线 × noff（跨粗三角形边界 C0 连续，无量化硬边）；
+# 法线 = 质点法线重心插值，可按 _rest_normal_blend 向原始平滑法线混合（toon 防锯齿）。
+func _expand_range(start: int, end: int, out_pos: PackedVector3Array, out_nrm: PackedVector3Array) -> void:
+	var ppos := _pos
+	var pn := _normals
+	var idx := _indices
+	var bt := _bind_tri
+	var bu := _bind_u
+	var bv := _bind_v
+	var bw := _bind_w
+	var bn := _bind_noff
+	var ba := _bind_anchor
+	var bao := _bind_anchor_off
+	var fn := _full_normals
+	var blend := _rest_normal_blend
+	for v in range(start, end):
+		var o := v - start
+		var t := bt[v]
+		if t < 0:
+			# 挂点绑定：跟随单个质点并保持静止偏移
+			var anchor := ba[v]
+			out_pos[o] = ppos[anchor] + bao[v]
+			var an := pn[anchor]
+			if blend > 0.0:
+				an = an.lerp(fn[v], blend)
+			out_nrm[o] = an.normalized() if an.length_squared() > 0.000001 else fn[v]
+			continue
+		var i0 := idx[t * 3 + 0]
+		var i1 := idx[t * 3 + 1]
+		var i2 := idx[t * 3 + 2]
+		var u := bu[v]
+		var vv := bv[v]
+		var w := bw[v]
+		var nn := pn[i0] * u + pn[i1] * vv + pn[i2] * w
+		if blend > 0.0:
+			nn = nn.lerp(fn[v], blend)
+		var l2 := nn.length_squared()
+		if l2 > 0.000001:
+			nn /= sqrt(l2)
+		else:
+			nn = fn[v]
+		out_nrm[o] = nn
+		out_pos[o] = ppos[i0] * u + ppos[i1] * vv + ppos[i2] * w + nn * bn[v]
+
+
+# WorkerThreadPool 分块并行展开：每块在子线程内跑自己的循环写入本地数组，
+# 主线程等待后按序拼接（append_array 为 C 层批量拷贝）。任务在同一调用内等待
+# 完成，不会跨帧悬挂，节点析构无竞争。
+func _expand_parallel() -> Array:
+	var results := {}
+	var ids := PackedInt32Array()
+	var chunk := (_full_n + _upload_threads - 1) / _upload_threads
+	var ci := 0
+	var start := 0
+	while start < _full_n:
+		var end := mini(start + chunk, _full_n)
+		results[ci] = null  # 预置键：子线程只覆盖已存在的槽位，避免字典并发扩容
+		ids.append(WorkerThreadPool.add_task(_expand_task.bind(start, end, results, ci)))
+		ci += 1
+		start = end
+	var pos := PackedVector3Array()
+	var nrm := PackedVector3Array()
+	for i in ids.size():
+		WorkerThreadPool.wait_for_task_completion(ids[i])
+		var pair: Array = results[i]
+		pos.append_array(pair[0])
+		nrm.append_array(pair[1])
+	return [pos, nrm]
+
+
+func _expand_task(start: int, end: int, results: Dictionary, key: int) -> void:
+	var pos := PackedVector3Array()
+	pos.resize(end - start)
+	var nrm := PackedVector3Array()
+	nrm.resize(end - start)
+	_expand_range(start, end, pos, nrm)
+	results[key] = [pos, nrm]
 
 
 # 挂点法线在 _upload_mesh 内直接取质点法线（_normals 已带符号修正）
@@ -915,8 +1036,10 @@ func process_cloth(delta: float) -> void:
 		_collide_body()
 	if _structural_hard:
 		# 不可伸长只禁止边长超过 rest 长度，允许压缩以保留头发弯曲能力。
-		for _it in 8:
-			_solve_nonstretch_structural()
+		# 逐轮提前退出：一轮内没有任何修正即收敛，静止时一轮就结束。
+		for _it in _nonstretch_iterations:
+			if not _solve_nonstretch_structural():
+				break
 	_collide_body()
 	_collide_hands()
 	if _dirty:
@@ -946,21 +1069,27 @@ func _update_grabs() -> void:
 		if not _grabs.is_empty():
 			_release_all_grabs()
 		return
-	var alive := {}
-	for g in hand_grabs:
-		if g is Dictionary:
-			alive[int(g.get("id", -1))] = true
-	for id in _grabs.keys():
-		if not alive.has(id):
-			_release_grab(id)
+	# 按 id 收集本帧有效的捏合点（世界 → 模型空间）
+	var alive_pos := {}
 	for g in hand_grabs:
 		if not g is Dictionary:
 			continue
-		var id := int(g.get("id", -1))
 		var wp: Vector3 = g.get("pos", Vector3.INF)
 		if not is_finite(wp.x) or not is_finite(wp.y) or not is_finite(wp.z):
 			continue
-		var center := skeleton.to_local(wp)
+		alive_pos[int(g.get("id", -1))] = skeleton.to_local(wp)
+	# 已有抓取：信号在则刷新计数；丢失则累计宽限帧，超阈值才释放。
+	# 宽限期间锚点冻结在原位（inv_mass=0，约束/积分都不动它），信号恢复即无缝续抓。
+	for id in _grabs.keys():
+		if alive_pos.has(id):
+			_grabs[id]["missed"] = 0
+		else:
+			var grab: Dictionary = _grabs[id]
+			grab["missed"] = int(grab.get("missed", 0)) + 1
+			if grab["missed"] > grab_release_frames:
+				_release_grab(id)
+	for id in alive_pos.keys():
+		var center: Vector3 = alive_pos[id]
 		if _grabs.has(id):
 			var grab: Dictionary = _grabs[id]
 			var verts: PackedInt32Array = grab["verts"]
@@ -975,7 +1104,8 @@ func _update_grabs() -> void:
 
 
 # 新捏合：在吸附半径内找最近的自由质点作锚，再把它 grab_patch_radius 邻域内的
-# 自由质点一起钉住（各记相对捏合点的偏移，整片随手刚体移动，捏住感更实）。
+# 自由质点一起钉住。偏移相对锚点质点记录，锚点每帧精确贴在捏合点上，
+# 整片布以「锚点贴在指尖」的方式随手刚体移动，捏住感更实。
 func _try_start_grab(id: int, center: Vector3) -> void:
 	var anchor := -1
 	var best_d := grab_search_radius
@@ -996,10 +1126,10 @@ func _try_start_grab(id: int, center: Vector3) -> void:
 			continue
 		if _pos[i].distance_squared_to(_pos[anchor]) <= r2:
 			verts.append(i)
-			offsets.append(_pos[i] - center)
+			offsets.append(_pos[i] - _pos[anchor])
 			_inv_mass[i] = 0.0
 			_prev[i] = _pos[i]  # 抓取瞬间不注入速度
-	_grabs[id] = {"verts": verts, "offsets": offsets}
+	_grabs[id] = {"verts": verts, "offsets": offsets, "missed": 0}
 
 
 func _release_grab(id: int) -> void:
@@ -1021,13 +1151,17 @@ func _release_all_grabs() -> void:
 func _integrate(delta: float, down: Vector3) -> void:
 	var acceleration := down * gravity
 	var g := acceleration * (delta * delta)
+	# 抓取期间削弱回位力：头发类 rest_position_strength=1.0 的布料否则根本拉离原位
+	var rps := _rest_position_strength
+	if rps > 0.0 and not _grabs.is_empty():
+		rps *= grab_rest_strength_scale
 	for i in _n:
 		if _inv_mass[i] <= 0.0:
 			continue
 		var vel := (_pos[i] - _prev[i]) * damping
-		if _rest_position_strength > 0.0:
+		if rps > 0.0:
 			var to_rest := _rest[i] - _pos[i]
-			vel += to_rest * (_rest_position_strength * delta)
+			vel += to_rest * (rps * delta)
 			if _rest_position_damping > 0.0:
 				vel = vel.lerp(vel * (1.0 - _rest_position_damping), _rest_position_damping)
 		_prev[i] = _pos[i]
@@ -1041,9 +1175,29 @@ func _solve_structural() -> void:
 		_project_distance(_sa[e], _sb[e], _slen[e], structural_stiffness)
 
 
-func _solve_nonstretch_structural() -> void:
+# 不可伸长投影一轮：返回是否有任何边被修正（供外层提前退出）。
+# 先用长度平方做粗筛，只有超长的边才开方，静止/近静止时几乎零修正。
+func _solve_nonstretch_structural() -> bool:
+	var touched := false
 	for e in _sa.size():
-		_project_nonstretch(_sa[e], _sb[e], _slen[e])
+		var a := _sa[e]
+		var b := _sb[e]
+		var wa := _inv_mass[a]
+		var wb := _inv_mass[b]
+		var wsum := wa + wb
+		if wsum <= 0.0:
+			continue
+		var d := _pos[b] - _pos[a]
+		var rl := _slen[e]
+		var l2 := d.length_squared()
+		if l2 <= rl * rl or l2 < 0.000000000001:
+			continue
+		var len := sqrt(l2)
+		var corr := d * ((len - rl) / len)
+		_pos[a] += corr * (wa / wsum)
+		_pos[b] -= corr * (wb / wsum)
+		touched = true
+	return touched
 
 
 func _solve_bending() -> void:
@@ -1063,21 +1217,6 @@ func _project_distance(a: int, b: int, rest_len: float, stiffness: float) -> voi
 	if len < 0.000001:
 		return
 	var corr := d * ((len - rest_len) / len * stiffness)
-	_pos[a] += corr * (wa / wsum)
-	_pos[b] -= corr * (wb / wsum)
-
-
-func _project_nonstretch(a: int, b: int, rest_len: float) -> void:
-	var wa := _inv_mass[a]
-	var wb := _inv_mass[b]
-	var wsum := wa + wb
-	if wsum <= 0.0:
-		return
-	var d := _pos[b] - _pos[a]
-	var len := d.length()
-	if len <= rest_len or len < 0.000001:
-		return
-	var corr := d * ((len - rest_len) / len)
 	_pos[a] += corr * (wa / wsum)
 	_pos[b] -= corr * (wb / wsum)
 

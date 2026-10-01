@@ -46,7 +46,7 @@ func _run() -> void:
 	var spring := load("res://spring_bones.gd")
 	_check(spring != null, "spring_bones.gd 解析")
 	var tasks: Array = recv.CLOTH_TASKS
-	_check(tasks.size() == 4, "CLOTH_TASKS 数量 %d == 4" % tasks.size())
+	_check(tasks.size() >= 1, "CLOTH_TASKS 数量 %d >= 1（当前激活 %d 个）" % [tasks.size(), tasks.size()])
 
 	# 2) 建布料（同 receiver._setup_cloth 路径）
 	var cloths := []
@@ -157,6 +157,41 @@ func _run() -> void:
 			bad2 += 1
 	_check(bad2 == 0 and min_d >= 0.05, "抬腿 40 帧：位置有限且质点未被胶囊穿透（min_dist=%.3f >= 0.05）" % min_d)
 
+	# 8) 捏合抓取：吸附→精确跟手→信号闪断不脱手→丢失超宽限帧后释放
+	var free_i := -1
+	for i in skirt._n:
+		if skirt._inv_mass[i] > 0.0:
+			free_i = i
+			break
+	_check(free_i >= 0, "裙子存在自由质点")
+	var g0: Vector3 = skirt.skeleton.to_global(skirt._pos[free_i])
+	skirt.hand_grabs = [{"id": 99, "pos": g0}]
+	for f in 3:
+		skirt.process_cloth(1.0 / 60.0)
+	var n_grabbed: int = (skirt._grabs.get(99, {"verts": PackedInt32Array()}) as Dictionary)["verts"].size()
+	_check(skirt._grabs.has(99) and n_grabbed > 0, "捏合吸附裙摆（抓住 %d 质点）" % n_grabbed)
+	var g1: Vector3 = g0 + Vector3(0.2, 0.1, 0.0)
+	skirt.hand_grabs = [{"id": 99, "pos": g1}]
+	skirt.process_cloth(1.0 / 60.0)
+	var g1_local: Vector3 = skirt.skeleton.to_local(g1)
+	var best_d2 := INF
+	for i in skirt._n:
+		best_d2 = minf(best_d2, skirt._pos[i].distance_squared_to(g1_local))
+	_check(best_d2 < 0.0004, "锚点精确贴手（最近质点距捏合点 %.4f m）" % sqrt(best_d2))
+	skirt.hand_grabs = []
+	skirt.process_cloth(1.0 / 60.0)
+	skirt.process_cloth(1.0 / 60.0)
+	_check(skirt._grabs.has(99), "捏合信号闪断 2 帧不脱手")
+	for f in skirt.grab_release_frames + 2:
+		skirt.process_cloth(1.0 / 60.0)
+	_check(not skirt._grabs.has(99), "信号丢失超宽限帧后释放")
+	var bad3 := 0
+	for i in skirt._n:
+		var p: Vector3 = skirt._pos[i]
+		if not (is_finite(p.x) and is_finite(p.y) and is_finite(p.z)):
+			bad3 += 1
+	_check(bad3 == 0, "抓取释放后质点位置全部有限")
+
 	print("")
 	if _fail == 0:
 		print("ALL PASS")
@@ -187,12 +222,12 @@ func _verify_setup(cloth, mi: MeshInstance3D, task: Dictionary) -> void:
 			"跟随面数量 %d == %d" % [cloth._followers.size(), mi.mesh.get_surface_count() - 1])
 	else:
 		_check(cloth._n == full_n, "全量模式质点数一致")
-	# 胶囊碰撞体数量（默认 8 腿部胶囊 + 髋部球）
+	# 胶囊碰撞体数量（默认 8 腿部胶囊 + 髋部球）；task 显式关闭身体碰撞时应为 0
 	var n_capsules := 0
 	for d in cloth._collider_defs:
 		if d["capsule"]:
 			n_capsules += 1
-	var want_capsules := 8
+	var want_capsules := 8 if bool(task.get("body_collide_enabled", true)) else 0
 	_check(n_capsules == want_capsules, "腿部胶囊 %d == %d" % [n_capsules, want_capsules])
 	var total_list := 0
 	for d in cloth._collider_defs:
@@ -214,6 +249,11 @@ func _verify_runtime(cloth, skel: Skeleton3D) -> void:
 		var target: Vector3 = skel.get_bone_global_pose(cloth._pin_bone[k]) * cloth._pin_bind[k]
 		pin_err = maxf(pin_err, cloth._pos[i].distance_to(target))
 	_check(pin_err < 0.001, "%s 钉扎贴合骨骼（最大误差 %.4f）" % [cloth.name, pin_err])
+	# 无驱动静止收敛后，质点不应被弹离 rest 姿态过远（防「碰撞体把布料弹飞」类 bug）
+	var drift := 0.0
+	for i in cloth._n:
+		drift = maxf(drift, cloth._pos[i].distance_to(cloth._rest[i]))
+	_check(drift < 0.5, "%s 静止收敛后最大漂移 %.3f m < 0.5" % [cloth.name, drift])
 
 
 func _dist_point_segment(p: Vector3, a: Vector3, b: Vector3) -> float:

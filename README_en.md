@@ -22,7 +22,7 @@ PlanaClient is a "phone-side AR capture + PC-side realtime rendering" desktop AI
 - **TTS**: GPT-SoVITS (v2pro api_v2) Japanese speech synthesis with the Plana voice, weights hot-loaded on first synthesis; the whole utterance is streamed to the phone for playback
 - **Lip sync**: while streaming, each audio chunk's RMS drives the "あ" mouth blend shape in realtime (exponential smoothing)
 - **Spatial audio**: the PC reports the model's world-space voice position at 10 Hz; the phone plays it through AVAudioEngine + HRTF so the sound stays pinned to the model's direction while you turn your head
-- **Microphone uplink**: realtime 16 kHz mono upload (reserved for Whisper ASR / LLM conversation)
+- **Voice activity detection**: the phone continuously monitors mic loudness; exceeding the threshold (with a 2 s pre-roll) starts an utterance, and 2 s of silence ends it. The whole utterance is uploaded at once (16 kHz mono) and transcribed as one segment by Whisper on the PC (reserved for LLM conversation)
 
 ### Interaction
 - Dragging on the phone screen moves the PC-side model (touch relay)
@@ -34,7 +34,7 @@ PlanaClient is a "phone-side AR capture + PC-side realtime rendering" desktop AI
 ```
  iPhone App (SwiftUI)
    │  uplink: ARKit camera frames + pose/intrinsics + LiDAR depth + touch  →  /phone
-   │  uplink: microphone audio (16 kHz mono, reserved for ASR)             →  /audio
+   │  uplink: complete mic utterances (on-phone VAD, 16 kHz)                →  /audio
    │  downlink: Godot render preview (JPEG)                                ←  /subscribe
    │  downlink: TTS speech (48 kHz stereo, HRTF spatialized on phone)      ←  /audio
    ▼  ws://<PC LAN IP>:8765

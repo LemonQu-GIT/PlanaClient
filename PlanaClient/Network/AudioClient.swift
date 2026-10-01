@@ -2,9 +2,17 @@ import Foundation
 import AVFoundation
 import simd
 
-/// 音频对讲：麦克风上行 16kHz mono（PC 端 Whisper 转写）；下行 48kHz stereo
-/// s16 PCM 整段接收（audio_begin: 声明总字节数），手机端下混 mono 后经
-/// AVAudioEngine + AVAudioEnvironmentNode 做 HRTF 空间化播放。
+/// 音频对讲：麦克风上行 16kHz mono（带端侧 VAD，说完一句才上传，PC 端整句
+/// Whisper 转写）；下行 48kHz stereo s16 PCM 整段接收（audio_begin: 声明总
+/// 字节数），手机端下混 mono 后经 AVAudioEngine + AVAudioEnvironmentNode 做
+/// HRTF 空间化播放。
+///
+/// 语音感应（VAD）：tap 转换出的每个块都算 RMS，平时只维护最近 2s 的预滚
+/// 缓冲；RMS 超过阈值即认为开口说话（预滚并入整句，把开口前的声音也带上），
+/// 低于阈值持续 silenceHoldSec 判为说完，截掉尾部静音后按
+/// asr_begin:<总字节数> -> 二进制分块 -> asr_end 整句上传。下行播放期间
+/// 麦克风只会收到 TTS 回声，期间丢弃块并清空 VAD 状态，播完再静默一小段
+/// （echoGuardSec）滤掉房间回声尾巴，防止把回声当成说话。
 ///
 /// 空间音频：声源位置由 PC 低频上报（model_pos JSON，模型发声点的 ARKit
 /// 世界坐标），监听者用 ARKit 相机变换逐帧刷新——每帧把声源世界坐标变换到
@@ -49,9 +57,40 @@ final class AudioClient: ObservableObject {
     private var incomingAudio = Data()
     private var incomingAudioExpectedBytes = 0
     private var engineRunning = false
-    private var pendingSends = 0
     // 当前已安装输入 tap 的格式；nil 表示尚未安装（如麦克风权限未授予）
     private var inputTapFormat: AVAudioFormat?
+
+    // MARK: - 语音感应（VAD）参数与状态
+    // 数值按真机实测调整：阈值对麦克风增益和环境噪音敏感
+
+    private enum VadConfig {
+        /// 触发"开始说话"的 RMS 阈值（0..1，口径与 PC 端 _rms 一致：sqrt(均方)/32768）
+        static let startThreshold: Float = 0.02
+        /// 低于阈值持续多久判为说完一句（同时决定回应延迟，别太长）
+        static let silenceHoldSec: Double = 2.0
+        /// 触发时回溯的预滚时长（把开口前 2s 的声音也带上）
+        static let preRollSec: Double = 2.0
+        /// 句尾保留的静音余量，避免截掉收尾的轻音
+        static let tailPadSec: Double = 0.3
+        /// 单句时长上限，防止一直出声导致永远不上传（超时强制成句）
+        static let maxUtteranceSec: Double = 30.0
+        /// 下行播放结束后的静默期，滤掉房间回声尾巴误触发
+        static let echoGuardSec: Double = 0.3
+    }
+
+    private enum VadState { case idle, speaking }
+    private var vadState: VadState = .idle
+    // 预滚缓冲：chunk 列表 + 已攒帧数，保持最近 preRollSec 的音频
+    private var preRoll: [Data] = []
+    private var preRollFrames = 0
+    // 正在积累的整句（含预滚）+ 末尾连续静音帧数 + 段内最后一个有声块的结束位置
+    private var utterance: [Data] = []
+    private var utteranceFrames = 0
+    private var silenceFrames = 0
+    private var lastVoiceFrames = 0
+    private var isSendingUtterance = false
+    // 下行播放结束时刻（systemUptime），配合 echoGuardSec 抑制回声误触发
+    private var playbackEndedAt: TimeInterval = 0
 
     /// tap 回调线程与主线程共享的转换器容器（tap 在音频线程执行，不能碰 MainActor 状态）
     private final class MicConverterBox {
@@ -176,7 +215,7 @@ final class AudioClient: ObservableObject {
             guard let converted = AudioClient.convert(buffer, to: targetFormat, using: box),
                   let pcm = converted.int16ChannelData, converted.frameLength > 0 else { return }
             let data = Data(bytes: pcm[0], count: Int(converted.frameLength) * MemoryLayout<Int16>.size)
-            Task { @MainActor in self.send(data) }
+            Task { @MainActor in self.handleMicChunk(data) }
         }
         inputTapFormat = format
     }
@@ -196,7 +235,8 @@ final class AudioClient: ObservableObject {
             engineRunning = false
         }
         micConverterBox.converter = nil
-        pendingSends = 0
+        playbackEndedAt = ProcessInfo.processInfo.systemUptime
+        resetVad()
     }
 
     // MARK: - 收发
@@ -238,16 +278,130 @@ final class AudioClient: ObservableObject {
         return out
     }
 
-    func send(_ data: Data) {
-        guard isConnected, !playbackActive, let task else { return }
-        // 网络跟不上就丢新块：最多积压 8 块（32ms/块 ≈ 256ms），绝不反压采集线程
-        guard pendingSends < 8 else { return }
-        pendingSends += 1
-        task.send(.data(data)) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.pendingSends = max(self.pendingSends - 1, 0)
+    // MARK: - 语音感应（VAD）与整句上传
+
+    /// s16 PCM 块的 RMS 音量（0..1，口径与 PC 端 _rms 一致）
+    private static func rms(of data: Data) -> Float {
+        guard !data.isEmpty else { return 0 }
+        return data.withUnsafeBytes { raw -> Float in
+            let samples = raw.bindMemory(to: Int16.self)
+            guard !samples.isEmpty else { return 0 }
+            var acc: Double = 0
+            for sample in samples {
+                acc += Double(sample) * Double(sample)
             }
+            return Float(min(1.0, (acc / Double(samples.count)).squareRoot() / 32768.0))
+        }
+    }
+
+    /// tap 转出的 16k 块在主线程做 VAD：维护预滚 -> 触发成句 -> 句尾上传。
+    private func handleMicChunk(_ data: Data) {
+        guard isConnected else { return }
+        // 下行播放期间麦克风收到的是 TTS 回声：整段丢弃并清空 VAD 状态，
+        // 播完再静默一小段，滤掉房间回声尾巴
+        let now = ProcessInfo.processInfo.systemUptime
+        if playbackActive || now - playbackEndedAt < VadConfig.echoGuardSec {
+            resetVad()
+            return
+        }
+        let rms = AudioClient.rms(of: data)
+        let frames = data.count / MemoryLayout<Int16>.size
+        // 预滚缓冲始终维护：触发块先并入预滚，触发时整个预滚（含触发块）作为句子开头
+        preRoll.append(data)
+        preRollFrames += frames
+        let preRollCapFrames = Int(VadConfig.preRollSec * pcmFormat.sampleRate)
+        while preRollFrames > preRollCapFrames, let oldest = preRoll.first {
+            preRollFrames -= oldest.count / MemoryLayout<Int16>.size
+            preRoll.removeFirst()
+        }
+        switch vadState {
+        case .idle:
+            guard rms >= VadConfig.startThreshold else { return }
+            vadState = .speaking
+            utterance = preRoll
+            utteranceFrames = preRollFrames
+            preRoll.removeAll(keepingCapacity: true)
+            preRollFrames = 0
+            silenceFrames = 0
+            lastVoiceFrames = utteranceFrames
+        case .speaking:
+            utterance.append(data)
+            utteranceFrames += frames
+            if rms >= VadConfig.startThreshold {
+                silenceFrames = 0
+                lastVoiceFrames = utteranceFrames
+            } else {
+                silenceFrames += frames
+                let spokenSec = Double(utteranceFrames) / pcmFormat.sampleRate
+                let silenceSec = Double(silenceFrames) / pcmFormat.sampleRate
+                if silenceSec >= VadConfig.silenceHoldSec || spokenSec >= VadConfig.maxUtteranceSec {
+                    finishUtterance()
+                }
+            }
+        }
+    }
+
+    private func resetVad() {
+        vadState = .idle
+        preRoll.removeAll(keepingCapacity: true)
+        preRollFrames = 0
+        utterance.removeAll(keepingCapacity: true)
+        utteranceFrames = 0
+        silenceFrames = 0
+        lastVoiceFrames = 0
+    }
+
+    /// 句尾：截掉最后一个有声块之后的静音（只留 tailPadSec 余量）再上传，
+    /// 尾部静音拖进 Whisper 容易编出幻觉字。
+    private func finishUtterance() {
+        vadState = .idle
+        silenceFrames = 0
+        let keepFrames = lastVoiceFrames + Int(VadConfig.tailPadSec * pcmFormat.sampleRate)
+        var pcm = Data()
+        pcm.reserveCapacity(keepFrames * MemoryLayout<Int16>.size)
+        var keptFrames = 0
+        for part in utterance {
+            guard keptFrames < keepFrames else { break }
+            let partFrames = part.count / MemoryLayout<Int16>.size
+            if keptFrames + partFrames <= keepFrames {
+                pcm.append(part)
+                keptFrames += partFrames
+            } else {
+                pcm.append(part.prefix((keepFrames - keptFrames) * MemoryLayout<Int16>.size))
+                keptFrames = keepFrames
+            }
+        }
+        utterance.removeAll(keepingCapacity: true)
+        utteranceFrames = 0
+        lastVoiceFrames = 0
+        // 预滚里是句尾静默期的音频：正常成句时清掉无损；
+        // 超长强制成句时不清会让下一句带 2s 重复内容，转写出重复文本
+        preRoll.removeAll(keepingCapacity: true)
+        preRollFrames = 0
+        guard pcm.count >= MemoryLayout<Int16>.size else { return }
+        Task { await self.sendUtterance(pcm) }
+    }
+
+    /// 整句上传：asr_begin:<总字节数> -> 64KB 二进制分块 -> asr_end，
+    /// PC 收齐后整句 Whisper 转写。await 每个 send 天然保序并施加背压。
+    private func sendUtterance(_ pcm: Data) async {
+        guard isConnected, !isSendingUtterance, let task else { return }
+        isSendingUtterance = true
+        defer { isSendingUtterance = false }
+        let duration = Double(pcm.count) / 2 / pcmFormat.sampleRate
+        print("audio: sending utterance \(String(format: "%.1f", duration))s")
+        do {
+            try await task.send(.string("asr_begin:\(pcm.count)"))
+            let chunkBytes = 64 * 1024
+            var offset = 0
+            while offset < pcm.count {
+                let end = min(offset + chunkBytes, pcm.count)
+                try await task.send(.data(pcm.subdata(in: offset..<end)))
+                offset = end
+            }
+            try await task.send(.string("asr_end"))
+        } catch {
+            print("audio: utterance send failed: \(error.localizedDescription)")
         }
     }
 
@@ -376,7 +530,9 @@ final class AudioClient: ObservableObject {
         playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) {
             [weak self] _ in
             Task { @MainActor in
-                self?.playbackActive = false
+                guard let self, self.playbackActive else { return }
+                self.playbackActive = false
+                self.playbackEndedAt = ProcessInfo.processInfo.systemUptime
             }
         }
     }

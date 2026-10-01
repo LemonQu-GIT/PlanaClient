@@ -3,6 +3,7 @@ extends RefCounted
 
 # 传感器帧订阅：连接统一中继服务器（server.py）的 /sensor，
 # 每个数据包 = 4 字节大端元数据长度 + JSON 元数据 + JPEG 图像 + 深度数据。
+# 断线（含服务器/手机端后启动）自动重连。
 
 signal frame_received(metadata: Dictionary, image_bytes: PackedByteArray, depth_bytes: PackedByteArray)
 signal touch_received(message: Dictionary)  # iPhone 触摸拖动事件（down/move/up/zoom）
@@ -10,11 +11,14 @@ signal settings_received(message: Dictionary)  # iPhone 下发的串流设置（
 
 const WS_URL := "ws://127.0.0.1:8765/sensor"
 const SOCKET_BUFFER_SIZE := 64 * 1024 * 1024
+const RECONNECT_INTERVAL := 1.0  # 断线重连间隔（秒）
 
 var socket := WebSocketPeer.new()
 var url := WS_URL
 var connected := false
 var last_error := ""
+
+var _reconnect_timer := 0.0
 
 
 func connect_socket() -> void:
@@ -25,19 +29,25 @@ func connect_socket() -> void:
 		last_error = "connect error: %s" % error
 
 
-func poll() -> void:
+func poll(delta: float) -> void:
 	socket.poll()
 	var state := socket.get_ready_state()
 	if state == WebSocketPeer.STATE_OPEN:
 		connected = true
+		_reconnect_timer = 0.0
 		while socket.get_available_packet_count() > 0:
 			_consume_packet(socket.get_packet())
-	elif state == WebSocketPeer.STATE_CONNECTING:
+	elif state == WebSocketPeer.STATE_CONNECTING or state == WebSocketPeer.STATE_CLOSING:
 		pass
 	else:
 		connected = false
 		if socket.get_close_code() != -1:
 			last_error = "socket closed: %s" % socket.get_close_code()
+		# 断线后定时重连（含启动时服务器未就绪的情形）
+		_reconnect_timer += delta
+		if _reconnect_timer >= RECONNECT_INTERVAL:
+			_reconnect_timer = 0.0
+			connect_socket()
 
 
 func is_connecting() -> bool:
