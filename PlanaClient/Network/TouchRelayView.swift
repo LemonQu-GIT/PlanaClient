@@ -63,7 +63,21 @@ final class TouchRelayUIView: UIView {
         let point = gesture.location(in: self)
         let width = max(bounds.width, 1)
         let height = max(bounds.height, 1)
-        return (Double(point.x / width), Double(point.y / height))
+        var x = Double(point.x / width)
+        var y = Double(point.y / height)
+        // 横屏时串流画面在 StreamPreviewView 转置显示，而 Godot 仍是竖屏视口，
+        // 屏幕归一化坐标须逆变换回竖屏画面坐标，拖动方向才与画面一致：
+        //   landscapeLeft  = Home 键在右，画面逆时针转 90 度显示 → (x, y) = (1-y, x)
+        //   landscapeRight = Home 键在左，画面顺时针转 90 度显示 → (x, y) = (y, 1-x)
+        switch window?.windowScene?.interfaceOrientation {
+        case .landscapeLeft:
+            (x, y) = (1 - y, x)
+        case .landscapeRight:
+            (x, y) = (y, 1 - x)
+        default:
+            break
+        }
+        return (x, y)
     }
 
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
