@@ -18,8 +18,13 @@ Qwen3-ASR（ModelScope Qwen/Qwen3-ASR-0.6B，对噪音/静音鲁棒：纯噪音�
                                auto/留空 = 自动检测语言）
                      context   热词/语境偏置文本（缺省用 config audio.asr_context）
 
+转写前先做一次谱减法降噪（noisereduce，config audio.asr_denoise 开关）：
+实测 Qwen3-ASR 对 10dB 信噪比几乎无损、0dB 下降噪后恢复明显更好、纯净语音
+无损；注意别换深度降噪模型（DNS dns48 实测处理痕迹反而把转写带偏）。
+
 所有配置在 configs/config.json 的 audio 段（asr_api_url / asr_api_host /
-asr_api_port / asr_model / asr_language / asr_context）。
+asr_api_port / asr_model / asr_language / asr_context / asr_denoise /
+asr_denoise_strength）。
 """
 import asyncio
 import threading
@@ -98,6 +103,36 @@ def _normalize_language(language: str) -> str | None:
     return LANGUAGE_ALIASES.get(value.lower(), value)
 
 
+_denoise_module = None   # None=未加载，False=不可用（未安装），否则为模块
+
+
+def _get_denoise_module():
+    """懒加载 noisereduce；没装时只警告一次，降噪自动关闭（功能降级不报错）。"""
+    global _denoise_module
+    if _denoise_module is None:
+        try:
+            import noisereduce
+            _denoise_module = noisereduce
+        except ImportError as error:
+            log(f"asr_api: noisereduce 未安装，降噪关闭（pip install "
+                f"noisereduce）: {error}", "WARNING")
+            _denoise_module = False
+    return _denoise_module
+
+
+def _denoise(audio, sample_rate: int):
+    """谱减法降噪（noisereduce）。non-stationary 变体跟踪噪音谱变化；
+    prop_decrease 控制降噪强度（0=不压 1=全压，默认 0.8 留点余量防音乐噪声）。"""
+    strength = float(config["audio"].get("asr_denoise_strength", 0.8))
+    module = _get_denoise_module()
+    if not module or strength <= 0:
+        return audio
+    import numpy as np
+    return module.reduce_noise(
+        y=audio, sr=sample_rate, stationary=False,
+        prop_decrease=strength).astype(np.float32)
+
+
 def _transcribe_bytes(pcm: bytes, sample_rate: int,
                       language: str, context: str) -> tuple[str, str]:
     """s16le mono PCM -> (text, language)。纯噪音/静音返回空文本。"""
@@ -107,6 +142,11 @@ def _transcribe_bytes(pcm: bytes, sample_rate: int,
     if samples.size < sample_rate * 0.2:   # <0.2s 的碎片不进模型
         return "", ""
     audio = samples.astype(np.float32) / 32768.0
+    if bool(config["audio"].get("asr_denoise", True)):
+        try:
+            audio = _denoise(audio, sample_rate)
+        except Exception as error:
+            log(f"asr_api: denoise failed (skipped): {error}", "WARNING")
     model = get_model()
     with _MODEL_LOCK:
         results = model.transcribe(

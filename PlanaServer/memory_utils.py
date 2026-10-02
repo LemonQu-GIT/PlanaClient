@@ -23,7 +23,8 @@ class MemoryManager:
     def __init__(self, path: str | None = None):
         self.path = path or config["llm"].get("memory_dir", "./memory")
         self.embedding_endpoint = config["llm"].get("embedding_endpoint")
-        self.embedding_model = config["llm"].get("embedding_model", "bge-small-zh-v1.5")
+        self.embedding_model = config["llm"].get(
+            "embedding_model", "bge-small-zh-v1.5")
         self.embedding_api_key = config["llm"].get("embedding_api_key", "")
 
         self.memory_file = os.path.join(self.path, "memory.json")
@@ -63,7 +64,8 @@ class MemoryManager:
                 return np.array(result["data"][0]["embedding"], dtype="float32")
             raise ValueError("Empty embedding response")
         except Exception as e:
-            ai_utils.log(f"Embedding API call failed: {e}", "ERROR", save=False)
+            ai_utils.log(
+                f"Embedding API call failed: {e}", "ERROR", save=False)
             raise
 
     def load(self):
@@ -82,7 +84,8 @@ class MemoryManager:
         if os.path.exists(self.index_file):
             self.index = faiss.read_index(self.index_file)
             if self.index.ntotal != len(self.id_map):
-                ai_utils.log("FAISS index mismatch, rebuilding...", "INFO", save=False)
+                ai_utils.log("FAISS index mismatch, rebuilding...",
+                             "INFO", save=False)
                 self.rebuild_index()
         elif self.memories:
             self.rebuild_index()
@@ -212,7 +215,8 @@ class MemoryManager:
                     all_memories[memory_id] = (score, memory)
                 else:
                     old_score, old_memory = all_memories[memory_id]
-                    all_memories[memory_id] = (max(old_score, score), old_memory)
+                    all_memories[memory_id] = (
+                        max(old_score, score), old_memory)
 
         result = list(all_memories.values())
         result.sort(key=lambda x: x[0], reverse=True)
@@ -223,7 +227,7 @@ class MemoryManager:
         """从一轮对话里抽取值得长期保存的信息，返回记忆条目列表。"""
         mem_sys_prompt = """你是一个AI伙伴的长期记忆管理器。
 你的任务是从用户和AI的对话中提取值得长期保存的信息。
-注意：AI伙伴是《蔚蓝档案》中的普拉纳，会把用户称作"先生"。因此"先生"实际是指用户本人。你可能需要把所有的"先生"换成"用户"以便长期记忆的保存。
+注意：AI伙伴是《蔚蓝档案》中的普拉娜，会把用户称作"先生"。因此"先生"实际是指用户本人。你可能需要把所有的"先生"换成"用户"以便长期记忆的保存。
 应该保存：
 - 用户身份信息
 - 用户长期兴趣
@@ -251,7 +255,8 @@ class MemoryManager:
         if len(self.chat_messages) > self.llmMaxLen:
             self.chat_messages = self.chat_messages[-self.llmMaxLen:]
         if not self.chat_messages or self.chat_messages[0]["role"] != "system":
-            self.chat_messages.insert(0, {"role": "system", "content": mem_sys_prompt})
+            self.chat_messages.insert(
+                0, {"role": "system", "content": mem_sys_prompt})
         self.chat_messages.append(
             {"role": "user", "content": f"用户输入：{userInput}\nAI回复：{llmInput}"})
         reply = ai_utils.generate_response(self.chat_messages)

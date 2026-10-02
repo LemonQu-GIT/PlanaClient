@@ -41,8 +41,11 @@ DEFAULTS = {
         "asr_model": "Qwen/Qwen3-ASR-0.6B",
         # zh/en/ja/auto（asr_api 内归一化为 Qwen3-ASR 规范语言名）
         "asr_language": "zh",
-        # 热词/语境偏置（Qwen3-ASR context 参数）：专有名词多时可填，如"普拉纳"
+        # 热词/语境偏置（Qwen3-ASR context 参数）：专有名词多时可填，如"普拉娜"
         "asr_context": "",
+        # 转写前谱减法降噪（noisereduce，在 asr_api.py 内执行）；strength 0~1
+        "asr_denoise": True,
+        "asr_denoise_strength": 0.8,
         "bgm_sample_rate": 48000,
         "bgm_path": r"C:\Users\lemon\Desktop\BGM\優しさの記憶.m4a",
     },

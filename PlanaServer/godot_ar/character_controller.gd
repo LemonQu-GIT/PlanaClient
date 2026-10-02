@@ -10,6 +10,9 @@ extends Node3D
 ##   5. 远程表情控制——Python 控制通道（control_client.gd → receiver.gd）下发
 ##      set_expression（可带渐变时长），供 AI 主循环驱动表情。摸头期间
 ##      笑い 被临时占用，摸头结束后按远程设置的基准值自动恢复。
+##   6. 远程视线控制——Python 控制通道下发 set_eyesight 切换注视模式：
+##      gaze（注视相机，默认）/ idle（停写头颈/眼球，视线停在原地）/
+##      up/down/left/right（看向用户视角的四个方向）。
 ## 本节点只负责持有 API 实例、参数与各状态机，每帧转发调用。
 
 # 骨骼动作 API（转头、姿势、手指等统一由它实现）
@@ -33,6 +36,12 @@ var look_delay := 0.2                       # 摄像机目标延迟（秒）
 var max_yaw_deg := 60.0                     # 左右摇头最大角度
 var max_pitch_up_deg := 55.0                # 抬头最大角度
 var max_pitch_down_deg := 45.0              # 低头最大角度
+
+# ---- 视线模式（AI 远程控制，set_eyesight）----
+# gaze=注视相机（默认）；idle=停止跟踪（process_character 停写头颈/眼球，
+# 视线停在原地，眨眼/表情照常；receiver 会同步让动作跳过头颈写入防打架）；
+# up/down/left/right=看向"用户视角"的四个方向（目标点见 _eyesight_target）
+var eyesight_mode := "gaze"
 
 # ---- 眼球追踪（实时、无延迟）----
 var move_eyes := true                       # 眼球实时看向摄像机
@@ -122,12 +131,48 @@ func setup(sk: Skeleton3D, cam: Camera3D) -> void:
 func process_character(delta: float) -> void:
 	if skeleton == null or not is_instance_valid(skeleton):
 		return
-	# look_enabled=false 时完全停写头颈/眼球（npz 播放等场景，头随身体动作）
-	if camera != null and look_enabled:
-		api.look_at_point(camera.global_position, delta)
+	# look_enabled=false 时完全停写头颈/眼球（npz 播放等场景，头随身体动作）；
+	# eyesight_mode=idle 时同样停写（视线冻结在原地），眨眼/表情照常推进
+	if camera != null and look_enabled and eyesight_mode != "idle":
+		if eyesight_mode in ["up", "down", "left", "right"]:
+			api.look_at_point(_eyesight_target(eyesight_mode), delta)
+		else:
+			api.look_at_point(camera.global_position, delta)
 	_process_petting(delta)
 	_process_blink(delta)
 	_process_expressions(delta)
+
+
+## 切换视线模式（receiver 转发 Python 的 set_eyesight 命令）。
+## 未知模式回退 gaze；idle 由 process_character 停写、receiver 让动作跳过头颈。
+func set_eyesight(mode: String) -> void:
+	if not mode in ["gaze", "idle", "up", "down", "left", "right"]:
+		print("character_controller: 未知视线模式 %s，回退 gaze" % mode)
+		mode = "gaze"
+	eyesight_mode = mode
+
+
+## 视线模式的目标点（世界坐标）。left/right 以"用户视角"为准（AR 画面左=用户
+## 的左），由"头→相机"的水平方向推出；up/down 混入该水平分量，避免正上/正下
+## 目标在水平面投影为零（look_at_point 的 yaw 计算会退化直接返回）。俯仰取
+## 54°/45° 恰好贴 look_at_point 的抬头/低头限位，转头幅度则交给 yaw 包络裁剪。
+func _eyesight_target(mode: String) -> Vector3:
+	var head_pos := camera.global_position
+	if _pet_head >= 0:
+		head_pos = _bone_world_pos(_pet_head)
+	var to_cam := camera.global_position - head_pos
+	to_cam.y = 0.0
+	to_cam = to_cam.normalized() if to_cam.length_squared() > 0.0001 else Vector3.FORWARD
+	match mode:
+		"up":
+			return head_pos + (to_cam + Vector3.UP * 1.4).normalized() * 2.0
+		"down":
+			return head_pos + (to_cam - Vector3.UP).normalized() * 2.0
+		"left":
+			return head_pos + to_cam.cross(Vector3.UP) * 2.0
+		"right":
+			return head_pos - to_cam.cross(Vector3.UP) * 2.0
+	return camera.global_position
 
 
 ## 通用表情接口（远程/AI 入口）：设置一个形态键的强度（0=原样，1=完全变形）。
