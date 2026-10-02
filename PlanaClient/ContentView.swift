@@ -89,7 +89,9 @@ struct ContentView: View {
 
     /// 控制栏水平对齐：横屏贴"充电口"一侧（竖屏方向的设备底边，该侧没有灵动岛，
     /// 可以真正贴到物理边）——UIInterfaceOrientation 的 left/right 与设备方向相反：
-    /// landscapeRight = 充电口在物理右侧（贴 trailing），landscapeLeft = 在左侧（贴 leading）
+    /// landscapeRight = 充电口在物理右侧（贴 trailing），landscapeLeft = 在左侧（贴 leading）。
+    /// App 已在 Info.plist 锁定竖屏（锁死后无系统旋转动画、串流显示方向恒定），
+    /// 横屏分支保留但当前不会触发；将来放开横屏时改回 Info.plist 即可生效
     private var panelHorizontalAlignment: HorizontalAlignment {
         switch interfaceOrientation {
         case .landscapeLeft:  return .leading
@@ -98,10 +100,12 @@ struct ContentView: View {
         }
     }
 
-    /// 竖屏屏幕宽度：iOS 16 起 scene.screen.bounds 恒为竖屏方向的点尺寸，
-    /// 不随设备旋转变化，可直接当作"竖屏宽度"使用
+    /// 竖屏屏幕宽度：取屏幕 bounds 宽高中的较小者。scene.screen.bounds 会随
+    /// 界面方向返回横向尺寸（iOS 16 并不会固定竖屏），min 在任何系统版本下
+    /// 都等于竖屏宽度
     private var portraitScreenWidth: CGFloat {
-        activeWindowScene?.screen.bounds.width ?? 402
+        let bounds = activeWindowScene?.screen.bounds ?? .zero
+        return min(bounds.width, bounds.height)
     }
 
     /// 展开面板宽度上限 = 竖屏屏宽 - 两侧各 12pt 边距；竖屏时正好满宽
