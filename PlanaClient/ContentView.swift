@@ -141,7 +141,7 @@ struct ContentView: View {
         .padding(.horizontal, 12)
         .frame(maxWidth: .infinity, alignment: Alignment(horizontal: panelHorizontalAlignment, vertical: .bottom))
         .frame(maxHeight: .infinity, alignment: .bottom)
-        .ignoresSafeArea(.container, edges: [.left, .right, .bottom])
+        .ignoresSafeArea(.container, edges: [.leading, .trailing, .bottom])
     }
 
     // MARK: - 展开态：底部圆角矩形（圆角与 iPhone 16 屏幕圆角一致）
@@ -224,7 +224,7 @@ struct ContentView: View {
         // 左右安全区，否则灵动岛/圆角侧约 59pt 安全区会把面板顶离物理边
         .frame(maxWidth: .infinity, alignment: Alignment(horizontal: panelHorizontalAlignment, vertical: .center))
         .frame(maxHeight: .infinity, alignment: .bottom)
-        .ignoresSafeArea(.container, edges: [.left, .right, .bottom])
+        .ignoresSafeArea(.container, edges: [.leading, .trailing, .bottom])
     }
 
     // MARK: - 串流设置（传出 = 手机→PC 摄像头流；传回 = PC→手机 Godot 回传流）
