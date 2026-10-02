@@ -19,6 +19,7 @@ import subprocess
 import warnings
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from openai import OpenAI
 from openai.types.chat import ChatCompletionMessageParam
@@ -132,26 +133,116 @@ AVAILABLE_FUNCTIONS = {
 }
 
 
+def _delta_reasoning(delta) -> str:
+    """取思维链增量字段：GLM/bigmodel 用 reasoning_content，Ollama 兼容层用 reasoning。
+
+    reasoning_effort=none 时两个字段都不出现（返回空串），开了才会逐段返回。
+    """
+    for attr in ("reasoning_content", "reasoning"):
+        value = getattr(delta, attr, None)
+        if value:
+            return str(value)
+    return ""
+
+
+def _stream_and_collect(messages: list[ChatCompletionMessageParam], model: str,
+                        tools: list | None, kwargs: dict,
+                        on_delta, iteration: int) -> tuple[str, list]:
+    """流式跑一次补全：逐段回调 on_delta(kind, text) 并聚合出完整回复。
+
+    kind="iter"      工具循环开启新一轮 LLM 请求（text=轮次序号），调用方借此
+                     收掉上一段流式输出（工具执行间隙让转圈接管）
+    kind="reasoning" 思维链增量（只作实时展示，不进上下文）
+    kind="content"   正文增量
+    返回 (content, tool_calls)；tool_calls 用 SimpleNamespace 模拟原生对象，
+    属性访问与流式里 run_llm_with_tools 的用法一致。
+    """
+    on_delta("iter", str(iteration))
+    content_parts: list[str] = []
+    tool_slots: dict[int, dict] = {}
+    extra: dict = {"tools": tools, "tool_choice": "auto"} if tools else {}
+    stream = client.chat.completions.create(
+        model=model, messages=messages, stream=True, **extra, **kwargs)
+    for chunk in stream:
+        choices = getattr(chunk, "choices", None)
+        if not choices:
+            continue
+        delta = choices[0].delta
+        if delta is None:
+            continue
+        reasoning = _delta_reasoning(delta)
+        if reasoning:
+            on_delta("reasoning", reasoning)
+        if delta.content:
+            content_parts.append(delta.content)
+            on_delta("content", delta.content)
+        for tc in (delta.tool_calls or []):
+            slot = tool_slots.setdefault(
+                tc.index, {"id": "", "name": "", "arguments": ""})
+            if tc.id:
+                slot["id"] = tc.id
+            if tc.function is not None:
+                if tc.function.name:
+                    slot["name"] = tc.function.name
+                if tc.function.arguments:
+                    slot["arguments"] += tc.function.arguments
+    tool_calls = [
+        SimpleNamespace(id=slot["id"], function=SimpleNamespace(
+            name=slot["name"], arguments=slot["arguments"]))
+        for _, slot in sorted(tool_slots.items())]
+    return "".join(content_parts), tool_calls
+
+
 def run_llm_with_tools(messages: list[ChatCompletionMessageParam],
                        model: str = MODEL, max_iterations: int = 10,
-                       reasoning_effort: str | None = None) -> str:
-    """带工具循环的补全：模型要工具就本地执行并回填，直到给出最终文本。"""
-    if not enabled_tools:
-        return str(generate_response(messages, reasoning_effort) or "")
-    for _ in range(max_iterations):
-        response = client.chat.completions.create(
-            model=model, messages=messages, tools=enabled_tools,
-            tool_choice="auto", **_llm_kwargs(reasoning_effort))
-        msg = response.choices[0].message
+                       reasoning_effort: str | None = None,
+                       on_delta=None) -> str:
+    """带工具循环的补全：模型要工具就本地执行并回填，直到给出最终文本。
 
-        msg_dict = msg.model_dump(exclude_none=True)
+    on_delta 非 None 时改走流式接口，逐段回调 on_delta(kind, text)：
+      kind="iter"      工具循环开启新一轮 LLM 请求（text=轮次序号）
+      kind="reasoning" 思维链增量（reasoning_effort=none 时不会出现）
+      kind="content"   正文增量
+    返回值与非流式一致；on_delta=None 时保持纯非流式行为（memory_utils 等沿用）。
+    """
+    kwargs = _llm_kwargs(reasoning_effort)
+    if not enabled_tools:
+        if on_delta is None:
+            return str(generate_response(messages, reasoning_effort) or "")
+        content, _ = _stream_and_collect(
+            messages, model, None, kwargs, on_delta, 0)
+        return content
+    for i in range(max_iterations):
+        if on_delta is None:
+            response = client.chat.completions.create(
+                model=model, messages=messages, tools=enabled_tools,
+                tool_choice="auto", **kwargs)
+            msg = response.choices[0].message
+            content = msg.content
+            tool_calls = list(msg.tool_calls or [])
+            msg_dict = msg.model_dump(exclude_none=True)
+        else:
+            content, tool_calls = _stream_and_collect(
+                messages, model, enabled_tools, kwargs, on_delta, i)
+            if tool_calls:
+                msg_dict = {
+                    "role": "assistant",
+                    "content": content if content else None,
+                    "tool_calls": [
+                        {"id": tc.id, "type": "function",
+                         "function": {"name": tc.function.name,
+                                      "arguments": tc.function.arguments}}
+                        for tc in tool_calls],
+                }
+            else:
+                msg_dict = {"role": "assistant", "content": content or ""}
         messages.append(msg_dict)  # type:ignore
 
-        if not msg.tool_calls:
-            return msg.content  # type:ignore
+        if not tool_calls:
+            return content or ""
 
-        for tool_call in msg.tool_calls:
-            func_name = tool_call.function.name  # type:ignore
+        for tool_call in tool_calls:
+            func_name = tool_call.function.name
             log(f"模型正在调用工具: {func_name}")
             try:
                 if not tools_enabled_config.get(func_name, True):
@@ -159,7 +250,7 @@ def run_llm_with_tools(messages: list[ChatCompletionMessageParam],
                     log(f"工具 {func_name} 被禁用，调用被阻止", "WARNING")
                 else:
                     func_args = json.loads(
-                        tool_call.function.arguments)  # type:ignore
+                        tool_call.function.arguments)
                     func_response = AVAILABLE_FUNCTIONS[func_name](**func_args)
                     log(f"工具 {func_name} 执行结果: {func_response}")
             except Exception as e:
@@ -167,7 +258,7 @@ def run_llm_with_tools(messages: list[ChatCompletionMessageParam],
                 log(f"工具调用错误: {e}", "ERROR")
 
             messages.append({
-                "tool_call_id": tool_call.id,  # type:ignore
+                "tool_call_id": tool_call.id,
                 "role": "tool",
                 "content": str(func_response),
             })

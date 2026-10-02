@@ -3,6 +3,8 @@ import json
 import os
 import threading
 import time
+import urllib.parse
+import urllib.request
 from collections import deque
 
 from websockets.exceptions import ConnectionClosed
@@ -11,7 +13,7 @@ from relay.config_util import load_config
 from relay import events
 from relay.log_util import log
 
-# 音频链路（iPhone 麦克风 -> Whisper 整句转写；TTS/测试音 -> iPhone）
+# 音频链路（iPhone 麦克风 -> Qwen3-ASR 整句转写；TTS/测试音 -> iPhone）
 #
 # 独立的 WebSocket 连接（/audio），与传感器视频/触摸完全不在一条 TCP 上：
 #   - 大 JPEG 帧只会挤占视频连接的发送队列，永远阻塞不到小音频包（避免队头阻塞）。
@@ -19,10 +21,12 @@ from relay.log_util import log
 # 上行（iPhone 麦克风，16kHz）：手机端做音量 VAD——持续监测 RMS，超过阈值认为
 #   开口说话（连同之前 2s 的预滚缓冲一起算这句话），低于阈值持续几秒判为说完。
 #   每句话一次性上传：文本 "asr_begin:<总字节数>" -> 二进制分块 -> 文本 "asr_end"。
-#   本端收齐后入队，后台线程用 openai-whisper 整句转写；转写文本除了打印，
-#   还会经 relay/events.py 投给 AI 主循环（作为用户说话触发 AI 决策）。按
-#   no_speech_prob 过滤幻觉。整句转写没有窗口切词问题；转写节奏由手机端
-#   VAD 的静默判定决定，积压超过几句时丢最旧保证对话实时性。
+#   本端收齐后入队，后台线程 HTTP 转发给 asr_api.py（Qwen3-ASR 独立进程，
+#   见该文件头；模型不在本进程加载）；转写文本除了打印，还会经 relay/events.py
+#   投给 AI 主循环（作为用户说话触发 AI 决策）。Qwen3-ASR 对噪音鲁棒：纯噪音
+#   返回空文本直接丢弃（旧版 Whisper 会把环境音编成字，得靠 no_speech_prob
+#   过滤幻觉）。整句转写没有窗口切词问题；转写节奏由手机端 VAD 的静默判定
+#   决定，积压超过几句时丢最旧保证对话实时性。
 # 下行（TTS/测试音频，48kHz/16bit/双声道 PCM）：整段分块发给 iPhone，手机
 #   收齐后经 AVAudioEngine 一次排入播放。局域网带宽充裕（约 1.5Mbps，仅为
 #   视频流的几十分之一），不做有损压缩——少一层编解码就少一类音质问题。
@@ -35,14 +39,25 @@ AUDIO_ACKS = {}
 AUDIO_ASR_MUTED = set()                               # 下行播放期间屏蔽回声上行
 AUDIO_STATS = {"up_bytes": 0, "down_bytes": 0, "t0": time.monotonic()}
 
-# --- Whisper 整句转写（切段在手机端 VAD 完成）---
-# large-v3-turbo：large-v3 的蒸馏版（解码器 32 层减到 4 层），中文准确率接近
-# large-v3、速度快一个量级；推理约占 6GB 显存，显存吃紧时把 config.json 的
-# audio.asr_model 设为 small 回退（openai-whisper 20240930 之前的版本不认 turbo）。
-ASR_MODEL = str(_config["audio"].get("asr_model", "large-v3-turbo"))
-ASR_LANGUAGE = str(_config["audio"].get("asr_language") or "zh")  # None=自动检测
+# --- Qwen3-ASR 整句转写（切段在手机端 VAD 完成，转写在 asr_api.py 独立进程）---
+# Qwen3-ASR-0.6B（qwen_asr 包）：显存约 2GB（whisper large-v3-turbo 的 1/3），
+# 中文/多语种与抗噪表现更好。asr_api.py 没启动时只是转写不可用（每句报一次
+# 错），其余功能不受影响。模型/语言/热词语境在 config.json 的 audio 段配置。
+ASR_API_URL = str(_config["audio"].get("asr_api_url", "http://127.0.0.1:8768"))
+ASR_LANGUAGE = str(_config["audio"].get("asr_language") or "auto")   # auto=自动检测
+ASR_CONTEXT = str(_config["audio"].get("asr_context", ""))
+ASR_HTTP_TIMEOUT = 30.0      # 单句转写 HTTP 超时
+ASR_MIN_UTTERANCE_SEC = 0.3  # 短于此的整句直接丢弃（VAD 噪音/误触发碎片）
 ASR_QUEUE_MAX = 4                                     # 待转写整句积压上限，超过丢最旧
-ASR_QUEUE = deque()                                   # 说完的整句 PCM（16k s16 mono bytes）
+# 噪音填充词过滤：Qwen3-ASR 对纯噪音/静音也会输出"嗯。""啊。"这类单字填充词
+# （实测白噪声 -> "嗯。"），不拦住就会以"用户说话"的形式唤醒 AI。只拦
+# "去标点后 ≤2 字且是填充词"的整句；"嗯，我觉得可以"这类正常语音不受影响。
+ASR_FILLERS = {
+    "嗯", "啊", "呃", "诶", "欸", "哦", "噢", "唔", "唉", "呀", "哈", "咳",
+    "嗯嗯", "啊啊", "嗯呐", "uh", "um", "ah", "oh", "er", "hm", "hmm", "mm",
+}
+# 说完的整句 PCM（16k s16 mono bytes）
+ASR_QUEUE = deque()
 ASR_LOCK = threading.Lock()
 ASR_THREAD = {"started": False}
 # websocket -> 正在上传的整句 {"buf": bytearray, "expect": 声明的总字节数}
@@ -141,28 +156,53 @@ def _fade_edges(pcm: bytes, sample_rate: int, channels: int = PCM_CHANNELS,
 
 
 def _ensure_asr_thread() -> None:
-    """首台手机接入时启动 Whisper 转写线程（模型加载也在该线程，不阻塞事件循环）。"""
+    """首台手机接入时启动转写线程（只做队列消费 + HTTP 调 asr_api，不加载模型）。"""
     if ASR_THREAD["started"]:
         return
     ASR_THREAD["started"] = True
-    threading.Thread(target=_asr_loop, daemon=True, name="whisper-asr").start()
+    threading.Thread(target=_asr_loop, daemon=True, name="asr-client").start()
+
+
+def _asr_api_alive(timeout: float = 3.0) -> bool:
+    try:
+        request = urllib.request.Request(
+            ASR_API_URL.rstrip("/") + "/health", method="GET")
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status == 200
+    except Exception:
+        return False
+
+
+def _asr_request(pcm: bytes) -> tuple[str, str]:
+    """整句 PCM -> asr_api /asr，返回 (text, language)；网络失败抛异常。"""
+    params = {"language": ASR_LANGUAGE}
+    if ASR_CONTEXT:
+        params["context"] = ASR_CONTEXT
+    url = ASR_API_URL.rstrip("/") + "/asr?" + urllib.parse.urlencode(params)
+    request = urllib.request.Request(
+        url, data=pcm, method="POST",
+        headers={"Content-Type": "application/octet-stream"})
+    with urllib.request.urlopen(request, timeout=ASR_HTTP_TIMEOUT) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    return str(payload.get("text", "")), str(payload.get("language", ""))
+
+
+def _is_noise_text(text: str) -> bool:
+    """整句只剩填充词（去标点后命中 ASR_FILLERS：中文 ≤2 字，英文不限长）视为噪音转写。"""
+    import re
+    stripped = re.sub(r"[\s。，、！？!?,.·…—\-\"']+", "", text).lower()
+    return stripped in ASR_FILLERS and (len(stripped) <= 2 or stripped.isascii())
 
 
 def _asr_loop() -> None:
-    try:
-        import numpy as np
-        import whisper
-    except Exception as error:
-        log(f"whisper unavailable (pip install openai-whisper): {error}", "ERROR")
-        return
-    log(f"whisper: loading model '{ASR_MODEL}' ...", "INFO")
-    try:
-        model = whisper.load_model(ASR_MODEL)
-    except Exception as error:
-        log(f"whisper load failed: {error}", "ERROR")
-        return
-    device = next(model.parameters()).device
-    log(f"whisper: model '{ASR_MODEL}' ready on {device} (whole-utterance mode)", "INFO")
+    # 先等 asr_api 上线（独立进程，可能晚于本进程启动；期间整句照常入队，
+    # 由积压上限兜底丢最旧）
+    if not _asr_api_alive():
+        log(f"asr_api ({ASR_API_URL}) 不在线，等待其启动（python asr_api.py）...",
+            "WARNING")
+        while not _asr_api_alive():
+            time.sleep(5.0)
+    log(f"asr_api ready: {ASR_API_URL} (Qwen3-ASR whole-utterance mode)", "INFO")
 
     while True:
         time.sleep(0.25)
@@ -170,35 +210,32 @@ def _asr_loop() -> None:
             segment = ASR_QUEUE.popleft() if ASR_QUEUE else None
         if segment is None:
             continue
-        # whisper 接收 float32 归一化波形
-        audio = np.frombuffer(segment, dtype=np.int16).astype(
-            np.float32) / 32768.0
         try:
-            result = model.transcribe(
-                audio,
-                language=ASR_LANGUAGE,
-                fp16=(device.type == "cuda"),
-                condition_on_previous_text=False,  # 整句独立转写，避免复读/幻觉循环
-            )
+            text, lang = _asr_request(segment)
         except Exception as error:
-            log(f"whisper transcribe error: {error}", "ERROR")
+            log(f"asr transcribe error: {error}", "ERROR")
             events.notify_speech_settled()   # 这句转写失败，解除管线占位
             continue
-        # 过滤幻觉：no_speech_prob 高的段落基本是静音/噪声里编出来的字
-        kept = [s for s in result.get("segments", []) if s.get(
-            "no_speech_prob", 0.0) < 0.6]
-        text = " ".join(s["text"].strip() for s in kept).strip()
-        if text:
-            lang = result.get("language", "?")
-            log(f"[ASR] ({lang}) {text}", "EVENT")
+        if text and not _is_noise_text(text):
+            log(f"asr: ({lang}) {text}", "EVENT")
             # 转写文本投给 AI 主循环（内部刷新去抖窗口并解除管线占位）
             events.push_user_message(text)
         else:
-            events.notify_speech_settled()   # 全被幻觉过滤，没有文本产出
+            # 空文本/填充词 = 噪音或静音，丢弃并解除管线占位
+            if text:
+                log(f"asr: noise utterance filtered: {text}", "INFO", save=False)
+            events.notify_speech_settled()
 
 
 def _enqueue_utterance(pcm: bytes) -> None:
-    """说完的一句入队等待转写；转写跟不上时丢最旧，保证回应用的是最近说的话。"""
+    """说完的一句入队等待转写；过短的碎片（噪音/误触发）直接丢弃，
+    转写跟不上时丢最旧，保证回应用的是最近说的话。"""
+    duration = len(pcm) / 2 / AUDIO_SAMPLE_RATE
+    if duration < ASR_MIN_UTTERANCE_SEC:
+        log(f"asr: utterance too short ({duration:.2f}s), dropped",
+            "WARNING", save=False)
+        events.notify_speech_settled()   # 被丢弃的这句解除管线占位
+        return
     with ASR_LOCK:
         while len(ASR_QUEUE) >= ASR_QUEUE_MAX:
             dropped = ASR_QUEUE.popleft()
@@ -268,7 +305,8 @@ async def _pcm_stream_task(websocket, pcm: bytes, label: str,
             try:
                 await volume_callback(_rms(pcm[offset:offset + chunk]))
             except Exception as error:
-                log(f"{label} volume callback error: {error}", "ERROR", save=False)
+                log(f"{label} volume callback error: {error}",
+                    "ERROR", save=False)
             next_t += BGM_CHUNK_SEC
             delay = next_t - loop.time()
             if delay > 0:
@@ -301,7 +339,8 @@ async def broadcast_model_position(position) -> None:
     """
     if not AUDIO_PHONES:
         return
-    message = json.dumps({"type": "model_pos", "p": [float(v) for v in position]})
+    message = json.dumps(
+        {"type": "model_pos", "p": [float(v) for v in position]})
     for websocket in list(AUDIO_PHONES):
         try:
             await websocket.send(message)
@@ -327,7 +366,8 @@ async def _bgm_stream_task(websocket) -> None:
 
 
 async def _handle_audio_phone(websocket) -> None:
-    """iPhone 音频端点（/audio）：上行手机 VAD 切好的整句 PCM -> Whisper 转写。
+    """iPhone 音频端点（/audio）：上行手机 VAD 切好的整句 PCM -> Qwen3-ASR 转写
+    （HTTP 调 asr_api.py，见 _asr_loop）。
 
     每句话的上传顺序：文本 "asr_begin:<总字节数>" -> 二进制分块 -> "asr_end"。
     没有进行中的整句上传时到达的散块一律丢弃（防旧客户端/状态错乱）。
@@ -364,7 +404,8 @@ async def _handle_audio_phone(websocket) -> None:
                     except ValueError:
                         continue
                     if expect > 0:
-                        ASR_PENDING[websocket] = {"buf": bytearray(), "expect": expect}
+                        ASR_PENDING[websocket] = {
+                            "buf": bytearray(), "expect": expect}
                 elif message == "asr_end":
                     state = ASR_PENDING.pop(websocket, None)
                     if state is None:

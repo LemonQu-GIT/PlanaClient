@@ -30,11 +30,19 @@ DEFAULTS = {
         "host": "127.0.0.1",
         "port": 8767,
     },
-    # 音频链路：手机麦克风上行（Whisper ASR）与下行播放采样率
+    # 音频链路：手机麦克风上行（Qwen3-ASR 转写，独立进程 asr_api.py）与下行播放采样率
     "audio": {
         "sample_rate": 16000,
-        "asr_model": "large-v3-turbo",
+        # ASR 走 HTTP：PlanaServer/asr_api.py 单独加载 Qwen3-ASR（不在 server 进程内）
+        "asr_api_url": "http://127.0.0.1:8768",
+        "asr_api_host": "127.0.0.1",
+        "asr_api_port": 8768,
+        # ModelScope 模型 id 或本地权重目录；缺失时 asr_api.py 自动下载到 models/
+        "asr_model": "Qwen/Qwen3-ASR-0.6B",
+        # zh/en/ja/auto（asr_api 内归一化为 Qwen3-ASR 规范语言名）
         "asr_language": "zh",
+        # 热词/语境偏置（Qwen3-ASR context 参数）：专有名词多时可填，如"普拉纳"
+        "asr_context": "",
         "bgm_sample_rate": 48000,
         "bgm_path": r"C:\Users\lemon\Desktop\BGM\優しさの記憶.m4a",
     },

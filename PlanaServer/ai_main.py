@@ -4,7 +4,7 @@
 
   每轮循环取"Godot 回传流的最新一帧"当眼睛（/publish 总线上的 JPEG，即手机
   屏幕上的 AR 合成画面：真实环境 + 模型本体），按优先级组装触发语境：
-      用户说话（Whisper 语音转文字，relay/events.py 队列）
+      用户说话（Qwen3-ASR 语音转文字，relay/events.py 队列）
       > 摸头（Godot character_controller.gd 检测手部贴头，经 /control 上报）
       > 计划触发（大脑自己排的 schedule）
       > 空闲主动说话
@@ -20,6 +20,8 @@
 
 GPT-SoVITS API 服务器由用户自行启动（推荐命令见 relay/tts_client.py 文件头；
 长期记忆还需要 embedding 服务，见 config.json 的 llm.embedding_endpoint）。
+Qwen3-ASR 转写同样走独立进程 `python asr_api.py`（HTTP API + Qwen3-ASR-0.6B，
+relay/audio_relay.py 经 HTTP 调用它；服务没开时只影响语音转写，其余照常）。
 ARDY 动作模型不在本进程加载：另开终端跑 `python ardy_api_server.py`
 （HTTP API + 自回归生成，经 /control 总线推帧给 Godot；本进程经
 relay/ardy_motion.py 的 HTTP 薄客户端控制它，服务没开时只打一条警告）。
@@ -77,6 +79,10 @@ _speak_lock = asyncio.Lock()   # 防止上一段还没说完下一轮又叠加�
 _motion_task = None            # 动作编排任务引用（防 GC）
 _npz_playing = False           # Godot 正在循环播放离线动作 npz（编排/说话不切动作）
 
+# 控制台状态机 UI（Chain of Brain：转圈状态行/阶段行/LLM 流式回显，只上控制台
+# 不写 latest.log），独立成模块以便 relay/stats.py 等复用 set_note
+from relay.brain_console import brain as _brain, short as _short  # noqa: E402
+
 
 def _base_sleep_time() -> float:
     return TALK_FREQUENCY_SLEEP.get(
@@ -117,7 +123,8 @@ async def _motion_choreography() -> None:
                 choice = random.choice(MOTION_REPERTOIRE)
             last = choice
             await ardy_motion.set_prompt(choice)
-            ai_utils.log(f"ai_main: motion -> {choice[:48]}...", "INFO", save=False)
+            ai_utils.log(
+                f"ai_main: motion -> {choice[:48]}...", "INFO", save=False)
         except Exception as error:
             ai_utils.log(f"ai_main choreography error: {error}", "ERROR")
 
@@ -135,7 +142,8 @@ async def _speak_text(text: str) -> bool:
     async with _speak_lock:
         ai_utils.log(f"ai_main: speaking: {speak_text}", "EVENT")
         drive, rest = _make_mouth_driver()
-        pcm = await tts_client.synthesize_pcm(speak_text)
+        async with _brain.thinking("TTS 合成语音"):
+            pcm = await tts_client.synthesize_pcm(speak_text)
         if not pcm:
             ai_utils.log("ai_main: TTS failed (GPT-SoVITS API started? "
                          "see relay/tts_client.py header)", "ERROR")
@@ -217,7 +225,12 @@ def _frame_or_none_text(frame: bytes | None) -> str:
 
 
 async def ai_brain_core() -> None:
-    """大脑主循环（用户消息 > 摸头 > 计划 > 空闲主动说话）。"""
+    """大脑主循环（用户消息 > 摸头 > 计划 > 空闲主动说话）。
+
+    控制台另有状态机式实时日志层（_brain：转圈状态行 / 阶段行 / LLM 流式
+    回显，见 relay/brain_console.py），不写 latest.log；ai_utils.log 只保留
+    要落文件的事件（控制台上屏前会经钩子先清掉状态行）。
+    """
     control_sys_prompt = ai_utils.control_sys_prompt
     chat_sys_prompt = ai_utils.chat_sys_prompt
 
@@ -240,7 +253,8 @@ async def ai_brain_core() -> None:
 
     last_activity_time = time.time()
 
-    manager = await asyncio.to_thread(memory_utils.MemoryManager)
+    async with _brain.thinking("MEMORY 记忆库加载"):
+        manager = await asyncio.to_thread(memory_utils.MemoryManager)
 
     base_sleep = _base_sleep_time()
 
@@ -252,7 +266,6 @@ async def ai_brain_core() -> None:
     # 休眠轮询里取到但还没处理的触发事件（带到下一轮循环顶，防止 pop 后丢失）
     pending_user_msg: str | None = None
     pending_head_pat = False
-    _phone_wait_logged = False
     # 触发去抖窗口（秒）：最后一次触发后安静这么久才交给 AI
     quiet_sec = float(config["llm"].get("trigger_quiet_sec", 2.0))
 
@@ -260,13 +273,9 @@ async def ai_brain_core() -> None:
         # 手机没接入（/audio）：说话没人收、回复没人听，AI 循环整体待机，
         # 直到手机连上再恢复（触发的去抖与事件队列不受待机影响）
         if not audio_relay.AUDIO_PHONES:
-            if not _phone_wait_logged:
-                ai_utils.log("ai_main: 无手机接入（/audio），AI 循环待机，等手机连接...",
-                             "INFO", save=False)
-                _phone_wait_logged = True
+            _brain.status("⏸", "待机  等待手机接入 /audio ...")
             await asyncio.sleep(2.0)
             continue
-        _phone_wait_logged = False
 
         this_round_user_msg = pending_user_msg
         pending_user_msg = None
@@ -278,22 +287,32 @@ async def ai_brain_core() -> None:
         user_triggered = this_round_user_msg is not None
         head_pat_triggered = bool(this_round_head_pat)
 
+        triggers = [name for flag, name in (
+            (user_triggered, "用户消息"),
+            (head_pat_triggered, "摸头"),
+            (schedule_run is not None, "计划")) if flag] or ["空闲"]
+        _brain.round_start("+".join(triggers))
+
         try:
-            ai_utils.log(
-                f"开始新一轮循环 (用户消息触发: {user_triggered}, "
-                f"摸头触发: {head_pat_triggered}, 计划触发: {schedule_run is not None})",
-                "INFO", save=False)
             now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             now_time = time.time()
 
             frame = _latest_frame()
+            if frame is not None:
+                frame_age = max(0.0, time.monotonic() -
+                                stream_relay.STREAM_LAST_TIME)
+                _brain.stage("✓", "VISION",
+                             f"拿到画面（JPEG {len(frame) // 1024}KB，{frame_age:.1f}s 前）")
+            else:
+                _brain.stage("!", "VISION", "无画面（Godot 未回传），仅凭文本决策")
 
             # ========= 优先级：用户聊天 > 摸头 > 计划触发 > 常规 idle =========
             # 全部统一进入 control_reply 大脑决策，不再绕过大脑
             if user_triggered and this_round_user_msg:
                 no_respond_loops = 0
                 user_text = this_round_user_msg
-                ai_utils.log(f"处理用户消息：{user_text}", "INFO")
+                _brain.stage("✓", "INPUT", f"用户消息：{_short(user_text)}")
+                ai_utils.log(f"处理用户消息：{user_text}", "INFO", show=False)
                 assembled_content = (
                     f"现在是 {now}。用户对你说了一句话（语音转文字），消息内容为：\n"
                     f"'''{user_text}'''\n请根据画面判断你的行为。"
@@ -302,7 +321,8 @@ async def ai_brain_core() -> None:
 
             elif head_pat_triggered:
                 no_respond_loops = 0
-                ai_utils.log("处理摸头事件", "INFO")
+                _brain.stage("✓", "INPUT", "摸头事件")
+                ai_utils.log("处理摸头事件", "INFO", show=False)
                 assembled_content = (
                     f"现在是 {now}。用户伸手摸了摸你的头。请根据画面判断你的行为。"
                     + _frame_or_none_text(frame))
@@ -310,10 +330,12 @@ async def ai_brain_core() -> None:
 
             elif schedule_run:
                 no_respond_loops += 1
+                _brain.stage("✓", "INPUT",
+                             f"计划触发：{schedule_run['content']}")
                 ai_utils.log(
                     f"计划触发: {schedule_run['content']} (计划时间: "
                     f"{datetime.fromtimestamp(schedule_run['time']).strftime('%Y-%m-%d %H:%M:%S')})",
-                    "INFO")
+                    "INFO", show=False)
                 assembled_content = (
                     f"计划触发: {schedule_run['content']} "
                     f"(计划时间: {datetime.fromtimestamp(schedule_run['time']).strftime('%Y-%m-%d %H:%M:%S')})")
@@ -321,6 +343,9 @@ async def ai_brain_core() -> None:
                 schedule_run = None
             else:
                 no_respond_loops += 1
+                _brain.stage("→", "INPUT",
+                             f"空闲窗口主动醒来（距上次行为 "
+                             f"{now_time - last_activity_time:.0f}s）")
                 assembled_content = (
                     f"现在是 {now}，距离你上一次做出行为过去了"
                     f"{now_time - last_activity_time:.2f}秒。请根据画面判断你的行为。"
@@ -337,8 +362,9 @@ async def ai_brain_core() -> None:
                 content_parts.append(ai_utils.image_part(frame))
             control_messages.append({"role": "user", "content": content_parts})
 
-            control_reply = str(await asyncio.to_thread(
-                ai_utils.run_llm_with_tools, control_messages))
+            async with _brain.thinking("CONTROL 大脑决策", stream=True) as sink:
+                control_reply = str(await asyncio.to_thread(
+                    ai_utils.run_llm_with_tools, control_messages, on_delta=sink))
             ai_utils.remove_image(control_messages)
             control_messages = ai_utils.truncate_context(
                 control_messages, sys_prompt=control_sys_prompt)
@@ -349,33 +375,53 @@ async def ai_brain_core() -> None:
                 if isinstance(control_reply_json, dict):
                     control_reply_json = [control_reply_json]
 
-                if control_reply_json and isinstance(control_reply_json, list):
+                if isinstance(control_reply_json, list):
+                    if not control_reply_json:
+                        _brain.stage("✓", "DECISION", "空列表（保持安静）")
+                    for task in control_reply_json:
+                        if not isinstance(task, dict):
+                            continue
+                        _brain.stage("✓", "DECISION", str(
+                            task.get("action", "?")))
+                        reason = task.get("reason", "")
+                        if reason:
+                            _brain.stage("→", "REASON", str(reason), para=True)
+
                     # 第一遍：chat 任务先跑对话模型（含记忆检索）拿到回复文本
                     for task in control_reply_json:
                         if not isinstance(task, dict) or task.get("action") != "chat":
                             continue
                         reason = task.get("reason", "")
-                        info = task.get("info", [])
+                        info = task.get("info", []) or []
 
-                        if user_triggered and this_round_user_msg:
-                            ai_utils.log(
-                                f"正在处理用户消息，原因: {reason} "
-                                f"{'记忆：' if info else ''}{', '.join(info)}", "EVENT")
+                        ai_utils.log(
+                            f"正在处理"
+                            f"{'用户消息' if user_triggered and this_round_user_msg else '对话任务'}"
+                            f"，原因: {reason} "
+                            f"{'记忆：' if info else ''}{', '.join(info)}",
+                            "EVENT", show=False)
+
+                        if info:
+                            _brain.stage("→", "MEMORY",
+                                         "检索条件：" + _short(", ".join(info), 80))
+                            async with _brain.thinking("MEMORY 检索"):
+                                retrieved_mems = await asyncio.to_thread(
+                                    manager.retrieve_for_chat, info)
+                            if retrieved_mems:
+                                _brain.stage("✓", "MEMORY",
+                                             f"找到 {len(retrieved_mems)} 条相关记忆")
+                                mem_text = "\n".join(
+                                    f"- {m.get('content', '')}" for m in retrieved_mems)
+                                mem_sys_prompt = {
+                                    "role": "system",
+                                    "content": f"[相关历史记忆]:\n{mem_text}",
+                                }
+                                chat_messages.append(
+                                    mem_sys_prompt)  # type:ignore
+                            else:
+                                _brain.stage("✓", "MEMORY", "无相关记忆")
                         else:
-                            ai_utils.log(
-                                f"正在处理对话任务，原因: {reason} "
-                                f"{'记忆：' if info else ''}{', '.join(info)}", "EVENT")
-
-                        retrieved_mems = await asyncio.to_thread(
-                            manager.retrieve_for_chat, info)
-                        if retrieved_mems:
-                            mem_text = "\n".join(
-                                f"- {m.get('content', '')}" for m in retrieved_mems)
-                            mem_sys_prompt = {
-                                "role": "system",
-                                "content": f"[相关历史记忆]:\n{mem_text}",
-                            }
-                            chat_messages.append(mem_sys_prompt)  # type:ignore
+                            _brain.stage("→", "MEMORY", "无检索条件，跳过")
 
                         chat_frame = _latest_frame()
                         if user_triggered and this_round_user_msg:
@@ -400,8 +446,10 @@ async def ai_brain_core() -> None:
                         chat_messages.append(
                             {"role": "user", "content": chat_parts})  # type:ignore
 
-                        chat_reply = await asyncio.to_thread(
-                            ai_utils.run_llm_with_tools, chat_messages)
+                        async with _brain.thinking("CHAT 生成回复", stream=True) as sink:
+                            chat_reply = await asyncio.to_thread(
+                                ai_utils.run_llm_with_tools, chat_messages,
+                                on_delta=sink)
                         ai_utils.remove_image(chat_messages)
                         chat_messages = ai_utils.truncate_context(
                             chat_messages, sys_prompt=chat_sys_prompt)
@@ -409,12 +457,15 @@ async def ai_brain_core() -> None:
                         if chat_reply:
                             reply_text = str(chat_reply)
                             task["reply_text"] = reply_text
+                            _brain.stage("✓", "CHAT",
+                                         f"回复完成（{len(reply_text)} 字）")
                             if user_triggered and this_round_user_msg:
                                 mem_for = this_round_user_msg
                             else:
                                 mem_for = reason
-                            new_memories = await asyncio.to_thread(
-                                manager.generate_memories, mem_for, chat_reply)
+                            async with _brain.thinking("LEARN 整理长期记忆"):
+                                new_memories = await asyncio.to_thread(
+                                    manager.generate_memories, mem_for, chat_reply)
                             for mem in new_memories:
                                 if isinstance(mem, dict):
                                     mem_content = mem.get("content")
@@ -427,7 +478,9 @@ async def ai_brain_core() -> None:
                                         importance=mem.get("importance", 5),
                                     )
                                     ai_utils.log(
-                                        f"新记忆已添加: {mem_content}", "INFO")
+                                        f"新记忆已添加: {mem_content}", "INFO", show=False)
+                                    _brain.stage("✓", "LEARN",
+                                                 f"新记忆：{_short(mem_content, 80)}")
 
                     # 第二遍：按顺序执行行为（说话/排计划/切动作）
                     for task in control_reply_json:
@@ -439,6 +492,8 @@ async def ai_brain_core() -> None:
                             reply_text = task.get("reply_text", "")
                             if not reply_text:
                                 continue
+                            _brain.stage("→", "ACTION",
+                                         f"speak（{len(reply_text)} 字）")
                             await _speak_text(reply_text)
                         elif action == "schedule":
                             time_str = task.get("time")
@@ -448,29 +503,40 @@ async def ai_brain_core() -> None:
                                     int(now_time), str(time_str))
                                 schedule.append(
                                     {"time": parse_time, "content": content})
+                                _brain.stage("→", "ACTION",
+                                             f"schedule {time_str} · {content}")
                                 ai_utils.log(
-                                    f"成功添加计划: {time_str} - {content}", "EVENT")
+                                    f"成功添加计划: {time_str} - {content}",
+                                    "EVENT", show=False)
                         elif action == "motion":
                             prompt = task.get("prompt")
                             if prompt and not _npz_playing:
                                 last_activity_time = now_time
+                                _brain.stage("→", "ACTION",
+                                             f"motion {_short(prompt, 60)}")
                                 await ardy_motion.set_prompt(str(prompt))
+                else:
+                    _brain.stage("✗", "DECISION",
+                                 f"{control_reply} 无法解析成行为 JSON")
+            else:
+                _brain.stage("✗", "CONTROL", "无有效回复（工具迭代耗尽？）")
 
             await asyncio.to_thread(
                 ai_utils.save_context, control_messages, "control_context")
             await asyncio.to_thread(ai_utils.save_context, chat_messages, "chat_context")
 
-            ai_utils.log(f"本轮结束，休眠 {base_sleep + (no_respond_loops // 4) * 5:.0f}s",
-                         "INFO", save=False)
             consecutive_failures = 0
 
         except Exception:
             consecutive_failures += 1
             backoff = min(base_sleep * consecutive_failures, 60)
+            _brain.stage("✗", "ERROR",
+                         f"本轮异常（连续失败 {consecutive_failures} 次），退避 {backoff}s")
             ai_utils.log(
                 f"本轮执行异常 (连续失败 {consecutive_failures} 次, "
                 f"将退避 {backoff}s 后继续)\n{traceback.format_exc()}", "ERROR")
-            await asyncio.sleep(backoff)
+            async with _brain.thinking("退避等待"):
+                await asyncio.sleep(backoff)
             continue
 
         # ---- 休眠：轮询触发事件，凑齐去抖窗口才打断 ----
@@ -479,8 +545,20 @@ async def ai_brain_core() -> None:
         # 刷新窗口。每 0.2s 轮询一次，空闲计时到点同样要避开说话间隙。
         sleep_secs = base_sleep + (no_respond_loops // 4) * 5
         sleep_secs = min(sleep_secs, SLEEP_TIME_MAX)
-        deadline = time.monotonic() + sleep_secs
+        sleep_started = time.monotonic()
+        deadline = sleep_started + sleep_secs
         while True:
+            elapsed = min(time.monotonic() - sleep_started, sleep_secs)
+            if events.speech_busy():
+                detail = "语音管线处理中"
+            elif pending_user_msg is not None:
+                detail = "用户消息 · 等去抖"
+            elif pending_head_pat:
+                detail = "摸头 · 等去抖"
+            else:
+                detail = "waiting"
+            _brain.status(
+                "💤", f"SLEEP {elapsed:.0f}s / {sleep_secs:.0f}s · {detail}")
             # 到期计划无条件打断（AI 自己排的提醒不被去抖拖住）
             now_time = time.time()
             for task in schedule:
@@ -513,10 +591,9 @@ async def ai_brain_loop() -> None:
             if config["llm"]["enabled"]:
                 await ai_brain_core()
             else:
-                ai_utils.log("LLM 未启用（config.json llm.enabled=false），"
-                             "跳过 AI 决策执行", "INFO", save=False)
+                _brain.status("⏸", "待机  LLM 未启用（config llm.enabled=false）")
                 while not config["llm"]["enabled"]:
-                    await asyncio.sleep(60)
+                    await asyncio.sleep(2.0)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -525,7 +602,10 @@ async def ai_brain_loop() -> None:
             header = (f"AI 决策崩溃 (第 {crash_count} 次), {backoff}s 后重启\n"
                       f"{traceback.format_exc()}")
             ai_utils.log(header, "CRITICAL")
-            await asyncio.sleep(backoff)
+            _brain.stage("✗", "CRASH",
+                         f"大脑循环第 {crash_count} 次崩溃，{backoff}s 后重启")
+            async with _brain.thinking("重启退避"):
+                await asyncio.sleep(backoff)
 
 
 async def ai_main() -> None:
