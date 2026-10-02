@@ -182,6 +182,7 @@ def _asr_loop() -> None:
             )
         except Exception as error:
             log(f"whisper transcribe error: {error}", "ERROR")
+            events.notify_speech_settled()   # 这句转写失败，解除管线占位
             continue
         # 过滤幻觉：no_speech_prob 高的段落基本是静音/噪声里编出来的字
         kept = [s for s in result.get("segments", []) if s.get(
@@ -190,8 +191,10 @@ def _asr_loop() -> None:
         if text:
             lang = result.get("language", "?")
             log(f"[ASR] ({lang}) {text}", "EVENT")
-            # 转写文本投给 AI 主循环：作为用户说话触发一轮大脑决策
+            # 转写文本投给 AI 主循环（内部刷新去抖窗口并解除管线占位）
             events.push_user_message(text)
+        else:
+            events.notify_speech_settled()   # 全被幻觉过滤，没有文本产出
 
 
 def _enqueue_utterance(pcm: bytes) -> None:
@@ -201,6 +204,7 @@ def _enqueue_utterance(pcm: bytes) -> None:
             dropped = ASR_QUEUE.popleft()
             log(f"asr: queue full, dropped oldest utterance "
                 f"({len(dropped) // 2 // AUDIO_SAMPLE_RATE}s)", "WARNING", save=False)
+            events.notify_speech_settled()   # 被挤掉的这句走不到转写了
         ASR_QUEUE.append(pcm)
 
 
@@ -238,7 +242,8 @@ async def _pcm_stream_task(websocket, pcm: bytes, label: str,
     AUDIO_ASR_MUTED.add(websocket)
     # 下行开始即静音上行（防回声），并把上传到一半的整句丢弃：
     # 播放期间收到的块会被跳过，凑不成完整的句子
-    ASR_PENDING.pop(websocket, None)
+    if ASR_PENDING.pop(websocket, None) is not None:
+        events.notify_speech_settled()   # 被丢弃的半截上传解除管线占位
     try:
         await websocket.send(f"audio_begin:{len(pcm)}")
         for offset in range(0, len(pcm), AUDIO_MESSAGE_CHUNK_BYTES):
@@ -344,8 +349,15 @@ async def _handle_audio_phone(websocket) -> None:
                     ack = AUDIO_ACKS.get(websocket)
                     if ack is not None and not ack.done():
                         ack.set_result(True)
+                elif message == "speech_start":
+                    # 手机 VAD 确认用户开口：语音管线占用 +1，AI 去抖窗口开始刷新；
+                    # TTS 播放期间收到的是回声误触发，忽略
+                    if websocket not in AUDIO_ASR_MUTED:
+                        events.push_speech_start()
                 elif message.startswith("asr_begin:"):
                     if websocket in AUDIO_ASR_MUTED:
+                        # TTS 播放期间开始的上传会被整句丢弃，解除其管线占位
+                        events.notify_speech_settled()
                         continue
                     try:
                         expect = int(message[len("asr_begin:"):])
@@ -361,6 +373,7 @@ async def _handle_audio_phone(websocket) -> None:
                         log(f"asr: utterance incomplete "
                             f"({len(state['buf'])}/{state['expect']}B), dropped",
                             "WARNING", save=False)
+                        events.notify_speech_settled()
                         continue
                     _enqueue_utterance(bytes(state["buf"][:state["expect"]]))
     except ConnectionClosed as error:
@@ -368,7 +381,8 @@ async def _handle_audio_phone(websocket) -> None:
     finally:
         AUDIO_PHONES.discard(websocket)
         AUDIO_ASR_MUTED.discard(websocket)
-        ASR_PENDING.pop(websocket, None)
+        if ASR_PENDING.pop(websocket, None) is not None:
+            events.notify_speech_settled()   # 断线时没传完的整句解除管线占位
         ack = AUDIO_ACKS.pop(websocket, None)
         if ack is not None and not ack.done():
             ack.cancel()

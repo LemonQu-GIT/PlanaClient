@@ -8,6 +8,10 @@
       > 摸头（Godot character_controller.gd 检测手部贴头，经 /control 上报）
       > 计划触发（大脑自己排的 schedule）
       > 空闲主动说话
+  触发经过去抖（relay/events.py）：手机 VAD 开口时发 speech_start，此后
+  "最后一次触发（开口/成句/摸头）后安静 trigger_quiet_sec 秒且没有进行中的
+  语音管线（话说完+转写出文本）"才开工，期间新触发刷新窗口。手机没接入
+  /audio 时整个 AI 循环待机，连上后自动恢复。
   先过"大脑"模型（control）：带工具调用，输出行为 JSON（chat/motion/schedule）；
   chat 行为再交给"对话"模型生成回复（带相关长期记忆检索），最后
   GPT-SoVITS 合成语音推流到手机（/audio 下行），推流中按 RMS 驱动 "あ" 口型。
@@ -248,8 +252,22 @@ async def ai_brain_core() -> None:
     # 休眠轮询里取到但还没处理的触发事件（带到下一轮循环顶，防止 pop 后丢失）
     pending_user_msg: str | None = None
     pending_head_pat = False
+    _phone_wait_logged = False
+    # 触发去抖窗口（秒）：最后一次触发后安静这么久才交给 AI
+    quiet_sec = float(config["llm"].get("trigger_quiet_sec", 2.0))
 
     while True:
+        # 手机没接入（/audio）：说话没人收、回复没人听，AI 循环整体待机，
+        # 直到手机连上再恢复（触发的去抖与事件队列不受待机影响）
+        if not audio_relay.AUDIO_PHONES:
+            if not _phone_wait_logged:
+                ai_utils.log("ai_main: 无手机接入（/audio），AI 循环待机，等手机连接...",
+                             "INFO", save=False)
+                _phone_wait_logged = True
+            await asyncio.sleep(2.0)
+            continue
+        _phone_wait_logged = False
+
         this_round_user_msg = pending_user_msg
         pending_user_msg = None
         if this_round_user_msg is None:
@@ -455,10 +473,15 @@ async def ai_brain_core() -> None:
             await asyncio.sleep(backoff)
             continue
 
-        # ---- 休眠：每秒检查一次触发事件与到期计划，随时打断 ----
+        # ---- 休眠：轮询触发事件，凑齐去抖窗口才打断 ----
+        # 最后一次触发（用户开口/成句/摸头）后安静 quiet_sec 秒且语音管线空闲
+        # （话没说完/转写没出文本就继续等），AI 才开始处理；期间任何新触发都会
+        # 刷新窗口。每 0.2s 轮询一次，空闲计时到点同样要避开说话间隙。
         sleep_secs = base_sleep + (no_respond_loops // 4) * 5
         sleep_secs = min(sleep_secs, SLEEP_TIME_MAX)
-        for _ in range(int(sleep_secs)):
+        deadline = time.monotonic() + sleep_secs
+        while True:
+            # 到期计划无条件打断（AI 自己排的提醒不被去抖拖住）
             now_time = time.time()
             for task in schedule:
                 if now_time >= task["time"]:
@@ -466,14 +489,20 @@ async def ai_brain_core() -> None:
                     break
             if schedule_run is not None:
                 break
-            got_msg = events.pop_user_message()
-            if got_msg is not None:
-                pending_user_msg = got_msg
-                break
+            # 收事件（已有 pending 不覆盖，多出的留在队列里给后续轮次）
+            if pending_user_msg is None:
+                got_msg = events.pop_user_message()
+                if got_msg is not None:
+                    pending_user_msg = got_msg
             if events.pop_head_pat():
                 pending_head_pat = True
-                break
-            await asyncio.sleep(1)
+            have_trigger = pending_user_msg is not None or pending_head_pat
+            if not events.speech_busy():
+                if have_trigger and events.quiet_for(quiet_sec):
+                    break   # 有触发且已安静 quiet_sec -> 交给 AI
+                if time.monotonic() >= deadline and events.quiet_for(quiet_sec):
+                    break   # 空闲轮次到点（且不在话音中间/刚落音 2s 内不开口）
+            await asyncio.sleep(0.2)
 
 
 async def ai_brain_loop() -> None:
