@@ -12,8 +12,8 @@ struct ContentView: View {
     @State private var isPanelExpanded = true
     @State private var showStreamSettings = false
     @State private var showAbout = false
-    // 主界面实际尺寸（读 ZStack bounds），用于横竖屏判断
-    @State private var viewSize: CGSize = .zero
+    // 界面方向（含横屏左右），决定控制栏对齐方式（竖屏居中 / 横屏贴充电口侧）
+    @State private var interfaceOrientation: UIInterfaceOrientation = .portrait
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -40,12 +40,13 @@ struct ContentView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        // 读主界面实际尺寸驱动横竖屏切换（横屏：控制栏贴右下角、宽度与竖屏一致）
+        // 旋转时唤醒方向刷新：GeometryReader 捕捉尺寸变化（竖↔横），onReceive 捕捉
+        // 横屏左右直接互翻（尺寸不变的情形）
         .background {
             GeometryReader { geo in
                 Color.clear
-                    .onAppear { viewSize = geo.size }
-                    .onChange(of: geo.size) { viewSize = $0 }
+                    .onAppear { refreshInterfaceOrientation() }
+                    .onChange(of: geo.size) { _ in refreshInterfaceOrientation() }
             }
             .ignoresSafeArea()
         }
@@ -53,6 +54,12 @@ struct ContentView: View {
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .animation(.spring(response: 0.4, dampingFraction: 0.85), value: isPanelExpanded)
+        // 两个横屏方向直接互翻（不经过竖屏）时视图尺寸不变，GeometryReader 不会
+        // 回调，靠设备方向通知补一次方向刷新（只读 scene.interfaceOrientation，
+        // 旋转锁定下值不变，无副作用）
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            refreshInterfaceOrientation()
+        }
         .onAppear {
             // 注意：这里不再启动 AR/IMU——传感器仅在 WebSocket 连接成功后启动，
             // 避免打开 App 就空转激光雷达与陀螺仪耗电（见 SensorAppState）
@@ -69,16 +76,32 @@ struct ContentView: View {
 
     // MARK: - 横竖屏自适应
 
-    /// 横屏（宽>高）：控制栏贴右下角、宽度与竖屏一致
-    private var isLandscape: Bool {
-        viewSize.width > 0 && viewSize.width > viewSize.height
+    private var activeWindowScene: UIWindowScene? {
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+    }
+
+    // 旋转时 UIKit 的 interfaceOrientation 先于 SwiftUI 布局更新为新值，这里读取即可
+    private func refreshInterfaceOrientation() {
+        if let scene = activeWindowScene {
+            interfaceOrientation = scene.interfaceOrientation
+        }
+    }
+
+    /// 控制栏水平对齐：横屏贴"充电口"一侧（竖屏方向的设备底边，该侧没有灵动岛，
+    /// 可以真正贴到物理边）——UIInterfaceOrientation 的 left/right 与设备方向相反：
+    /// landscapeRight = 充电口在物理右侧（贴 trailing），landscapeLeft = 在左侧（贴 leading）
+    private var panelHorizontalAlignment: HorizontalAlignment {
+        switch interfaceOrientation {
+        case .landscapeLeft:  return .leading
+        case .landscapeRight: return .trailing
+        default:              return .center
+        }
     }
 
     /// 竖屏屏幕宽度：iOS 16 起 scene.screen.bounds 恒为竖屏方向的点尺寸，
     /// 不随设备旋转变化，可直接当作"竖屏宽度"使用
     private var portraitScreenWidth: CGFloat {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        return scenes.first?.screen.bounds.width ?? 402
+        activeWindowScene?.screen.bounds.width ?? 402
     }
 
     /// 展开面板宽度上限 = 竖屏屏宽 - 两侧各 12pt 边距；竖屏时正好满宽
@@ -113,11 +136,12 @@ struct ContentView: View {
         // 与展开面板同理：frame + ignoresSafeArea 让胶囊贴住屏幕物理底边（12pt）。
         // 点击区域须在 frame 之内定义，否则全高 frame 会把可点区域撑满整屏
         .padding(.bottom, 12)
-        // 横屏时胶囊贴右下角（左右 12pt 与展开面板边距一致）；竖屏保持居中
+        // 横屏时胶囊贴"充电口"一侧（左右 12pt 与展开面板边距一致）；竖屏保持居中。
+        // 须忽略左右安全区：横屏时灵动岛/圆角侧有约 59pt 安全区，会把胶囊顶离物理边
         .padding(.horizontal, 12)
-        .frame(maxWidth: .infinity, alignment: isLandscape ? .trailing : .center)
+        .frame(maxWidth: .infinity, alignment: Alignment(horizontal: panelHorizontalAlignment, vertical: .bottom))
         .frame(maxHeight: .infinity, alignment: .bottom)
-        .ignoresSafeArea(.container, edges: .bottom)
+        .ignoresSafeArea(.container, edges: [.left, .right, .bottom])
     }
 
     // MARK: - 展开态：底部圆角矩形（圆角与 iPhone 16 屏幕圆角一致）
@@ -196,10 +220,11 @@ struct ContentView: View {
         // keyboard 区域不忽略，保留键盘避让
         .padding(.horizontal, 12)
         .padding(.bottom, 12)
-        // 横屏时整栏贴右下角；竖屏满宽，对齐方式无视觉效果
-        .frame(maxWidth: .infinity, alignment: isLandscape ? .trailing : .center)
+        // 横屏时整栏贴"充电口"一侧（竖屏满宽，对齐方式无视觉效果）；同样须忽略
+        // 左右安全区，否则灵动岛/圆角侧约 59pt 安全区会把面板顶离物理边
+        .frame(maxWidth: .infinity, alignment: Alignment(horizontal: panelHorizontalAlignment, vertical: .center))
         .frame(maxHeight: .infinity, alignment: .bottom)
-        .ignoresSafeArea(.container, edges: .bottom)
+        .ignoresSafeArea(.container, edges: [.left, .right, .bottom])
     }
 
     // MARK: - 串流设置（传出 = 手机→PC 摄像头流；传回 = PC→手机 Godot 回传流）

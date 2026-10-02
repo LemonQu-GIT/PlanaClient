@@ -66,14 +66,15 @@ final class TouchRelayUIView: UIView {
         var x = Double(point.x / width)
         var y = Double(point.y / height)
         // 横屏时串流画面在 StreamPreviewView 转置显示，而 Godot 仍是竖屏视口，
-        // 屏幕归一化坐标须逆变换回竖屏画面坐标，拖动方向才与画面一致：
-        //   landscapeLeft  = Home 键在右，画面逆时针转 90 度显示 → (x, y) = (1-y, x)
-        //   landscapeRight = Home 键在左，画面顺时针转 90 度显示 → (x, y) = (y, 1-x)
+        // 屏幕归一化坐标须逆变换回竖屏画面坐标，拖动方向才与画面一致
+        // （UIInterfaceOrientation 的 left/right 与设备方向相反：landscapeRight = 充电口在右）：
+        //   landscapeRight = 充电口在右，画面逆时针转 90 度显示 → (x, y) = (1-y, x)
+        //   landscapeLeft  = 充电口在左，画面顺时针转 90 度显示 → (x, y) = (y, 1-x)
         switch window?.windowScene?.interfaceOrientation {
         case .landscapeLeft:
-            (x, y) = (1 - y, x)
-        case .landscapeRight:
             (x, y) = (y, 1 - x)
+        case .landscapeRight:
+            (x, y) = (1 - y, x)
         default:
             break
         }
