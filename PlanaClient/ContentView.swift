@@ -12,6 +12,8 @@ struct ContentView: View {
     @State private var isPanelExpanded = true
     @State private var showStreamSettings = false
     @State private var showAbout = false
+    // 主界面实际尺寸（读 ZStack bounds），用于横竖屏判断
+    @State private var viewSize: CGSize = .zero
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -38,6 +40,15 @@ struct ContentView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        // 读主界面实际尺寸驱动横竖屏切换（横屏：控制栏贴右下角、宽度与竖屏一致）
+        .background {
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { viewSize = geo.size }
+                    .onChange(of: geo.size) { viewSize = $0 }
+            }
+            .ignoresSafeArea()
+        }
         // 全屏沉浸：隐藏顶部状态栏（时间/电量/Wi-Fi）与底部 Home 指示条
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
@@ -54,6 +65,25 @@ struct ContentView: View {
         .onChange(of: scenePhase) { phase in
             UIApplication.shared.isIdleTimerDisabled = phase == .active
         }
+    }
+
+    // MARK: - 横竖屏自适应
+
+    /// 横屏（宽>高）：控制栏贴右下角、宽度与竖屏一致
+    private var isLandscape: Bool {
+        viewSize.width > 0 && viewSize.width > viewSize.height
+    }
+
+    /// 竖屏屏幕宽度：iOS 16 起 scene.screen.bounds 恒为竖屏方向的点尺寸，
+    /// 不随设备旋转变化，可直接当作"竖屏宽度"使用
+    private var portraitScreenWidth: CGFloat {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first?.screen.bounds.width ?? 402
+    }
+
+    /// 展开面板宽度上限 = 竖屏屏宽 - 两侧各 12pt 边距；竖屏时正好满宽
+    private var panelMaxWidth: CGFloat {
+        max(portraitScreenWidth - 24, 0)
     }
 
     // MARK: - 折叠态：底部胶囊，仅显示连接状态、回传 FPS 与网络延迟
@@ -83,13 +113,17 @@ struct ContentView: View {
         // 与展开面板同理：frame + ignoresSafeArea 让胶囊贴住屏幕物理底边（12pt）。
         // 点击区域须在 frame 之内定义，否则全高 frame 会把可点区域撑满整屏
         .padding(.bottom, 12)
+        // 横屏时胶囊贴右下角（左右 12pt 与展开面板边距一致）；竖屏保持居中
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity, alignment: isLandscape ? .trailing : .center)
         .frame(maxHeight: .infinity, alignment: .bottom)
         .ignoresSafeArea(.container, edges: .bottom)
     }
 
     // MARK: - 展开态：底部圆角矩形（圆角与 iPhone 16 屏幕圆角一致）
 
-    private var expandedPanel: some View {
+    // 面板内容（不含容器）：竖屏空间充足时直接平铺
+    private var panelContent: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
                 Circle()
@@ -141,7 +175,17 @@ struct ContentView: View {
         // 圆角 55pt 较大：内容整体向内多缩一档，底部留得最多，
         // 避免底部两侧的文字/按钮压到圆角曲线
         .padding(EdgeInsets(top: 22, leading: 26, bottom: 32, trailing: 26))
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var expandedPanel: some View {
+        // 竖屏空间充足时面板高度=内容高度（不可滚）；横屏放不下时切到
+        // ScrollView 内部滚动，杜绝整栏溢出屏幕（此前溢出后折叠面板会闪退）
+        ViewThatFits(in: .vertical) {
+            panelContent
+            ScrollView { panelContent }
+        }
+        // 面板宽度：横屏时与竖屏一致（竖屏屏宽 - 两侧 12pt 边距），不再拉满横屏
+        .frame(maxWidth: panelMaxWidth, alignment: .leading)
         .background(.ultraThinMaterial)
         .clipShape(RoundedRectangle(cornerRadius: screenCornerRadius, style: .continuous))
         // 悬浮面板：四周与屏幕物理边缘留 12pt padding（左边距 == 底边距）。
@@ -152,6 +196,8 @@ struct ContentView: View {
         // keyboard 区域不忽略，保留键盘避让
         .padding(.horizontal, 12)
         .padding(.bottom, 12)
+        // 横屏时整栏贴右下角；竖屏满宽，对齐方式无视觉效果
+        .frame(maxWidth: .infinity, alignment: isLandscape ? .trailing : .center)
         .frame(maxHeight: .infinity, alignment: .bottom)
         .ignoresSafeArea(.container, edges: .bottom)
     }
