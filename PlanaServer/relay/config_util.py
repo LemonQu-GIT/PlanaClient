@@ -76,6 +76,8 @@ DEFAULTS = {
         "reasoning_effort": "none",
         # 主动说话频率：low=20s normal=10s high=5s（空闲时间会自动拉长）
         "talk_frequency": "normal",
+        # 触发去抖：最后一次触发（用户开口/成句/摸头）后安静多少秒才交给 AI
+        "trigger_quiet_sec": 2.0,
         # 长期记忆检索用的 embedding 服务（OpenAI 兼容 /v1/embeddings）
         "embedding_endpoint": "http://127.0.0.1:8002/v1/embeddings",
         "embedding_model": "bge-small-zh-v1.5",

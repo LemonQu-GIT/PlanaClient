@@ -9,7 +9,8 @@ import simd
 ///
 /// 语音感应（VAD）：tap 转换出的每个块都算 RMS，平时只维护最近 2s 的预滚
 /// 缓冲；RMS 超过阈值即认为开口说话（预滚并入整句，把开口前的声音也带上），
-/// 低于阈值持续 silenceHoldSec 判为说完，截掉尾部静音后按
+/// 确认开口时先发一条 "speech_start" 文本（AI 去抖用），低于阈值持续
+/// silenceHoldSec 判为说完，截掉尾部静音后按
 /// asr_begin:<总字节数> -> 二进制分块 -> asr_end 整句上传。下行播放期间
 /// 麦克风只会收到 TTS 回声，期间丢弃块并清空 VAD 状态，播完再静默一小段
 /// （echoGuardSec）滤掉房间回声尾巴，防止把回声当成说话。
@@ -324,6 +325,11 @@ final class AudioClient: ObservableObject {
             preRollFrames = 0
             silenceFrames = 0
             lastVoiceFrames = utteranceFrames
+            // 通知 PC 用户开口了：AI 侧据此进入"说话中"占位，去抖等待窗口不会
+            // 在这句话转写完成前把触发交给 AI（见 relay/events.py 的去抖说明）
+            if let task {
+                Task { try? await task.send(.string("speech_start")) }
+            }
         case .speaking:
             utterance.append(data)
             utteranceFrames += frames
