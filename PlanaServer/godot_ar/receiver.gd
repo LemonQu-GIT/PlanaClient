@@ -690,11 +690,24 @@ func _on_control_command(message: Dictionary) -> void:
 			# 恢复：注视平滑重新接管（每帧覆盖动作写入）。
 			if character_controller != null:
 				character_controller.look_enabled = bool(message.get("enabled", true))
+				if character_controller.look_enabled \
+						and character_controller.eyesight_mode == "idle":
+					character_controller.set_eyesight("gaze")   # 恢复注视时退出视线冻结
 				if not character_controller.look_enabled and character_controller.api != null:
 					for bn in ["MCH-ROT-neck", "ORG-spine.004", "DEF-spine.004"]:
 						character_controller.api.reset_bone(bn)
-			if motion_client != null:
-				motion_client.set_head_look(bool(message.get("enabled", true)))
+				if motion_client != null:
+					motion_client.set_head_look(bool(message.get("enabled", true)))
+		"set_eyesight":
+			# AI 视线控制（ai_main.set_eyesight）：gaze=注视用户（默认）；
+			# idle=停止跟踪（视线停在原地）；up/down/left/right=看向用户视角四方向。
+			# idle 时头颈骨也要冻结在原地：动作同步跳过头颈写入（复用 set_head_look
+			# 的归属标志），恢复其他模式时动作恢复写头颈、注视接管。
+			if character_controller != null:
+				character_controller.set_eyesight(str(message.get("mode", "gaze")))
+				if motion_client != null:
+					motion_client.set_head_look(
+						character_controller.eyesight_mode != "idle")
 		"control_presence":
 			pass   # 中继广播的 /control 在线数量（ardy 动作服务用来判断 Godot 是否在线），无需处理
 		_:

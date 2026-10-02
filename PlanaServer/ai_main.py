@@ -12,7 +12,8 @@
   "最后一次触发（开口/成句/摸头）后安静 trigger_quiet_sec 秒且没有进行中的
   语音管线（话说完+转写出文本）"才开工，期间新触发刷新窗口。手机没接入
   /audio 时整个 AI 循环待机，连上后自动恢复。
-  先过"大脑"模型（control）：带工具调用，输出行为 JSON（chat/motion/schedule）；
+  先过"大脑"模型（control）：带工具调用，输出行为 JSON
+  （chat/motion/schedule/expression/eyesight）；
   chat 行为再交给"对话"模型生成回复（带相关长期记忆检索），最后
   GPT-SoVITS 合成语音推流到手机（/audio 下行），推流中按 RMS 驱动 "あ" 口型。
   长期记忆：对话后由 LLM 抽取值得保存的信息写入 FAISS（memory_utils.py），
@@ -55,6 +56,11 @@ LIP_MAX = 0.7               # 口型强度上限
 LIP_GAIN = 4.0              # RMS -> 表情值的增益（语音块 RMS 通常 0.02~0.25）
 LIP_SMOOTH = 1.0            # 每块（200ms）向目标值趋近的比例，平滑口型
 LIP_RELEASE_SEC = 0.0       # 说完后台嘴的渐变时长
+
+EXPR_FADE_SEC = 0.5         # expression 行为的表情渐变时长（秒），避免变脸瞬跳
+EYESIGHT_MODES = ("gaze", "idle", "up", "down", "left", "right")
+# eyesight 行为的视线模式：gaze=注视用户（默认）；idle=停止跟踪（视线停在原地）；
+# up/down/left/right=看向用户视角的四个方向。Godot 端见 receiver 的 set_eyesight。
 
 FRAME_MAX_AGE_SEC = 30.0    # 回传帧超过该秒数视为过期（Godot 没在跑），不喂给大脑
 
@@ -206,6 +212,54 @@ async def resume_head_look() -> None:
     await set_head_look(True)
 
 
+async def apply_expression(name: str, value: float = 1.0) -> bool:
+    """LLM expression 行为出口：按 ai_utils.expression_dict 设置表情。
+
+    与口型驱动同一通路（control_channel.set_expression，带渐变时长）。
+    每次设置先把目录内其他表情键渐变归零再上目标键（表情互不残留），
+    "default" 恢复默认脸（全部归零）。口型 あ、眨眼 まばたき 由系统自驱动
+    不进目录；摸头期间 笑い 的临时占用由 character_controller 按远程
+    基准值自动恢复。返回是否命中已知表情名。
+    """
+    name = str(name)
+    entry = ai_utils.expression_dict.get(name)
+    if entry is None:
+        ai_utils.log(f"ai_main: 未知表情 {name}", "WARNING", save=False)
+        return False
+    try:
+        value = max(0.0, min(float(value), 1.0))
+    except (TypeError, ValueError):
+        value = 1.0
+    if name == "default":
+        for e in ai_utils.expression_dict.values():
+            if "shape" in e:
+                await control_channel.set_expression(e["shape"], 0.0, EXPR_FADE_SEC)
+        return True
+    shape = entry["shape"]
+    for e in ai_utils.expression_dict.values():   # 旧表情先归零，避免多键残留叠加
+        other = e.get("shape")
+        if other and other != shape:
+            await control_channel.set_expression(other, 0.0, EXPR_FADE_SEC)
+    await control_channel.set_expression(shape, value, EXPR_FADE_SEC)
+    return True
+
+
+async def set_eyesight(mode: str) -> bool:
+    """LLM eyesight 行为出口：切换视线模式（EYESIGHT_MODES）。
+
+    gaze=注视用户；idle=停止跟踪（Godot 端停写头颈/眼球，视线停在原地，
+    动作同步跳过头颈写入防打架）；up/down/left/right=看向用户视角四方向。
+    返回是否为已知模式。
+    """
+    mode = str(mode)
+    if mode not in EYESIGHT_MODES:
+        ai_utils.log(f"ai_main: 未知视线模式 {mode}", "WARNING", save=False)
+        return False
+    await control_channel.send_command({"type": "set_eyesight", "mode": mode})
+    ai_utils.log(f"ai_main: eyesight -> {mode}", "INFO", save=False)
+    return True
+
+
 def _latest_frame() -> bytes | None:
     """Godot 回传流最新一帧 JPEG（手机屏幕上的 AR 合成画面）。
 
@@ -352,9 +406,9 @@ async def ai_brain_core() -> None:
                     + _frame_or_none_text(frame))
 
             if config["llm"]["talk_frequency"] == "low":
-                assembled_content = "用户希望普拉纳尽量少说话。" + assembled_content
+                assembled_content = "用户希望普拉娜尽量少说话。" + assembled_content
             elif config["llm"]["talk_frequency"] == "high":
-                assembled_content = "用户希望普拉纳尽量多说话。" + assembled_content
+                assembled_content = "用户希望普拉娜尽量多说话。" + assembled_content
 
             content_parts: list[dict] = [
                 {"type": "text", "text": assembled_content}]
@@ -515,6 +569,17 @@ async def ai_brain_core() -> None:
                                 _brain.stage("→", "ACTION",
                                              f"motion {_short(prompt, 60)}")
                                 await ardy_motion.set_prompt(str(prompt))
+                        elif action == "expression":
+                            name = str(task.get("name", ""))
+                            if await apply_expression(name, task.get("value", 1.0)):
+                                last_activity_time = now_time
+                                _brain.stage(
+                                    "→", "ACTION", f"expression {name}")
+                        elif action == "eyesight":
+                            mode = str(task.get("mode", ""))
+                            if await set_eyesight(mode):
+                                last_activity_time = now_time
+                                _brain.stage("→", "ACTION", f"eyesight {mode}")
                 else:
                     _brain.stage("✗", "DECISION",
                                  f"{control_reply} 无法解析成行为 JSON")
@@ -586,7 +651,7 @@ async def ai_brain_core() -> None:
 async def ai_brain_loop() -> None:
     """大脑循环的看门狗：崩溃后退避重启；llm.enabled=false 时待机。"""
     crash_count = 0
-    while True:
+    while True:   # 崩溃后恢复默认脸
         try:
             if config["llm"]["enabled"]:
                 await ai_brain_core()
@@ -614,4 +679,5 @@ async def ai_main() -> None:
     ardy_motion.start()   # 转发给 ardy_api_server.py（独立进程）；Godot 接入 /control 后自动推帧
     if config["ardy"].get("motion_choreography", True):
         _motion_task = asyncio.get_running_loop().create_task(_motion_choreography())
+    apply_expression("angry")
     await ai_brain_loop()
