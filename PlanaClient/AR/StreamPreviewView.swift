@@ -51,11 +51,14 @@ final class StreamImageView: UIImageView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        // 旋转动画期间本方法会被多次调用，orientation 未变时直接跳过
+        // 旋转动画期间本方法会被多次调用，orientation 未变时直接跳过。
+        // 注意 UIInterfaceOrientation 的 left/right 与设备方向相反：
+        // landscapeRight = 充电口/Home 键在物理右侧（设备逆时针转 90 度），
+        // 此时相机逆时针 roll，画面需逆时针转 90 度回正
         let orientation: UIImage.Orientation
         switch window?.windowScene?.interfaceOrientation {
-        case .landscapeLeft:  orientation = .left   // Home 键在右：画面逆时针转 90 度回正
-        case .landscapeRight: orientation = .right  // Home 键在左：画面顺时针转 90 度回正
+        case .landscapeLeft:  orientation = .right   // 充电口在左：画面顺时针转 90 度回正
+        case .landscapeRight: orientation = .left    // 充电口在右：画面逆时针转 90 度回正
         default:              orientation = .up
         }
         guard orientation != displayOrientation else { return }
