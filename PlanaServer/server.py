@@ -20,7 +20,7 @@ from relay.stream_relay import _handle_stream_producer, _handle_stream_subscribe
 #   iPhone (Swift)
 #     WebSocketClient -> ws://<pc>:8765/phone      发布传感器帧（JPEG+深度+位姿）
 #     StreamClient    -> ws://<pc>:8765/subscribe   订阅 Godot 回传画面（JPEG）
-#     AudioClient     -> ws://<pc>:8765/audio       上行麦克风（Whisper 转写）/下行测试音频
+#     AudioClient     -> ws://<pc>:8765/audio       上行麦克风（Qwen3-ASR 转写，asr_api.py）/下行测试音频
 #   Godot (receiver.gd)
 #     socket          -> ws://127.0.0.1:8765/sensor   订阅传感器帧
 #     return_socket   -> ws://127.0.0.1:8765/publish  发布回传画面

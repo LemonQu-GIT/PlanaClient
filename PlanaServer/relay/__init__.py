@@ -5,7 +5,7 @@
 #   queue_util.py      共享的"容量 1 丢旧帧"入队工具
 #   sensor_relay.py 传感器链路（/phone 发布 -> /sensor 订阅）
 #   stream_relay.py 回传流链路（/publish 发布 -> /subscribe 订阅；AI 主循环的"眼睛"）
-#   audio_relay.py  音频链路（/audio：麦克风上行 Whisper 转写 + TTS 下行）
+#   audio_relay.py  音频链路（/audio：麦克风上行 Qwen3-ASR 转写（asr_api.py）+ TTS 下行）
 #   control_channel.py 控制通道（/control：Python/AI -> Godot 指令，如表情控制）
 #   events.py       AI 触发事件汇聚 + 去抖窗口（用户开口/成句/摸头 -> ai_main.py，
 #                    最后一次触发安静 trigger_quiet_sec 秒且语音管线空闲才开工）

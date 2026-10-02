@@ -3,7 +3,8 @@
 触发源：
   - 用户开口：手机 VAD 确认说话开始时经 /audio 发 "speech_start" 文本
     （relay/audio_relay.py 转 push_speech_start），表示"语音管线开始"；
-  - 用户说的话：Whisper 转写线程产出整句文本后 push_user_message()；
+  - 用户说的话：ASR 转写线程（Qwen3-ASR，HTTP 调 asr_api.py）产出整句文本后
+    push_user_message()；
   - 摸头：Godot（character_controller.gd）检测到手部贴近头部球体后经
     /control 上报 {"type": "head_pat"}，server.py 调 push_head_pat()。
 
@@ -76,7 +77,7 @@ def quiet_for(quiet_sec: float = QUIET_SEC) -> bool:
 
 
 def push_user_message(text: str) -> None:
-    """投递一句转写完成的用户消息（Whisper 线程调用）：刷新窗口并解除管线占用。"""
+    """投递一句转写完成的用户消息（ASR 转写线程调用）：刷新窗口并解除管线占用。"""
     _mark_trigger()
     notify_speech_settled()
     if text and str(text).strip():

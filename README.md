@@ -22,7 +22,7 @@ PlanaClient 是一套「手机 AR 采集 + PC 实时渲染」的桌面 AI 陪伴
 - **TTS**：GPT-SoVITS（v2pro api_v2）日语语音合成，Plana 音色权重在首次合成时热加载；整段音频推流到手机播放
 - **口型**：推流时按每块音频的 RMS 实时驱动「あ」口型（指数平滑）
 - **空间音频**：PC 以 10 Hz 上报模型发声点的 ARKit 世界坐标，手机端 AVAudioEngine + HRTF 把声像钉在模型方向，转头声像不漂移
-- **语音感应（VAD）**：手机端持续监测麦克风音量，超阈值（连带开口前 2s 预滚）开始成句，静默 2s 判为说完；整句一次性上传（16 kHz mono），PC 端 Whisper 整句转写（为 LLM 对话预留）
+- **语音感应（VAD）**：手机端持续监测麦克风音量，超阈值（连带开口前 2s 预滚）开始成句，静默 2s 判为说完；整句一次性上传（16 kHz mono），PC 端经 asr_api.py 服务用 Qwen3-ASR 整句转写（喂给 LLM 对话）
 
 ### 交互
 - 手机屏幕拖动 = 移动 PC 端模型（触摸事件转发）
@@ -258,5 +258,5 @@ Godot 还会以约 10 Hz 上报 `model_pos`（模型发声点世界坐标），�
 
 ## Roadmap
 
-- 接入 LLM 对话（麦克风上行 + Whisper 语音识别，链路已就绪）
+- 接入 LLM 对话（麦克风上行 + Qwen3-ASR 语音识别，链路已就绪）
 - 更多表情与材质打磨（见 [PlanaServer/TODO.md](PlanaServer/TODO.md)）

@@ -6,6 +6,7 @@ DerivedData/
 *.xcuserstate
 xcuserdata/
 PlanaServer/engine/
+PlanaServer/models/
 PlanaServer/old_model/
 PlanaServer/godot_ar/_*
 !PlanaServer/godot_ar/_test_cloth_harness.gd

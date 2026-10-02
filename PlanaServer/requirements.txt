@@ -7,5 +7,11 @@ openai>=1.40.0
 requests>=2.31.0
 faiss-cpu>=1.8.0
 # 以下为音频链路运行时依赖（缺失时功能自动降级，不装也能跑其余部分）：
-# openai-whisper（ASR，GPU 转写）  av/PyAV + soxr（音频解码重采样）
+# av/PyAV + soxr（音频解码重采样）
+# --- 语音识别服务（asr_api.py 独立进程；server.py 进程不需要装这些） ---
+# qwen-asr 会把 transformers 钉在 4.57.6（ardy/其他项目如需 5.x 注意分开环境）
+qwen-asr>=0.0.6
+modelscope>=1.20
+fastapi>=0.110
+uvicorn>=0.29
 
