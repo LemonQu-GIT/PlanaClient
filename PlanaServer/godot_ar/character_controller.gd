@@ -12,7 +12,13 @@ extends Node3D
 ##      笑い 被临时占用，摸头结束后按远程设置的基准值自动恢复。
 ##   6. 远程视线控制——Python 控制通道下发 set_eyesight 切换注视模式：
 ##      gaze（注视相机，默认）/ idle（停写头颈/眼球，视线停在原地）/
-##      up/down/left/right（看向用户视角的四个方向）。
+##      up/down/left/right（看向用户视角的四个方向）/
+##      hand/Lhand/Rhand（盯着用户举起的手看，默认右手/左手/右手；手不在画面
+##      时自动回看相机，模式保持，手回到画面继续看手——切换与回退全在本节点
+##      每帧完成，Python 端无需感知手的出没）。
+##   7. 程序化呼吸——非对称正弦（吸快呼慢）驱动胸段脊柱+双肩轻微起伏，
+##      与眨眼一样走 MMDBoneAPI（set_breath）。动作流/npz 播放期间自动
+##      让位（motion 每帧绝对写脊柱/肩骨），结束后从当前姿势淡入恢复。
 ## 本节点只负责持有 API 实例、参数与各状态机，每帧转发调用。
 
 # 骨骼动作 API（转头、姿势、手指等统一由它实现）
@@ -40,7 +46,8 @@ var max_pitch_down_deg := 45.0              # 低头最大角度
 # ---- 视线模式（AI 远程控制，set_eyesight）----
 # gaze=注视相机（默认）；idle=停止跟踪（process_character 停写头颈/眼球，
 # 视线停在原地，眨眼/表情照常；receiver 会同步让动作跳过头颈写入防打架）；
-# up/down/left/right=看向"用户视角"的四个方向（目标点见 _eyesight_target）
+# up/down/left/right=看向"用户视角"的四个方向（目标点见 _eyesight_target）；
+# hand/Lhand/Rhand=盯着用户的手（锚点见 _hand_look_target，手不在画面回看相机）
 var eyesight_mode := "gaze"
 
 # 动作客户端引用（receiver 注入）：npz 循环回放时其 npz_look_target 是本帧
@@ -63,6 +70,19 @@ var blink_duration := 0.22                  # 一次眨眼的总时长（秒）
 var blink_upper_deg := 45.0                 # 形态键缺失时 fallback 骨摆：上眼睑下压角
 var blink_lower_deg := -10.0                # 形态键缺失时 fallback 骨摆：下眼睑角（负=上抬）
 
+# ---- 程序化呼吸 ----
+# 胸口上浮 + 胸段后仰 + 双肩微耸的周期起伏（吸气抬、呼气落），让静立模型有"活着"
+# 的感觉。曲线非对称（前 35% 周期吸气、余下呼气），周期带随机浮动避免节奏机械。
+# 幅度参数经 setup 转发给 MMDBoneAPI（骨名/轴向等实现细节在 API 侧）。
+var breathe_enabled := true
+var breathe_period := 3.8                   # 一个呼吸周期的时长（秒）
+var breathe_period_jitter := 0.15           # 每周期时长的随机浮动（±比例）
+var breathe_fade_in := 1.2                  # （重新）接管呼吸骨的淡入时长（秒）
+var breathe_spine_deg := 0.6                # 吸气末 DEF 链每根胸段骨的后仰角（度）
+var breathe_fk_spine_deg := 0.9             # 吸气末 FK 链每根胸段骨的后仰角（度，与 DEF 链合计角对齐）
+var breathe_shoulder_deg := 2.0             # 吸气末肩骨上耸角（度）
+var breathe_rise_m := 0.004                 # 吸气末胸口上浮量（米）
+
 # 形态键索引：shape 名 -> [ [MeshInstance3D, blend_shape_idx], ... ]
 var _expression_cache: Dictionary = {}
 # 眨眼专用的缓存列表（setup 时收集，避免每帧查字典）
@@ -74,6 +94,7 @@ var _blink_targets: Array = []
 # 缩放都自动跟随；进/出用不同距离（迟滞）防止临界抖动，短时接触不计入。
 var petting_enabled := true
 var hand_points_provider: Callable = Callable()  # receiver 注入 hand_client.get_world_points
+var hand_look_provider: Callable = Callable()    # receiver 注入 hand_client.get_hand_anchors
 var pet_radius_scale := 2.0        # 触发半径 = 头部尺寸基准（两眼间距）× 该系数（盖住头发）
 var pet_head_up_scale := 0.5       # 球心位于两眼中点上方的偏移（× 两眼间距）
 var pet_exit_scale := 1.7          # 退出判定半径放大系数（迟滞；须 > 1）
@@ -95,6 +116,12 @@ var _pet_neck := -1                         # DEF-spine.003 骨骼索引（回�
 var _blink_t := 0.0
 var _next_blink := 2.0
 var _blink_phase := -1.0                    # <0 = 等待下次眨眼
+
+# 呼吸状态机
+var _breathe_t := 0.0                       # 当前周期内已进行的时间（秒）
+var _breathe_period_cur := 0.0              # 当前周期时长（含随机浮动）
+var _breathe_gain := 0.0                    # 接管淡入系数 0→1（防从中途姿势跳切）
+var _breathe_applied := false               # 上一帧呼吸是否在实际写骨
 
 # 远程表情渐变状态：shape 名 -> {"from": float, "to": float, "t": float, "dur": float}
 # 注意：眨眼仍每帧直接驱动 まばたき，对该键的远程渐变会被覆盖；
@@ -124,6 +151,10 @@ func setup(sk: Skeleton3D, cam: Camera3D) -> void:
 	api.max_eye_angle_deg = max_eye_angle_deg
 	api.blink_upper_deg = blink_upper_deg
 	api.blink_lower_deg = blink_lower_deg
+	api.breathe_spine_deg = breathe_spine_deg
+	api.breathe_fk_spine_deg = breathe_fk_spine_deg
+	api.breathe_shoulder_deg = breathe_shoulder_deg
+	api.breathe_rise_m = breathe_rise_m
 	_collect_blink_meshes()
 	# 摸头判定用的头部锚点骨骼
 	_pet_eye_l = api.bone_idx("MCH-eye.L")
@@ -134,10 +165,12 @@ func setup(sk: Skeleton3D, cam: Camera3D) -> void:
 		push_warning("character_controller: 模型没有 %s 形态键，摸头表情无效" % PET_SHAPE)
 
 
-# 每帧入口：头部延迟转头 + 眼球实时追踪 + 随机眨眼 + 表情渐变
+# 每帧入口：呼吸起伏 + 头部延迟转头 + 眼球实时追踪 + 随机眨眼 + 表情渐变
 func process_character(delta: float) -> void:
 	if skeleton == null or not is_instance_valid(skeleton):
 		return
+	# 呼吸先写胸段（注视在其上叠头颈，蒙皮连续）；动作流激活时内部自动让位
+	_process_breathing(delta)
 	# look_enabled=false 时完全停写头颈/眼球（npz 播放等场景，头随身体动作）；
 	# eyesight_mode=idle 时同样停写（视线冻结在原地），眨眼/表情照常推进
 	if look_enabled and eyesight_mode != "idle":
@@ -150,6 +183,12 @@ func process_character(delta: float) -> void:
 		elif camera != null:
 			if eyesight_mode in ["up", "down", "left", "right"]:
 				api.look_at_point(_eyesight_target(eyesight_mode), delta)
+			elif eyesight_mode in ["hand", "Lhand", "Rhand"]:
+				# 看手：手不在画面（没检测到/该侧手缺失）时回看相机，模式不变，
+				# 手回来继续看——look_at_point 自带平滑，两种目标切换不跳变
+				var hand_target = _hand_look_target(eyesight_mode)
+				api.look_at_point(
+					hand_target if hand_target != null else camera.global_position, delta)
 			else:
 				api.look_at_point(camera.global_position, delta)
 	_process_petting(delta)
@@ -158,9 +197,11 @@ func process_character(delta: float) -> void:
 
 
 ## 切换视线模式（receiver 转发 Python 的 set_eyesight 命令）。
-## 未知模式回退 gaze；idle 由 process_character 停写、receiver 让动作跳过头颈。
+## 未知模式回退 gaze；idle 由 process_character 停写、receiver 让动作跳过头颈；
+## hand/Lhand/Rhand 的看手/回看相机切换在 process_character 每帧完成。
 func set_eyesight(mode: String) -> void:
-	if not mode in ["gaze", "idle", "up", "down", "left", "right"]:
+	if not mode in ["gaze", "idle", "up", "down", "left", "right",
+			"hand", "Lhand", "Rhand"]:
 		print("character_controller: 未知视线模式 %s，回退 gaze" % mode)
 		mode = "gaze"
 	eyesight_mode = mode
@@ -187,6 +228,25 @@ func _eyesight_target(mode: String) -> Vector3:
 		"right":
 			return head_pos - to_cam.cross(Vector3.UP) * 2.0
 	return camera.global_position
+
+
+## hand/Lhand/Rhand 模式的注视目标（世界坐标）。Lhand 只看左手、Rhand 只看
+## 右手；hand 默认右手，右手不在时退而看左手（有手看总比看相机自然）。
+## 找不到目标手（未检测到手/该侧手不在画面/收不到手部数据）返回 null，
+## 调用方回退看相机。锚点每帧由 hand_client 重算，无残留。
+func _hand_look_target(mode: String) -> Variant:
+	if not hand_look_provider.is_valid():
+		return null
+	var want := "L" if mode == "Lhand" else "R"
+	var fallback = null
+	for anchor in hand_look_provider.call():
+		if not (anchor is Dictionary and anchor.get("pos") is Vector3):
+			continue
+		if anchor.get("side") == want:
+			return anchor["pos"]
+		if mode == "hand" and fallback == null:
+			fallback = anchor["pos"]
+	return fallback
 
 
 ## 通用表情接口（远程/AI 入口）：设置一个形态键的强度（0=原样，1=完全变形）。
@@ -372,6 +432,50 @@ func _collect_blink_meshes() -> void:
 		push_warning("character_controller: 模型没有 %s 形态键，眨眼回退骨骼摆动" % BLINK_SHAPE)
 	else:
 		print("character_controller: 眨眼走形态键，命中 %d 个网格" % _blink_targets.size())
+
+
+## 程序化呼吸：_breathe_amount 非对称曲线驱动胸口起伏（api.set_breath 落骨，
+## DEF 皮肤链 / spine_fk 控制链 / ORG 肩三链同步，见 API 侧注释）。
+## 动作流/npz 播放期间让位——motion 每帧绝对写 DEF 脊柱/肩骨，这里后写会覆盖
+## 动作；接管瞬间只复位 motion 不写的呼吸独占骨（FK 胸段/ORG 肩/双链平移，
+## reset_breath_exclusive），DEF 链旋转留给 motion 本帧的写入。
+## 本地停用（breathe_enabled=false）且无动作时全量复位一次（reset_breath），
+## 防止胸口冻在半口气的姿势。
+## 动作结束（on_stop 已把驱动骨归 rest）或重新启用后，从当前姿势按
+## _breathe_gain 淡入（weight 插值，接管任何残留姿势都不跳切）。
+func _process_breathing(delta: float) -> void:
+	var motion_active: bool = motion_client != null and motion_client.active
+	if not breathe_enabled or motion_active:
+		if _breathe_applied:
+			if motion_active:
+				api.reset_breath_exclusive()
+			else:
+				api.reset_breath()
+		_breathe_applied = false
+		_breathe_gain = 0.0
+		return
+	if not _breathe_applied:
+		_breathe_gain = 0.0
+	_breathe_applied = true
+	_breathe_gain = minf(_breathe_gain + delta / maxf(breathe_fade_in, 0.001), 1.0)
+	if _breathe_period_cur <= 0.0:
+		_breathe_period_cur = breathe_period
+	_breathe_t += delta
+	if _breathe_t >= _breathe_period_cur:
+		_breathe_t -= _breathe_period_cur
+		# 周期结束换一个新的随机时长，呼吸节奏不死板
+		_breathe_period_cur = breathe_period * randf_range(
+			1.0 - breathe_period_jitter, 1.0 + breathe_period_jitter)
+	api.set_breath(_breathe_amount(_breathe_t / _breathe_period_cur), _breathe_gain)
+
+
+## 呼吸包络：phase∈[0,1) → 0..1..0。前 35% 吸气（较快、平滑升），余下呼气
+## （较慢、平滑降）——真人静息呼吸吸呼比约 1:1.8；两端与衔接点导数为零，
+## 循环衔接无折角。
+static func _breathe_amount(phase: float) -> float:
+	if phase < 0.35:
+		return 0.5 - 0.5 * cos(phase / 0.35 * PI)
+	return 0.5 + 0.5 * cos((phase - 0.35) / 0.65 * PI)
 
 
 func _expression_targets(shape_name: String) -> Array:

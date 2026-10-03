@@ -161,6 +161,8 @@ func _ready() -> void:
 	# 摸头互动：把手部关键点世界坐标的获取方式注入角色控制器
 	if character_controller != null:
 		character_controller.hand_points_provider = hand_client.get_world_points
+		# 视线看手（set_eyesight hand/Lhand/Rhand）：掌心锚点获取方式
+		character_controller.hand_look_provider = hand_client.get_hand_anchors
 	frame_publisher.setup(self)
 	frame_publisher.connect_socket()
 	RenderingServer.frame_post_draw.connect(_on_frame_post_draw)
@@ -752,7 +754,8 @@ func _on_control_command(message: Dictionary) -> void:
 					motion_client.set_head_look(bool(message.get("enabled", true)))
 		"set_eyesight":
 			# AI 视线控制（ai_main.set_eyesight）：gaze=注视用户（默认）；
-			# idle=停止跟踪（视线停在原地）；up/down/left/right=看向用户视角四方向。
+			# idle=停止跟踪（视线停在原地）；up/down/left/right=看向用户视角四方向；
+			# hand/Lhand/Rhand=盯着手看（手不在画面 Godot 端自动回看相机，模式不变）。
 			# idle 时头颈骨也要冻结在原地：动作同步跳过头颈写入（复用 set_head_look
 			# 的归属标志），恢复其他模式时动作恢复写头颈、注视接管。
 			if character_controller != null:

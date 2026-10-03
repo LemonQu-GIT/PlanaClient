@@ -14,6 +14,12 @@ const LM_THUMB_TIP := 4
 const LM_INDEX_TIP := 8
 const LM_WRIST := 0
 const LM_INDEX_MCP := 5
+# 掌心锚点取腕+四指根（0/5/9/13/17）的平均，视线看手时盯这里
+const LM_PALM_INDICES := [0, 5, 9, 13, 17]
+
+# MediaPipe 的 handedness 按"输入已镜像（前置自拍）"假设判定；本项目是后置
+# 相机的非镜像画面，标签需互换才是用户的物理左右手（实测左右反了改此开关）
+const SWAP_HANDEDNESS := true
 const PINCH_ON_RATIO := 0.35   # 拇指尖-食指尖距离 / 手掌尺度，低于此值判定捏合
 const PINCH_OFF_RATIO := 0.50  # 滞回：已捏合时超过此值才判定松开，防抖动
 
@@ -23,6 +29,8 @@ var socket := WebSocketPeer.new()
 var connected := false
 var hand_count := 0
 var landmarks_uv: Array = []     # 每只手：PackedVector2Array（归一化图像坐标）
+var hand_sides: Array = []       # 每只手的用户视角左右（"L"/"R"，与 landmarks_uv 平行）
+var hand_anchors: Array = []     # 每只手的掌心锚点 [{"side": "L"/"R", "pos": Vector3(世界坐标)}]
 var image_size := Vector2.ZERO   # 手部关键点对应的源图像分辨率
 var world_points: Array = []     # 最近一次同步重建出的手部关键点世界坐标（Vector3，已剔除无效点）
 var pinch_points: Array = []     # 当前捏合中的手：[{id, pos(世界坐标)}]，供布料抓取
@@ -64,6 +72,8 @@ func poll(delta: float) -> void:
 			connected = false
 			hand_count = 0
 			landmarks_uv = []  # 断线即清空，避免最后一帧关键点冻结成永久碰撞/抓取
+			hand_sides = []
+			hand_anchors = []
 			if _overlay != null:
 				_overlay.set_hand_data([], Vector2.ZERO)
 		_reconnect_timer += delta
@@ -81,6 +91,7 @@ func _consume_packet(packet: PackedByteArray) -> void:
 	var h := float(parsed.get("height", 0.0))
 	var prepared: Array = []
 	var normalized: Array = []
+	var sides: Array = []
 	for hand in raw_hands:
 		if not hand is Dictionary:
 			continue
@@ -93,8 +104,10 @@ func _consume_packet(packet: PackedByteArray) -> void:
 				uvs.append(Vector2(float(lm[0]), float(lm[1])))
 		prepared.append({"handedness": hand.get("handedness", ""), "landmarks": vecs})
 		normalized.append(uvs)
+		sides.append(_user_side(str(hand.get("handedness", ""))))
 	hand_count = prepared.size()
 	landmarks_uv = normalized
+	hand_sides = sides
 	image_size = Vector2(w, h)
 	if _overlay != null:
 		_overlay.set_hand_data(prepared, Vector2(w, h))
@@ -107,6 +120,7 @@ func sync_colliders(cloth_simulators: Array, spring_simulator) -> void:
 	var colliders: Array = []
 	world_points.clear()
 	pinch_points.clear()
+	hand_anchors.clear()
 	if _depth.has_data and not landmarks_uv.is_empty() and image_size.x > 0.0 and image_size.y > 0.0:
 		for hi in landmarks_uv.size():
 			var hand: PackedVector2Array = landmarks_uv[hi]
@@ -119,6 +133,10 @@ func sync_colliders(cloth_simulators: Array, spring_simulator) -> void:
 					colliders.append({"pos": wp, "radius": HAND_COLLIDER_RADIUS})
 					world_points.append(wp)
 			_update_pinch(hi, wps)
+			var anchor := _palm_anchor(wps)
+			if _is_finite_vec3(anchor):
+				var side: String = hand_sides[hi] if hi < hand_sides.size() else "R"
+				hand_anchors.append({"side": side, "pos": anchor})
 	for cloth in cloth_simulators:
 		cloth.hand_colliders = colliders
 		cloth.hand_grabs = pinch_points
@@ -156,6 +174,42 @@ func _update_pinch(hand_id: int, wps: PackedVector3Array) -> void:
 ## 供外部（摸头检测）按帧拉取手部关键点世界坐标。
 func get_world_points() -> Array:
 	return world_points
+
+
+## 供外部（视线看手）按帧拉取每只手的掌心锚点 [{side: "L"/"R", pos: Vector3}]。
+func get_hand_anchors() -> Array:
+	return hand_anchors
+
+
+## handedness 标签（MediaPipe "Left"/"Right"）→ 用户视角左右（"L"/"R"）。
+## 标签缺失/无法识别时按默认右手处理（hand 模式的默认侧）。
+func _user_side(handedness: String) -> String:
+	var label := handedness.to_lower()
+	var mp_left := label.begins_with("l")
+	var mp_right := label.begins_with("r")
+	if not mp_left and not mp_right:
+		return "R"
+	var user_left := (not mp_left) if SWAP_HANDEDNESS else mp_left
+	return "L" if user_left else "R"
+
+
+## 掌心锚点：腕+四指根（LM_PALM_INDICES）有限点的平均；这五个点全失效时
+## 退回全部有限关键点的平均，再不行返回 INF（调用方丢弃）。
+func _palm_anchor(wps: PackedVector3Array) -> Vector3:
+	var sum := Vector3.ZERO
+	var n := 0
+	for pi in LM_PALM_INDICES:
+		if pi < wps.size() and _is_finite_vec3(wps[pi]):
+			sum += wps[pi]
+			n += 1
+	if n == 0:
+		for wp in wps:
+			if _is_finite_vec3(wp):
+				sum += wp
+				n += 1
+	if n == 0:
+		return Vector3(INF, INF, INF)
+	return sum / float(n)
 
 
 # 手部关键点（归一化图像坐标）→ 世界三维点（深度反投影）

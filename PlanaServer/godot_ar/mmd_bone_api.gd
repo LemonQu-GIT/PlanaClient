@@ -15,6 +15,7 @@ extends RefCounted
 ##   api.rotate_bone_deg("upper_arm.L", Vector3(0, 0, 1), 70.0)   # 抬左臂
 ##   api.set_finger_curl("L", 0.7)                                 # 左手握拳
 ##   api.look_at_point(camera.global_position, delta)              # 延迟转头看相机（含头发/颈部同步）
+##   api.set_breath(0.5)                                            # 呼吸起伏（0=呼气末，1=吸气末）
 
 const SIDE_L := "L"
 const SIDE_R := "R"
@@ -398,6 +399,117 @@ func _swing_lid(bone_name: String, pivot: Vector3, angle: float) -> void:
 	var pivot_tf := Transform3D(Basis(), pivot)
 	var rot := Transform3D(Basis(Vector3(1, 0, 0), angle), Vector3.ZERO)
 	_set_bone_global_transform(idx, pivot_tf * rot * pivot_tf.inverse() * rest)
+
+
+# ---------------------------------------------------------------- 呼吸 ----
+
+# 呼吸驱动骨。Rigify 导出后躯干是并行的多条链（同 look_at_point 头颈三骨同步
+# 的原因）：DEF 链带躯干皮肤；spine_fk 控制链下挂手臂组件（ORG-spine.003→
+# ORG-shoulder→DEF-upper_arm）、头组件与眼球（ORG-spine.004+ / MCH-ROT-neck）；
+# ORG-shoulder 是肩真实父骨（DEF-shoulder 与 DEF-upper_arm 都挂它下面）。
+# 只写一条链会出现皮肤与手臂/头脱节，必须按链同步。
+const BREATHE_SPINE_BONES := ["spine.001", "spine.002", "spine.003"]   # DEF 胸段（皮肤）
+const BREATHE_FK_SPINE_BONES := ["spine_fk.002", "spine_fk.003"]       # FK 胸段（手臂/头组件）
+const BREATHE_RISE_BONES := ["spine.002", "spine_fk.002"]              # 胸口上浮平移（双链胸基）
+const BREATHE_SHOULDER_BONES := ["ORG-shoulder.L", "ORG-shoulder.R"]   # 耸肩
+
+var breathe_spine_deg := 0.6     # amount=1 时 DEF 链每根胸段骨的后仰角（度，三根合计 1.8°）
+var breathe_fk_spine_deg := 0.9  # amount=1 时 FK 链每根胸段骨的后仰角（度，两根合计同为 1.8°，颈水平两链对齐）
+var breathe_shoulder_deg := 2.0  # amount=1 时肩骨上耸角（度）
+var breathe_rise_m := 0.004      # amount=1 时胸口上浮量（米，骨架原生单位，随模型缩放）
+
+var _shrug_sign_cache: Dictionary = {}   # 肩骨名 -> ±1（绕模型 +Z 上耸的旋转符号）
+
+## 设置呼吸程度（0=呼气末，1=吸气末），相对 rest 的绝对设置，可每帧驱动。
+## 吸气 = 胸口上浮（双链胸基骨沿模型 +Y 平移，头颈/手臂/胸整体起伏）
+## + 胸段后仰（DEF 皮肤链与 FK 控制链同步挺胸，颈水平累计角一致不脱节）
+## + 双肩微耸；呼气自然回落。裙/外套挂在更低的 spine_fk.001 链上不受影响。
+## 与注视（头颈骨在 spine_fk.003/DEF-spine.003 之上，全局旋转写入自动吸收
+## 父骨变化）、眨眼/表情（形态键）互不冲突；动作流激活时由
+## character_controller 停用本调用（motion 每帧绝对写 DEF 脊柱/肩骨）。
+## weight < 1 时从骨骼当前姿势向目标插值——接管动作残留姿势时平滑淡入。
+func set_breath(amount: float, weight := 1.0) -> void:
+	if skeleton == null or not is_instance_valid(skeleton):
+		return
+	amount = clampf(amount, 0.0, 1.0)
+	var w := clampf(weight, 0.0, 1.0)
+	# 1) 胸口上浮：前视角最直观的呼吸起伏
+	for bn in BREATHE_RISE_BONES:
+		_set_bone_rest_offset(bn, _model_up_local(bn) * (breathe_rise_m * amount), w)
+	# 2) 胸段后仰（挺胸）：绕模型 X 轴负角 = 后仰，正角 = 前俯
+	for bn in BREATHE_SPINE_BONES:
+		set_bone_rotation(bn, _model_axis_delta(bn,
+			Vector3(1, 0, 0), -breathe_spine_deg * amount), w)
+	for bn in BREATHE_FK_SPINE_BONES:
+		set_bone_rotation(bn, _model_axis_delta(bn,
+			Vector3(1, 0, 0), -breathe_fk_spine_deg * amount), w)
+	# 3) 双肩微耸
+	for bn in BREATHE_SHOULDER_BONES:
+		set_bone_rotation(bn, _model_axis_delta(bn,
+			Vector3(0, 0, 1), breathe_shoulder_deg * amount * _shrug_sign(bn)), w)
+
+## 把呼吸骨全部复位到 rest（character_controller 本地停用呼吸且无动作时用）。
+func reset_breath() -> void:
+	for bn in BREATHE_SPINE_BONES + BREATHE_FK_SPINE_BONES \
+			+ BREATHE_SHOULDER_BONES + BREATHE_RISE_BONES:
+		reset_bone(bn)
+
+## 动作流接管瞬间复位"呼吸独占骨"：FK 胸段/ORG 肩 motion 不写（残留会让动作
+## 期间身体微歪），旋转位移都归 rest；双链胸基只复位平移——motion 不写骨位移，
+## 但 DEF-spine.002 的旋转 motion 本帧刚写过，reset_bone 会连旋转一起抹掉。
+func reset_breath_exclusive() -> void:
+	for bn in BREATHE_FK_SPINE_BONES + BREATHE_SHOULDER_BONES:
+		reset_bone(bn)
+	for bn in BREATHE_RISE_BONES:
+		var idx := bone_idx(bn)
+		if idx >= 0:
+			skeleton.set_bone_pose_position(idx, skeleton.get_bone_rest(idx).origin)
+
+## 把 bone 的位移设为 rest 位置 + offset（weight 从当前值插值，语义同 set_bone_rotation）。
+func _set_bone_rest_offset(bone_name: String, offset: Vector3, weight: float) -> void:
+	var idx := bone_idx(bone_name)
+	if idx < 0:
+		return
+	var target: Vector3 = skeleton.get_bone_rest(idx).origin + offset
+	if weight >= 1.0:
+		skeleton.set_bone_pose_position(idx, target)
+	else:
+		skeleton.set_bone_pose_position(idx,
+			skeleton.get_bone_pose_position(idx).lerp(target, weight))
+
+## 模型空间 +Y 在 bone 父骨 rest 空间中的方向（骨平移偏移的方向换算）。
+func _model_up_local(bone_name: String) -> Vector3:
+	var idx := bone_idx(bone_name)
+	if idx < 0:
+		return Vector3.UP
+	var p := skeleton.get_bone_parent(idx)
+	if p < 0:
+		return Vector3.UP
+	return (skeleton.get_bone_global_rest(p).basis.inverse() * Vector3.UP).normalized()
+
+## 模型空间绕 axis 转 angle_deg 的旋转，换算成该骨 rest 局部空间的等价旋转
+## （可直接喂 set_bone_rotation）。父骨处于 rest 时精确成立；呼吸这类小角
+## 分布式写入时，链上各骨的旋转近似按角度叠加（正是想要的分段弯）。
+func _model_axis_delta(bone_name: String, axis: Vector3, angle_deg: float) -> Quaternion:
+	var idx := bone_idx(bone_name)
+	if idx < 0 or is_zero_approx(angle_deg):
+		return Quaternion.IDENTITY
+	var q := Quaternion(axis.normalized(), deg_to_rad(angle_deg))
+	var rest_g: Quaternion = _rest_global_rot[idx]
+	return (rest_g.inverse() * q * rest_g).normalized()
+
+## 肩骨上耸符号：rest 位置 x 靠模型 +X 侧的肩绕 +Z 正转抬升，另一侧反号。
+## 用双肩 rest 位置现场推断，与 .L/.R 命名约定、导出镜像解耦（耸反方向很显眼）。
+func _shrug_sign(bone_name: String) -> float:
+	if _shrug_sign_cache.is_empty():
+		var x0_idx := bone_idx(BREATHE_SHOULDER_BONES[0])
+		var x1_idx := bone_idx(BREATHE_SHOULDER_BONES[1])
+		var x0 := skeleton.get_bone_global_rest(x0_idx).origin.x if x0_idx >= 0 else -1.0
+		var x1 := skeleton.get_bone_global_rest(x1_idx).origin.x if x1_idx >= 0 else 1.0
+		var s0 := 1.0 if x0 >= x1 else -1.0
+		_shrug_sign_cache[BREATHE_SHOULDER_BONES[0]] = s0
+		_shrug_sign_cache[BREATHE_SHOULDER_BONES[1]] = -s0
+	return _shrug_sign_cache.get(bone_name, 1.0)
 
 
 # ---------------------------------------------------------------- 手指 ----
