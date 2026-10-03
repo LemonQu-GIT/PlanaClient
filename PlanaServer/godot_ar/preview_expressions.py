@@ -11,11 +11,11 @@ Blender 表情调试脚本：像 Godot/Python 端一样设置表情值
   4. 想恢复默认脸：EXPR = "default" 再跑一次
 
 使用方法（命令行，可顺带渲染一张预览图）：
-  blender -b scene.blend --python preview_expressions.py -- smile 1.0
-  blender -b scene.blend --python preview_expressions.py -- smile 1.0 --render smile.png
+  blender -b scene.blend --python preview_expressions.py -- laugh 1.0
+  blender -b scene.blend --python preview_expressions.py -- laugh 1.0 --render laugh.png
   blender -b scene.blend --python preview_expressions.py -- --list
   blender -b scene.blend --python preview_expressions.py -- --mmd-morphs
-  （EXPR 同时接受表情字典名 smile 和原始形态键名 "なごみ"）
+  （EXPR 同时接受表情字典名 laugh 和原始形态键名 "なごみ"）
 
 重要：形态键只能动顶点
   - glTF morph target 只携带 POSITION/NORMAL/TANGENT，带不了材质变化。
@@ -30,22 +30,21 @@ Blender 表情调试脚本：像 Godot/Python 端一样设置表情值
 import bpy
 import sys
 
-# ===== 与 ai_utils.py 的 expression_dict 保持同步（Blender 里无法 import 那边）=====
+# ===== 与 ai_utils.py 的 expression_dict 保持同步（blink 仅 Godot 端使用，
+# Blender 没有眨眼系统，这里仅为目录对齐）=====
 EXPRESSION_DICT = {
-    "smile": "なごみ",
-    "laugh": "笑い",
-    "surprise": "びっくり",
-    "angry": "expr angry 1",
-    "sad": "はぅ",
-    "shy": "Blush 1",
-    "teary": "expr wet 1",
-    "cry": "tears",
-    "star": "star eyes",
-    "wink": "ウィンク",
-    "speechless": "じと目",
-    "confused": "混乱",
-    "dizzy": "ぐるぐる目",
-    # "default" 不在这里：= 全部归零，见 set_expression
+    "helpless": {"shape": "なごみ", "blink": False},
+    "laugh": {"shape": "笑い", "blink": False},
+    "surprise": {"shape": "びっくり", "blink": True},
+    "angry": {"shape": "expr angry 1", "blink": True},
+    "sad": {"shape": "はぅ", "blink": False},
+    "cry": {"shape": "tears", "blink": True},
+    "star": {"shape": "star eyes", "blink": True},
+    "wink": {"shape": "ウィンク", "blink": False},
+    "speechless": {"shape": "じと目", "blink": True},
+    "confused": {"shape": "混乱", "blink": False},
+    "glasses": {"shape": "Glasses 1", "blink": False},
+    # "default" 不在这里：= 全部形态键归零
 }
 
 
@@ -73,14 +72,16 @@ def set_shape(name, value):
 
 def set_expression(name, value=1.0):
     """AI 行为入口：语义与 ai_main.apply_expression 一致——先把字典内其他键
-    归零再上目标键（表情互不残留）；name=default 恢复默认脸"""
+    归零再上目标键，表情互不残留；name=default 恢复默认脸（blink 字段在
+    Blender 无作用，仅 Godot 端经 set_blink 消费）"""
     if name == "default":
         return reset_expression()
-    shape = EXPRESSION_DICT.get(name)
-    if shape is None:
+    entry = EXPRESSION_DICT.get(name)
+    if entry is None:
         print(f"未知表情 {name!r}，可用: {sorted(EXPRESSION_DICT)} + default")
         return 0
-    for other in sorted(set(EXPRESSION_DICT.values())):
+    shape = entry["shape"]
+    for other in sorted({e["shape"] for e in EXPRESSION_DICT.values()}):
         if other != shape:
             set_shape(other, 0.0)
     return set_shape(shape, value)
@@ -198,7 +199,7 @@ def main():
 
 
 # ===== CONFIG（交互运行时改这里）=====
-EXPR = "smile"   # 表情字典名 / 形态键名 / "default"=恢复默认脸；""=不动作
+EXPR = "laugh"   # 表情字典名 / 形态键名 / "default"=恢复默认脸；""=不动作
 VALUE = 1.0      # 0~1，与 Godot 端同值域
 
 main()

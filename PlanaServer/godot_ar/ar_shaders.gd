@@ -13,6 +13,7 @@ render_mode unshaded, blend_mix, depth_draw_always;
 
 uniform vec4 albedo_color : source_color = vec4(1.0);
 uniform sampler2D albedo_tex : source_color, filter_linear, repeat_disable;
+uniform bool use_texture_alpha = false; // 贴图 alpha 参与混合（源材质声明了透明度才开，见 occlusion_manager.make_material）
 uniform vec4 emission_color : source_color = vec4(0.0);
 uniform float emission_energy = 1.0;
 uniform bool use_emission = false;
@@ -98,7 +99,8 @@ void fragment() {
 			}
 		}
 	}
-	vec3 base = albedo_color.rgb * texture(albedo_tex, UV).rgb;
+	vec4 tex_color = texture(albedo_tex, UV);
+	vec3 base = albedo_color.rgb * tex_color.rgb;
 	vec3 lit = base * ambient_tint;
 	if (env_light_count > 0) {
 		vec3 wnormal = normalize((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).xyz);
@@ -121,7 +123,11 @@ void fragment() {
 		lit += emission_color.rgb * emission_energy;
 	}
 	ALBEDO = lit * brightness * albedo_boost;
-	ALPHA = 1.0 - occ; // 羽化带内的真透明度；occ=0 时恒为 1，观感与不透明一致
+	// 贴图 alpha：腮红/怒纹等表情叠层的纹理带透明背景（源材质 transparency!=0），
+	// 乘进 ALPHA 才不会糊成不透明色块；不透明材质开关关闭恒为 1，避免 UV 岛
+	// 边缘线性滤波采到透明 padding 出现细缝。albedo_color.a 保留源材质透明度语义。
+	float tex_alpha = use_texture_alpha ? tex_color.a : 1.0;
+	ALPHA = (1.0 - occ) * tex_alpha * albedo_color.a; // occ=0 且不透明材质时恒为 1
 }
 """
 

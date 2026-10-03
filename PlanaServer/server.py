@@ -89,4 +89,11 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        import ai_utils
+        ai_utils.log("relay server exit", "EVENT")
+    except:
+        import traceback
+        traceback.print_exc()
