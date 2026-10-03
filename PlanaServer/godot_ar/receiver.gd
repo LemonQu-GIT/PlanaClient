@@ -419,7 +419,13 @@ func _on_sensor_frame(metadata: Dictionary, image_bytes: PackedByteArray, depth_
 		var image := Image.new()
 		if image.load_jpg_from_buffer(image_bytes) == OK:
 			latest_image = image
-			camera_texture.set_image(image)
+			# 相机帧尺寸恒定：尺寸/格式没变走 update() 复用 GPU 存储，
+			# set_image 每帧重新分配纹理，30fps 下是不小的驱动开销
+			if camera_texture.get_width() == image.get_width() and camera_texture.get_height() == image.get_height() \
+					and camera_texture.get_format() == image.get_format():
+				camera_texture.update(image)
+			else:
+				camera_texture.set_image(image)
 		else:
 			last_error = "JPEG decode failed"
 	var depth_meta: Variant = metadata.get("depth")
@@ -780,10 +786,13 @@ func _update_hud() -> void:
 		state = "Connecting"
 	elif not sensor_client.connected:
 		state = "Disconnected"
-	# 手机端下发了回传码率目标时，附带当前 JPEG 质量与实测码率（码率闭环是否工作）
+	# 手机端下发了回传码率目标时，附带当前 JPEG 质量与实测码率（码率闭环是否工作）；
+	# 出栈积压（KB）持续增长说明 WiFi 下行跟不上码率，回传在丢帧
 	var extra := ""
 	if frame_publisher.target_frame_bytes > 0:
 		extra = "  |  Q %.2f  %.1f Mbps" % [frame_publisher.jpeg_quality, frame_publisher.measured_mbps]
+	if sensor_client.connected:
+		extra += "  |  Buf %dKB" % (frame_publisher.socket.get_current_outbound_buffered_amount() / 1024)
 	status_label.text = "%s  |  %d FPS  |  Hands %d  |  FOV %.0f°%s" % [state, roundi(fps), hand_client.hand_count, virtual_camera.fov, extra]
 	status_label.add_theme_color_override("font_color", Color("#8ef0c7") if sensor_client.connected else Color("#ff7a7a"))
 

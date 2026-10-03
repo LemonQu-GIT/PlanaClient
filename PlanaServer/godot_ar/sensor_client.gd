@@ -35,8 +35,16 @@ func poll(delta: float) -> void:
 	if state == WebSocketPeer.STATE_OPEN:
 		connected = true
 		_reconnect_timer = 0.0
-		while socket.get_available_packet_count() > 0:
-			_consume_packet(socket.get_packet())
+		# 手机 30fps 发送、渲染只有 ~5fps 时，包会积压：逐帧解码把单次 _process
+		# 的开销放大 N 倍（恶性循环掉帧），且 64MB 入栈缓冲能把延迟攒到数秒。
+		# 只解最后一包：积压的中间二进制传感器帧直接丢弃，延迟封顶在 1-2 帧；
+		# 文本包（触摸/串流设置）数量少且不可丢，始终处理。
+		var pending := socket.get_available_packet_count()
+		for i in pending:
+			var packet := socket.get_packet()
+			if i < pending - 1 and packet.size() > 0 and packet[0] != 0x7B:
+				continue
+			_consume_packet(packet)
 	elif state == WebSocketPeer.STATE_CONNECTING or state == WebSocketPeer.STATE_CLOSING:
 		pass
 	else:
