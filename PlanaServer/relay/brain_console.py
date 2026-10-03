@@ -43,6 +43,11 @@ _DIM = "\x1b[90m"        # 思维链
 
 _MARK_COLOR = {"✓": _GREEN, "→": _RED, "!": _YELLOW, "✗": _RED}
 
+# 超长段落（流式 THINK/REPLY）重排时只取尾部：_wrap 是逐字符 O(n)，流式期间
+# 每次重排都对全量文本跑一遍会随段落增长变成 O(n²)。截尾后行数必然超出内容区
+# （2048 字 > 内容区可容纳的字符数），被截掉的头部反正会被裁掉，显示无差别。
+_PARA_TAIL_CHARS = 2048
+
 
 def short(text, limit: int = 64) -> str:
     """单行摘要：折叠空白并截断（阶段行用）。"""
@@ -201,7 +206,10 @@ class BrainConsole:
             elif kind == "para":
                 color = _MARK_COLOR.get(e["mark"], _WHITE)
                 content.append(f"{color}{e['mark']} {_CYAN}{e['tag']}{_RESET}")
-                for chunk in _wrap(e["text"], inner - 4):
+                text = e["text"]
+                if len(text) > _PARA_TAIL_CHARS:
+                    text = text[-_PARA_TAIL_CHARS:]
+                for chunk in _wrap(text, inner - 4):
                     content.append(
                         f"{e.get('style', _WHITE)}    {chunk}{_RESET}")
             elif kind == "raw":
@@ -296,7 +304,10 @@ class BrainConsole:
         async def spin() -> None:
             while True:
                 await asyncio.sleep(0.12)
-                self._render()   # 耗时/转圈字符在渲染时重算
+                # 渲染持锁：与工作线程的增量追加、log() 输出互斥（与模块头
+                # "共用 console_lock 串行化"的约定一致），锁内只有轻渲染
+                with console_lock:
+                    self._render()   # 耗时/转圈字符在渲染时重算
 
         task = asyncio.create_task(spin())
         printer = _StreamPrinter(self) if stream else None
@@ -333,19 +344,24 @@ class _StreamPrinter:
             return
         if not text:
             return
+        # 只攒文本，绝不在这里渲染。本回调跑在 LLM 的工作线程里，若每个 delta
+        # 全量重画终端（O(段落长度) 逐字符重排 + Windows 控制台慢 flush），
+        # 控制台写队列会被灌满：事件循环上 spin()/log() 的控制台写跟着排队
+        # 阻塞，而循环线程一阻塞整个转发循环（传感器/回传帧）就冻结——表现
+        # 为 AI 每次决策期间串流延迟飙升。增量由 spin() 以 ~8fps 统一重画。
         with console_lock:
             if not self._brain._tty:
                 return
             if kind != self._kind or self._entry is None:
                 self._kind = kind
+                # 建段的那条增量本身就是段首文本，直接带上（否则每段开头丢一字）
                 self._entry = {"kind": "para", "mark": "→",
                                "tag": "THINK" if kind == "reasoning" else "REPLY",
-                               "text": "",
+                               "text": str(text),
                                "style": _DIM if kind == "reasoning" else _WHITE}
                 self._brain._entries.append(self._entry)
             else:
                 self._entry["text"] += text
-            self._brain._render()
 
     def close(self) -> None:
         self._kind, self._entry = None, None

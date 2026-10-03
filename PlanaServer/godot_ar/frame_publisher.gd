@@ -23,6 +23,10 @@ const RETURN_MAX_LONG_SIDE_LIMIT := 4096
 const BITRATE_LOOP_INTERVAL := 1.0
 const QUALITY_MIN := 0.25
 const QUALITY_MAX := 0.95
+# 出栈积压上限（按最近一帧体积的 2 倍浮动，最小 256KB≈2 帧）：WiFi 下行跟不上
+# 编码码率时，8MB 出栈缓冲会把延迟攒到数秒。超过就跳过抓帧（丢帧代替排队），
+# 回传延迟封顶在 1-2 帧。
+const BACKLOG_SKIP_BYTES_MIN := 256 * 1024
 
 var socket := WebSocketPeer.new()
 var connected := false
@@ -41,6 +45,14 @@ var _last_capture_ms := 0
 var _bitrate_timer := 0.0
 var _bytes_in_window := 0
 var _frames_in_window := 0
+var _last_jpeg_bytes := 0
+
+# JPEG 编码单飞任务：主线程只做 GPU 读回（get_image 必须主线程）和发送
+#（WebSocketPeer 非线程安全），裁剪/缩放/编码在 WorkerThreadPool 线程跑，
+# 与下一帧渲染重叠。上一张没编完就不抓新帧，天然自节流。
+var _encode_task_id := -1
+var _encode_mutex := Mutex.new()
+var _encode_result := PackedByteArray()
 
 
 func setup(owner_node: Node) -> void:
@@ -59,6 +71,7 @@ func connect_socket() -> void:
 
 
 func poll(delta: float) -> void:
+	_collect_encoded_frame()
 	socket.poll()
 	var state := socket.get_ready_state()
 	if state == WebSocketPeer.STATE_OPEN:
@@ -119,38 +132,68 @@ func _update_bitrate_loop(delta: float) -> void:
 	_frames_in_window = 0
 
 
-# 在每帧渲染结束后抓取整个窗口内容（含相机背景、模型、手部覆盖与标签），编码为 JPEG 回传。
+# 在每帧渲染结束后抓取整个窗口内容（含相机背景、模型、手部覆盖与标签），
+# GPU 读回后交编码线程，编码完成由 poll() 在主线程发送。
 func capture_and_send() -> void:
 	if not connected or _owner == null:
 		return
 	var now := Time.get_ticks_msec()
 	if now - _last_capture_ms < capture_ms:
 		return
+	if _encode_task_id != -1:
+		return   # 上一张还在编码：单飞不排队，跳过本帧
+	# 出栈积压（WiFi 跟不上码率）时丢帧而不是继续排队，避免延迟无限增长
+	if socket.get_current_outbound_buffered_amount() > maxi(_last_jpeg_bytes * 2, BACKLOG_SKIP_BYTES_MIN):
+		return
 	_last_capture_ms = now
 	var img := _owner.get_viewport().get_texture().get_image()
 	if img == null or img.is_empty():
 		return
-	img = _clamp_image(img)
-	var jpeg := img.save_jpg_to_buffer(jpeg_quality)
-	if jpeg.size() > 0:
-		socket.put_packet(jpeg)
-		if target_frame_bytes > 0:
-			_bytes_in_window += jpeg.size()
-			_frames_in_window += 1
+	# get_window/content_scale 只能主线程访问，编码线程要用的窗口参数在这里取好
+	var base: Vector2 = _owner.get_window().content_scale_size
+	if base.x <= 0.0 or base.y <= 0.0:
+		base = Vector2(720.0, 1280.0)
+	var keep_aspect := _owner.get_window().content_scale_aspect == Window.CONTENT_SCALE_ASPECT_KEEP
+	_encode_task_id = WorkerThreadPool.add_task(_encode_frame.bind(img, base, keep_aspect))
+
+
+# 编码线程体：只用参数和成员标量，不碰 _owner/场景树。
+func _encode_frame(img: Image, base: Vector2, keep_aspect: bool) -> void:
+	var clamped := _clamp_image(img, base, keep_aspect)
+	var jpeg := clamped.save_jpg_to_buffer(jpeg_quality)
+	_encode_mutex.lock()
+	_encode_result = jpeg
+	_encode_mutex.unlock()
+
+
+# 主线程收取编码成果并发送（WebSocketPeer 只能在主线程操作）。
+func _collect_encoded_frame() -> void:
+	if _encode_task_id == -1 or not WorkerThreadPool.is_task_completed(_encode_task_id):
+		return
+	WorkerThreadPool.wait_for_task_completion(_encode_task_id)
+	_encode_task_id = -1
+	_encode_mutex.lock()
+	var jpeg := _encode_result
+	_encode_result = PackedByteArray()
+	_encode_mutex.unlock()
+	if jpeg.size() <= 0 or not connected:
+		return
+	socket.put_packet(jpeg)
+	_last_jpeg_bytes = jpeg.size()
+	if target_frame_bytes > 0:
+		_bytes_in_window += jpeg.size()
+		_frames_in_window += 1
 
 
 # 把回传帧限制在固定码率预算内：先裁掉 canvas_items + aspect=keep 产生的信箱黑边，
 # 再把长边压回 max_long_side。保证回传码率与窗口大小解耦，
 # 默认 720x1280 窗口时本函数为纯透传（无裁剪、无缩放、无行为变化）。
-func _clamp_image(img: Image) -> Image:
+# base/keep_aspect 由主线程抓帧时取好传入：编码线程不得访问 _owner/窗口。
+func _clamp_image(img: Image, base: Vector2, keep_aspect: bool) -> Image:
 	var win := img.get_size()
 	if win.x <= 0.0 or win.y <= 0.0:
 		return img
-	# 内容基准尺寸（project.godot 的 viewport 720x1280）；取不到时退回常量
-	var base: Vector2 = _owner.get_window().content_scale_size
-	if base.x <= 0.0 or base.y <= 0.0:
-		base = Vector2(720.0, 1280.0)
-	if _owner.get_window().content_scale_aspect == Window.CONTENT_SCALE_ASPECT_KEEP:
+	if keep_aspect:
 		var scale := minf(win.x / base.x, win.y / base.y)
 		if scale > 0.0:
 			var cw := int(base.x * scale)
