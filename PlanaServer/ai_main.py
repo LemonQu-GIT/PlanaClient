@@ -217,9 +217,11 @@ async def apply_expression(name: str, value: float = 1.0) -> bool:
 
     与口型驱动同一通路（control_channel.set_expression，带渐变时长）。
     每次设置先把目录内其他表情键渐变归零再上目标键（表情互不残留），
-    "default" 恢复默认脸（全部归零）。口型 あ、眨眼 まばたき 由系统自驱动
-    不进目录；摸头期间 笑い 的临时占用由 character_controller 按远程
-    基准值自动恢复。返回是否命中已知表情名。
+    "default" 恢复默认脸（全部归零）。目录的 blink 字段经 set_blink 命令
+    同步给 Godot：闭眼类表情（blink=False）暂停随机眨眼，避免跟表情打架；
+    不随 set_expression 携带是因为口型驱动的高频 あ 命令会把它冲掉。
+    口型 あ、眨眼 まばたき 仍由系统自驱动；摸头期间 笑い 的临时占用由
+    character_controller 按远程基准值自动恢复。返回是否命中已知表情名。
     """
     name = str(name)
     entry = ai_utils.expression_dict.get(name)
@@ -234,13 +236,16 @@ async def apply_expression(name: str, value: float = 1.0) -> bool:
         for e in ai_utils.expression_dict.values():
             if "shape" in e:
                 await control_channel.set_expression(e["shape"], 0.0, EXPR_FADE_SEC)
-        return True
-    shape = entry["shape"]
-    for e in ai_utils.expression_dict.values():   # 旧表情先归零，避免多键残留叠加
-        other = e.get("shape")
-        if other and other != shape:
-            await control_channel.set_expression(other, 0.0, EXPR_FADE_SEC)
-    await control_channel.set_expression(shape, value, EXPR_FADE_SEC)
+    else:
+        shape = entry["shape"]
+        for e in ai_utils.expression_dict.values():   # 旧表情先归零，避免多键残留叠加
+            other = e.get("shape")
+            if other and other != shape:
+                await control_channel.set_expression(other, 0.0, EXPR_FADE_SEC)
+        await control_channel.set_expression(shape, value, EXPR_FADE_SEC)
+    # 眨眼策略跟表情走（default 恢复眨眼），独立命令、不参与渐变
+    await control_channel.send_command(
+        {"type": "set_blink", "enabled": bool(entry.get("blink", True))})
     return True
 
 

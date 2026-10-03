@@ -81,6 +81,11 @@ func make_material(src: StandardMaterial3D, force_double_sided := false) -> Shad
 	mat.shader = _shader_double if double_sided else _shader_back
 	mat.set_shader_parameter("albedo_color", src.albedo_color)
 	mat.set_shader_parameter("albedo_tex", src.albedo_texture if src.albedo_texture != null else _white_texture)
+	# 表情叠层（腮红/怒纹/泪等）的贴图带透明背景、源材质声明了透明度
+	#（glTF alphaMode），要让贴图 alpha 进 ALPHA；不透明材质关掉，避免 UV 岛
+	# 边缘线性滤波采到透明 padding 出现细缝
+	mat.set_shader_parameter("use_texture_alpha",
+		src.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED)
 	mat.set_shader_parameter("use_emission", src.emission_enabled)
 	mat.set_shader_parameter("emission_color", src.emission)
 	mat.set_shader_parameter("emission_energy", src.emission_energy_multiplier)

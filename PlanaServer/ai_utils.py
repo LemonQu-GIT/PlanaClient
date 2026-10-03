@@ -368,22 +368,20 @@ _REPLY_LANG_NAME = {"zh": "简体中文", "ja": "日语"}.get(
 # "default" 恢复默认脸（目录内全部键归零）。口型 あ、眨眼 まばたき 由系统自驱动，
 # 不进目录。新增表情在这里加一行，提示词（下方逐行生成）与 ai_main 执行端自动同步。
 expression_dict = {
-    "smile": {"shape": "なごみ", "desc": "微笑，眉眼柔和，安静的开心"},
-    "laugh": {"shape": "笑い", "desc": "开心笑（眼睛眯起+嘴张开）；摸头互动时系统也会临时用这个表情"},
-    "surprise": {"shape": "びっくり", "desc": "吃惊，眼睛睁大"},
-    "angry": {"shape": "expr angry 1", "desc": "生气（怒眉皱起）"},
-    "sad": {"shape": "はぅ", "desc": "委屈，嘴角下撇，可怜巴巴"},
-    "shy": {"shape": "Blush 1", "desc": "害羞脸红"},
-    "cry": {"shape": "tears", "desc": "流泪（大颗泪珠）"},
-    "star": {"shape": "star eyes", "desc": "星星眼（兴奋、期待）"},
-    "wink": {"shape": "ウィンク", "desc": "俏皮地单眨左眼"},
-    "speechless": {"shape": "じと目", "desc": "半睁眼，无语/嫌弃/不悦"},
-    "confused": {"shape": "混乱", "desc": "混乱（视线错乱，被绕晕）"},
-    "dizzy": {"shape": "ぐるぐる目", "desc": "晕圈眼（头晕眼花）"},
-    "default": {"desc": "恢复默认表情（清除当前表情）"},
+    "helpless": {"shape": "なごみ", "desc": "眼睛变成一条线", "blink": False},
+    "laugh": {"shape": "笑い", "desc": "开心笑（眼睛眯起+嘴张开）；摸头互动时系统也会临时用这个表情", "blink": False},
+    "surprise": {"shape": "びっくり", "desc": "吃惊，眼睛睁大", "blink": True},
+    "angry": {"shape": "expr angry 1", "desc": "生气", "blink": True},
+    "sad": {"shape": "はぅ", "desc": "委屈，> <状眼", "blink": False},
+    "cry": {"shape": "tears", "desc": "流泪（有泪珠）", "blink": True},
+    "star": {"shape": "star eyes", "desc": "星星眼（兴奋、期待）", "blink": True},
+    "wink": {"shape": "ウィンク", "desc": "俏皮地单眨左眼", "blink": False},
+    "speechless": {"shape": "じと目", "desc": "半睁眼，无语/嫌弃/不悦", "blink": True},
+    "confused": {"shape": "混乱", "desc": "混乱（视线错乱，被绕晕）", "blink": False},
+    "glasses": {"shape": "Glasses 1", "desc": "酷，戴墨镜", "blink": False},
+    "default": {"desc": "恢复默认表情（清除当前表情）", "blink": True},
 }
 
-# 给大脑看的表情清单（control_sys_prompt 里逐行列出）
 _expression_prompt_lines = "\n  ".join(
     f"- {name}: {entry['desc']}" for name, entry in expression_dict.items())
 

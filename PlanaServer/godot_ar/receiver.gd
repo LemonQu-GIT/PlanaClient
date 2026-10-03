@@ -708,10 +708,61 @@ func _on_control_command(message: Dictionary) -> void:
 				if motion_client != null:
 					motion_client.set_head_look(
 						character_controller.eyesight_mode != "idle")
+		"set_blink":
+			# AI 表情级眨眼开关（ai_main.apply_expression，按 expression_dict 的
+			# blink 字段下发）：闭眼类表情（笑い/> <眼/墨镜等）暂停随机眨眼，
+			# default 等恢复。与摸头的眨眼屏蔽共用复位逻辑（眨到一半立即睁眼）。
+			if character_controller != null:
+				character_controller.blink_expression_enabled = bool(message.get("enabled", true))
+		"list_shapes":
+			# 调试（send_expression.py --list）：收集模型实际加载的形态键
+			#（跨网格去重 + 命中网格数），附 expression_catalog.gd 的目录信息
+			#（max_delta/note，目录没有的键标记 -1），经 /control 回给请求方打印。
+			# 用于核对哪些表情键是空壳（原材质系表情，glb 里无效果）。
+			if model_stage != null and model_stage.skeleton != null:
+				var shape_root: Node = model_stage.skeleton.owner
+				if shape_root == null:
+					shape_root = model_stage.skeleton
+				control_client.send_message({
+					"type": "shapes_list",
+					"shapes": _collect_shape_info(shape_root),
+				})
+		"screenshot":
+			# 调试（send_expression.py --snap 路径）：当前视口存 PNG（存 Godot 本机）。
+			# 与手机端看到的 AR 合成画面同源（同一主视口）。
+			var snap_path := str(message.get("path", "user://debug_snap.png"))
+			var snap_img := get_viewport().get_texture().get_image()
+			var snap_err := snap_img.save_png(snap_path)
+			print("receiver: screenshot -> %s (err=%d)" % [snap_path, snap_err])
 		"control_presence":
 			pass   # 中继广播的 /control 在线数量（ardy 动作服务用来判断 Godot 是否在线），无需处理
 		_:
 			print("receiver: 未知控制命令 type=%s" % str(message.get("type", "")))
+
+
+## 收集 root 树内全部形态键（跨网格去重）：[{name, hits, max_delta, note}]。
+## max_delta/note 取自 expression_catalog.gd；模型上有但目录没有的键 max_delta=-1
+## （note=目录外键）。调试用（list_shapes 命令）；静态便于 headless 白盒测试。
+static func _collect_shape_info(root: Node) -> Array:
+	var counts := {}
+	for node in root.find_children("*", "MeshInstance3D", true, false):
+		var mi := node as MeshInstance3D
+		var array_mesh := mi.mesh as ArrayMesh
+		if array_mesh == null:
+			continue   # glb 导入的网格都是 ArrayMesh；其余类型没有形态键名单可查
+		for i in array_mesh.get_blend_shape_count():
+			var key: String = array_mesh.get_blend_shape_name(i)
+			counts[key] = int(counts.get(key, 0)) + 1
+	var out: Array = []
+	for key in counts:
+		var info := ExpressionCatalog.get_info(key)
+		out.append({
+			"name": key,
+			"hits": int(counts[key]),
+			"max_delta": float(info.get("max_delta", -1.0)),
+			"note": "（目录外键）" if info.is_empty() else str(info.get("note", "")),
+		})
+	return out
 
 
 func _update_editor_camera() -> void:

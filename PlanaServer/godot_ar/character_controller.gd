@@ -50,6 +50,8 @@ var max_eye_angle_deg := 30.0               # 眼球相对头部朝向的最大�
 
 # ---- 随机眨眼 ----
 var blink_enabled := true
+var blink_expression_enabled := true        # 当前表情是否允许眨眼（ai_main 按
+                                            # expression_dict 的 blink 经 set_blink 下发）
 var blink_interval_min := 2.0               # 两次眨眼的最小间隔（秒）
 var blink_interval_max := 5.0               # 两次眨眼的最大间隔（秒）
 var blink_duration := 0.22                  # 一次眨眼的总时长（秒）
@@ -317,11 +319,12 @@ func _bone_world_pos(idx: int) -> Vector3:
 
 ## 随机眨眼：sin 曲线驱动一次“闭→睁”，间隔随机。
 ## 优先形态键（まばたき），模型没有该键时回退骨骼摆动。
-## 摸头表情（笑い）眯眼期间暂停眨眼；若眨到一半被摸头打断，立即复位睁眼。
+## 摸头表情（笑い）眯眼期间或当前表情自带闭眼（blink=false，set_blink 下发）
+## 时暂停眨眼；若眨到一半被屏蔽，立即复位睁眼（眼睛冻在半闭很怪）。
 func _process_blink(delta: float) -> void:
 	if not blink_enabled:
 		return
-	if _pet_strength > pet_blink_block_strength:
+	if _pet_strength > pet_blink_block_strength or not blink_expression_enabled:
 		if _blink_phase >= 0.0:
 			_blink_phase = -1.0
 			_blink_t = 0.0
