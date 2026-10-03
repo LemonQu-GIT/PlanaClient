@@ -34,6 +34,7 @@ import random
 import time
 import traceback
 from datetime import datetime
+from pathlib import Path
 
 from openai.types.chat import ChatCompletionMessageParam
 
@@ -81,8 +82,15 @@ MOTION_REPERTOIRE = [
 MOTION_SWITCH_SEC_MIN = 18.0   # 每个动作的持续范围（秒），随机取值制造不规律感
 MOTION_SWITCH_SEC_MAX = 30.0
 
+# Godot 接入 /control 后自动循环播放的动捕 npz（mocap_recorder.py 产出，
+# 放 motions/ 下；*_fixed.npz 是 --repair 修过解算跳变帧的版本）。
+# 设为 None/"" 关闭"接入即播放"；resume_live_motion() 可退出。
+GODOT_CONNECT_NPZ = "mocap_20261003_205947.npz"
+GODOT_CONNECT_DELAY_SEC = 1.0  # 等 Godot 场景/模型加载完再发播放命令
+
 _speak_lock = asyncio.Lock()   # 防止上一段还没说完下一轮又叠加推流
 _motion_task = None            # 动作编排任务引用（防 GC）
+_npz_connect_task = None       # "Godot 接入即播放 npz"看门任务引用（防 GC）
 _npz_playing = False           # Godot 正在循环播放离线动作 npz（编排/说话不切动作）
 
 # 控制台状态机 UI（Chain of Brain：转圈状态行/阶段行/LLM 流式回显，只上控制台
@@ -171,14 +179,15 @@ async def _speak_text(text: str) -> bool:
 async def play_motion_npz(path: str) -> None:
     """让 Godot 循环播放离线动作 npz（如跳舞），并暂停 ardy 实时生成。
 
-    npz 先用 generate_motion_offline.py 离线产出；播放期间动作编排与说话
-    都不切 prompt，且自动暂停头部看向相机（大幅舞蹈下注视会扭脖子穿模）。
-    配 resume_live_motion() 恢复实时动作流。
+    npz 先用 generate_motion_offline.py / mocap_recorder.py 离线产出；播放期间
+    动作编排与说话都不切 prompt。头部不进重定向：receiver 收到 play_npz 会把
+    头颈交给注视机制，注视目标由 npz 的头部朝向换算（转头用 look_at 那套
+    yaw/pitch + 写死限位，npz 头链重定向实测错位），所以这里不能再
+    pause_head_look——那会停写头颈、注视失效。配 resume_live_motion() 恢复。
     """
     global _npz_playing
     _npz_playing = True
     await ardy_motion.stop()   # 暂停实时生成（服务没开也不影响 Godot 播 npz）
-    await pause_head_look()
     sent = await control_channel.send_command({"type": "play_npz", "path": path})
     ai_utils.log(f"ai_main: play npz {path} (delivered={sent})", "INFO")
 
@@ -191,6 +200,31 @@ async def resume_live_motion() -> None:
     await resume_head_look()
     ardy_motion.start()
     ai_utils.log("ai_main: resumed live motion", "INFO")
+
+
+async def _play_npz_on_godot_connect() -> None:
+    """看门 Godot 的 /control 接入：一连上（首次或断线重连）就循环播放
+    GODOT_CONNECT_NPZ 指定的动捕 npz。
+
+    重连也重放（Godot 重启后动作从头循环）；期间 _npz_playing 置位，
+    动作编排与大脑 motion 行为自动让位。发 0.5s 轮询足够，不值得动 relay。
+    """
+    if not GODOT_CONNECT_NPZ:
+        return
+    path = (Path(__file__).resolve().parent /
+            "motions" / GODOT_CONNECT_NPZ).as_posix()
+    if not Path(path).exists():
+        ai_utils.log(f"ai_main: 接入即播放的 npz 不存在: {path}", "ERROR")
+        return
+    was_connected = False
+    while True:
+        connected = bool(control_channel.CONTROL_CLIENTS)
+        if connected and not was_connected:
+            await asyncio.sleep(GODOT_CONNECT_DELAY_SEC)
+            if control_channel.CONTROL_CLIENTS:   # 延迟里断开就不播了
+                await play_motion_npz(path)
+        was_connected = connected
+        await asyncio.sleep(0.5)
 
 
 async def set_head_look(enabled: bool) -> None:
@@ -680,9 +714,11 @@ async def ai_brain_loop() -> None:
 
 async def ai_main() -> None:
     """AI 主循环入口（大脑决策 + 语音 + 口型 + 动作编排）。"""
-    global _motion_task
-    ardy_motion.start()   # 转发给 ardy_api_server.py（独立进程）；Godot 接入 /control 后自动推帧
+    global _motion_task, _npz_connect_task
+    # ardy_motion.start()   # 转发给 ardy_api_server.py（独立进程）；Godot 接入 /control 后自动推帧
     if config["ardy"].get("motion_choreography", True):
         _motion_task = asyncio.get_running_loop().create_task(_motion_choreography())
-    apply_expression("angry")
+    if GODOT_CONNECT_NPZ:
+        _npz_connect_task = asyncio.get_running_loop().create_task(
+            _play_npz_on_godot_connect())
     await ai_brain_loop()
