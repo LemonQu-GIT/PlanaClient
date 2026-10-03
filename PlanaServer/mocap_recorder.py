@@ -16,7 +16,10 @@ Godot 端 ardy_motion_client.gd::load_npz_loop 可直接循环播放：
 3D 估计策略：MediaPipe 的 world_landmarks（髋部原点、米）形状好但无绝对位置，
 LiDAR 深度能给出绝对位置但关节处常有空洞。每帧把 world landmarks 经
 Umeyama 相似变换（旋转+缩放+平移）对齐到"深度反投影出的高置信度关节点"上；
-镜像候选一并尝试（MediaPipe 世界系手性未知，让数据自己选，稳定后锁定）。
+镜像（手性）候选一并尝试——它是 MediaPipe 模型的固定性质，首次自动判定后
+写入 mocap_calibration.json 持久化，此后不再重判（按 C 强制重判），避免运行中
+镜像翻转又恢复的抖动。拟合带外点剔除/缩放钳制/EMA 平滑，锚点不足时退化为
+仅平移拟合。
 
 conda pro 环境运行：python mocap_recorder.py
 依赖：websockets numpy opencv-python mediapipe(>=1.0 tasks API)
@@ -61,6 +64,7 @@ OUT_DIR = Path(__file__).resolve().parent / "motions"
 
 DRAIN_TIMEOUT = 0.005      # 丢积压帧的探测窗口（秒）
 VIS_MIN = 0.5              # 关键点可见性门槛
+_HEAD_REL_NECK_LIMIT = np.radians(60.0)   # 头相对颈的总角限位（MediaPipe 耳/鼻翻车兜底）
 
 # cskel27 骨序（ardy/skeleton/definitions.py::CoreSkeleton27），
 # npz 的 global_rot_mats/posed_joints 轴 1 必须严格按此顺序。
@@ -123,8 +127,10 @@ MP = dict(nose=0, l_ear=7, r_ear=8, l_sho=11, r_sho=12, l_elb=13, r_elb=14,
           l_thumb=21, r_thumb=22, l_hip=23, r_hip=24, l_knee=25, r_knee=26,
           l_ank=27, r_ank=28, l_heel=29, r_heel=30, l_toe=31, r_toe=32)
 
-# 参与深度标定的关键点（躯干+四肢主关节，避开脚趾等深度噪声大的部位）
-CALIB_LANDMARKS = [0, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28]
+# 参与深度标定的关键点。手腕必须排除：手持物体（平板/手机/道具）时该处深度
+# 采到的是物体表面，比真实手腕靠前 20cm+，会把整个相似变换拖歪（实测脊柱倾斜）。
+# 躯干+腿为主，肘部保留（四肢出画时补充展开度，偶发污染由截断拟合兜底）。
+CALIB_LANDMARKS = [0, 7, 8, 11, 12, 13, 14, 23, 24, 25, 26, 27, 28]
 
 
 # ---------------------------------------------------------------------------
@@ -262,6 +268,22 @@ def quat_to_mat(q: np.ndarray) -> np.ndarray:
         [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
         [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
     ])
+
+
+def quat_slerp(qa: np.ndarray, qb: np.ndarray, t: float) -> np.ndarray:
+    """四元数球面插值（[x,y,z,w]）。"""
+    qa = np.asarray(qa, float)
+    qb = np.asarray(qb, float)
+    d = float(np.clip(np.dot(qa, qb), -1.0, 1.0))
+    if d < 0:
+        qb, d = -qb, -d
+    if d > 0.9995:
+        q = qa + t * (qb - qa)
+        return q / (np.linalg.norm(q) + 1e-12)
+    theta = np.arccos(d)
+    q = np.sin((1 - t) * theta) / np.sin(theta) * qa \
+        + np.sin(t * theta) / np.sin(theta) * qb
+    return q / (np.linalg.norm(q) + 1e-12)
 
 
 def fk_from_global(root_pos: np.ndarray, glob: np.ndarray) -> np.ndarray:
@@ -550,10 +572,17 @@ def solve_global_rotations(targets: dict, tvis: dict) -> np.ndarray:
                 pairs.append(((1.0, 0, 0), lat, 0.5 * tvis.get(child, 0.5)))
         glob[BONE_INDEX[j]] = wahba(pairs, glob[PARENT_IDX[BONE_INDEX[j]]])
 
-    # 胸：颈 + 两锁骨
+    # 胸：颈 + 两锁骨。肩点权重压到 0.5——MediaPipe 肩点随手臂抬升移动
+    # （举平板/举手时肩点被带得远离 rest 方向），权重高会把胸解算带翻
     glob[BONE_INDEX["Spine3"]] = wahba(
-        [pair("Spine3", "Neck"), pair("Spine3", "RightShoulder"),
-         pair("Spine3", "LeftShoulder")], glob[BONE_INDEX["Spine2"]])
+        [pair("Spine3", "Neck"),
+         (REST_BONE[BONE_INDEX["RightShoulder"]],
+          _dir(T.get("Spine3"), T.get("RightShoulder")),
+          0.5 * tvis.get("RightShoulder", 0.0)),
+         (REST_BONE[BONE_INDEX["LeftShoulder"]],
+          _dir(T.get("Spine3"), T.get("LeftShoulder")),
+          0.5 * tvis.get("LeftShoulder", 0.0))],
+        glob[BONE_INDEX["Spine2"]])
 
     # 颈：头方向 + 肩线侧向
     primary = _dir(T.get("Neck"), T.get("Head"))
@@ -564,10 +593,13 @@ def solve_global_rotations(targets: dict, tvis: dict) -> np.ndarray:
             neck_pairs.append(((1.0, 0, 0), lat, 0.5 * tvis.get("Head", 0.5)))
     glob[BONE_INDEX["Neck"]] = wahba(neck_pairs, glob[BONE_INDEX["Spine3"]])
 
-    # 头：耳线定侧向、鼻尖定前向
+    # 头：耳线定侧向、鼻尖定前向。双耳可见度都要够（单耳/低置信时 MediaPipe
+    # 的耳朵估计经常翻车，产生大角度歪头），不够就退化为跟随颈部
     head_pairs = []
     le, re, nose = T.get("_l_ear"), T.get("_r_ear"), T.get("Head")
     ok_ears = (le is not None and re is not None
+               and tvis.get("_l_ear", 0.0) >= 0.55
+               and tvis.get("_r_ear", 0.0) >= 0.55
                and np.all(np.isfinite(le)) and np.all(np.isfinite(re)))
     if ok_ears:
         head_pairs.append(((1.0, 0, 0), _unit(le - re), tvis.get("_l_ear", 0.0)))
@@ -576,6 +608,15 @@ def solve_global_rotations(targets: dict, tvis: dict) -> np.ndarray:
             if fwd is not None:
                 head_pairs.append(((0.0, 0, 1.0), fwd, tvis.get("Head", 0.0)))
     glob[BONE_INDEX["Head"]] = wahba(head_pairs, glob[BONE_INDEX["Neck"]])
+    # 头相对颈的总角限位：耳/鼻线索偶发翻车时兜底，超限部分向"与颈同向"收缩。
+    # Godot 端限位是相对胸 75° 总角（含颈的份额），这里 60° 提前兜住
+    i_neck, i_head = BONE_INDEX["Neck"], BONE_INDEX["Head"]
+    rel_q = mat_to_quat(glob[i_neck].T @ glob[i_head])
+    ang = 2.0 * float(np.arccos(np.clip(abs(rel_q[3]), -1.0, 1.0)))
+    if ang > _HEAD_REL_NECK_LIMIT:
+        q_clamped = quat_slerp(np.array([0.0, 0, 0, 1.0]), rel_q,
+                               _HEAD_REL_NECK_LIMIT / ang)
+        glob[i_head] = glob[i_neck] @ quat_to_mat(q_clamped)
 
     # 锁骨：摆向测量肩点，但与 Spine3 系 rest 方向各占一半（MediaPipe 肩点
     # 随手臂抬升移动，不阻尼会让锁骨跟着手臂大幅甩动）
@@ -678,65 +719,171 @@ def solve_frame(wp: np.ndarray, vis: np.ndarray):
 # 标定：MediaPipe 世界系 -> ARKit 世界系（镜像 + Umeyama）
 # ---------------------------------------------------------------------------
 
-class Aligner:
-    """每帧在深度锚点可用时重估 (s, R, t)；镜像（手性）按置信度锁定。"""
+# MediaPipe 世界系的手性（人的左在 +x 还是 -x）是模型自身的固定性质，与场景无关：
+# 首次自动判定后写入 mocap_calibration.json，之后每次启动直接沿用，不再逐帧重判，
+# 从根上避免运行中"镜像翻转又恢复"的抖动。按 C 可强制重判（锁定后覆盖文件）。
+CALIB_JSON = Path(__file__).resolve().parent / "mocap_calibration.json"
 
-    def __init__(self):
-        self.mirror = None          # None=未定，False/True=已锁
+
+class Aligner:
+    """MediaPipe 世界系 -> ARKit 世界系：Umeyama 相似变换。
+
+    稳定性措施：
+    - 每帧跑 正/镜像 两个候选拟合，输出严格使用"本帧所选手性"配套的 (s,R,t)，
+      检测窗口期内也不会出现变换与手性不配套的镜像垃圾；
+    - 手性按 RMS 差 + 连续帧数锁定，锁定后持久化、不再自动翻转；
+    - 锚点外点剔除（单点坏深度不会拖歪整体），缩放钳制、单帧跳变保护；
+    - (s,R,t) 做轻量 EMA，抑制锚点集合进出引起的跳变；
+    - 锚点不足时退化为仅平移拟合（快速运动/局部遮挡时位置不失联）。
+    """
+
+    LOCK_MARGIN = 0.05     # 判定手性所需的最小 RMS 差（米）
+    LOCK_FRAMES = 12
+    EMA = 0.35             # 变换时域平滑的新值权重
+    MIN_SPREAD = 0.35      # 锚点包围盒最小尺寸（米），太小不可信
+    MIN_FIT_ANCHORS = 5    # 全量拟合所需锚点数
+    S_RANGE = (0.55, 1.7)  # 合理缩放范围，超出视为退化
+    JUMP_GUARD = 1.0       # 全量拟合单帧平移跳变上限（米）
+    T_JUMP_GUARD = 0.5     # 仅平移拟合单帧跳变上限（米）
+
+    def __init__(self, persist: bool = True):
+        self.mirror = None          # None=未锁定，False/True=已锁定
         self.confident_frames = 0
         self.last_choice = None
         self.rms = float("nan")
         self.n_anchors = 0
+        self.n_used = 0
+        self.mode = "hold"          # fit / t-only / hold（HUD 用）
         self.s, self.R, self.t = 1.0, np.eye(3), np.zeros(3)
+        self._last_chosen = False   # 本帧实际使用的手性（to_world 与之配套）
+        self._has_fit = False
+        self._bad_rms_warned = False
+        self._calib_path = CALIB_JSON if persist else None
+        if self._calib_path is not None and self._calib_path.exists():
+            try:
+                data = json.loads(self._calib_path.read_text(encoding="utf-8"))
+                self.mirror = bool(data["mirror"])
+                self._last_chosen = self.mirror
+                print(f"[align] 已加载手性标定 mirror={self.mirror}"
+                      f"（若骨架持续异常请按 C 重新判定）")
+            except (ValueError, KeyError, OSError) as e:
+                print(f"[align] 标定文件读取失败（忽略）: {e}")
 
-    @staticmethod
-    def _fit_and_rms(wl, anchors):
-        s, R, t = umeyama(wl, anchors)
-        fitted = apply_similarity(wl, s, R, t)
-        rms = float(np.sqrt(np.mean(np.sum((fitted - anchors) ** 2, axis=1))))
-        return (s, R, t), rms
+    def _fit_one(self, wl: np.ndarray, an: np.ndarray, w: np.ndarray):
+        """抗污染 Umeyama。
+
+        手持物体/局部坏深度会让个别锚点偏离 20cm+，普通最小二乘会被拖歪
+        （坏点占 ~15% 时残差中位数被抬高，逐轮剔除收敛不了）。改为截断式：
+        先用残差最小的 60% 锚点拟合出可信骨架，再把残差合格
+        （<= max(3*中位数, 6cm)）的锚点纳入做最终拟合。返回 (s, R, t, rms, n_used)。
+        """
+        n = len(an)
+        s, R, t = umeyama(wl, an, w)
+        resid = np.linalg.norm(an - apply_similarity(wl, s, R, t), axis=1)
+        core = np.argsort(resid)[:max(4, int(n * 0.6))]
+        s, R, t = umeyama(wl[core], an[core], w[core])
+        resid = np.linalg.norm(an - apply_similarity(wl, s, R, t), axis=1)
+        keep = resid <= max(3.0 * float(np.median(resid)), 0.06)
+        if int(keep.sum()) >= max(4, int(n * 0.5)) and not keep.all():
+            s, R, t = umeyama(wl[keep], an[keep], w[keep])
+            resid = np.linalg.norm(an - apply_similarity(wl, s, R, t), axis=1)
+        good = resid[keep]
+        rms = float(np.sqrt(np.mean(good ** 2))) if good.size else float("nan")
+        return s, R, t, rms, int(keep.sum())
+
+    def _ema_update(self, s: float, R: np.ndarray, t: np.ndarray) -> None:
+        if not self._has_fit:
+            self.s, self.R, self.t = s, R, t
+            self._has_fit = True
+            return
+        a = self.EMA
+        self.t = (1.0 - a) * self.t + a * t
+        self.s = (1.0 - a) * self.s + a * float(s)
+        qa = mat_to_quat(self.R)
+        qb = mat_to_quat(R)
+        self.R = quat_to_mat(quat_slerp(qa, qb, a))
+
+    def _persist(self) -> None:
+        if self._calib_path is None:
+            return
+        try:
+            self._calib_path.write_text(json.dumps(
+                {"mirror": self.mirror, "rms": round(self.rms, 4),
+                 "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")},
+                ensure_ascii=False, indent=2), encoding="utf-8")
+            print(f"[align] 手性已保存到 {self._calib_path.name}")
+        except OSError as e:
+            print(f"[align] 标定文件写入失败: {e}")
 
     def update(self, world_lm: np.ndarray, vis: np.ndarray, depth_pts: dict) -> None:
         """depth_pts: {landmark_idx: vec3} 本帧深度反投影有效的世界点。"""
         self.n_anchors = len(depth_pts)
+        self.mode = "hold"
         idx = [i for i in CALIB_LANDMARKS
-               if i in depth_pts and vis[i] >= 0.6 and np.all(np.isfinite(world_lm[i]))]
-        if len(idx) >= 3:
-            wl = world_lm[idx]
-            an = np.stack([depth_pts[i] for i in idx])
-            # 两个手性候选各跑一次 Umeyama（旋转由 Umeyama 自带，镜像必须枚举）
-            fit0, rms0 = self._fit_and_rms(wl, an)
-            mirrored = wl * np.array([-1.0, 1.0, 1.0])
-            fit1, rms1 = self._fit_and_rms(mirrored, an)
-            mirror = rms1 < rms0
-            best, rms = (fit1, rms1) if mirror else (fit0, rms0)
-            self.rms = rms
-            if self.mirror is None:
-                margin = abs(rms0 - rms1)
-                if self.last_choice is not None and mirror == self.last_choice and margin > 0.02:
-                    self.confident_frames += 1
-                else:
-                    self.confident_frames = 0
-                self.last_choice = mirror
-                if self.confident_frames >= 10:
-                    self.mirror = mirror
-                    print(f"[align] 手性锁定 mirror={mirror} (rms={rms:.3f}m)")
-            elif mirror != self.mirror and abs(rms0 - rms1) > 0.06:
-                # 锁定后镜像明显反转，说明标定漂了，解锁重来
-                self.mirror = None
-                self.confident_frames = 0
-                print("[align] 手性明显反转，解除锁定待重标定")
-            self.s, self.R, self.t = best
-        elif len(depth_pts) == 1:
-            # 只有一个锚点：仅更新平移（挂在该点上），保持缩放/旋转
-            (i, p), = depth_pts.items()
-            if vis[i] >= 0.6 and np.all(np.isfinite(world_lm[i])):
-                src = world_lm[i] * np.array([-1.0, 1.0, 1.0]) if self.mirror else world_lm[i]
-                self.t = p - self.s * self.R @ src
+               if i in depth_pts and vis[i] >= 0.45
+               and np.all(np.isfinite(world_lm[i]))]
+        if not idx:
+            return
+        an_all = np.stack([depth_pts[i] for i in idx])
+        mirror_sign = np.array([-1.0, 1.0, 1.0])
+
+        if len(idx) >= self.MIN_FIT_ANCHORS:
+            spread = float(np.ptp(an_all, axis=0).max())
+            if spread >= self.MIN_SPREAD:
+                wl = world_lm[idx]
+                w = vis[idx]
+                fit0 = self._fit_one(wl, an_all, w)
+                fit1 = self._fit_one(wl * mirror_sign, an_all, w)
+                mirror_now = fit1[3] < fit0[3]
+                if self.mirror is None:
+                    margin = abs(fit0[3] - fit1[3])
+                    if self.last_choice is not None \
+                            and mirror_now == self.last_choice \
+                            and margin > self.LOCK_MARGIN:
+                        self.confident_frames += 1
+                    else:
+                        self.confident_frames = 0
+                    self.last_choice = mirror_now
+                    if self.confident_frames >= self.LOCK_FRAMES:
+                        self.mirror = mirror_now
+                        self._persist()
+                        print(f"[align] 手性锁定 mirror={self.mirror} "
+                              f"(rms={min(fit0[3], fit1[3]):.3f}m)")
+                chosen = bool(self.mirror) if self.mirror is not None else mirror_now
+                fit = fit1 if chosen else fit0
+                s, R, t, rms = fit[0], fit[1], fit[2], fit[3]
+                self.n_used = fit[4]
+                if self.S_RANGE[0] <= s <= self.S_RANGE[1] \
+                        and (not self._has_fit
+                             or np.linalg.norm(t - self.t) <= self.JUMP_GUARD):
+                    self._last_chosen = chosen
+                    self._ema_update(s, R, t)
+                    self.rms = rms
+                    self.mode = "fit"
+                if self.mirror is not None and np.isfinite(self.rms) \
+                        and self.rms > 0.12 and not self._bad_rms_warned:
+                    self._bad_rms_warned = True
+                    print("[align] 锁定手性的拟合偏差偏大（>12cm），若骨架持续"
+                          "异常请按 C 重新判定手性")
+                return
+
+        # 锚点不足：保持 s/R，只把锚点拉回去（平移拟合）——快速运动或局部
+        # 遮挡时位置不失联，也不会被单点坏深度拖歪旋转
+        chosen = self._last_chosen
+        wl = world_lm[idx] * (mirror_sign if chosen else 1.0)
+        t_new = np.mean(an_all - (self.s * self.R @ wl.T).T, axis=0)
+        if not self._has_fit or np.linalg.norm(t_new - self.t) <= self.T_JUMP_GUARD:
+            self.t = t_new if not self._has_fit else \
+                (1.0 - self.EMA) * self.t + self.EMA * t_new
+            self._has_fit = True
+            resid = an_all - (self.s * self.R @ wl.T).T - self.t
+            self.rms = float(np.sqrt(np.mean(np.sum(resid ** 2, axis=1))))
+            self.mode = "t-only"
+            self.n_used = len(idx)
 
     def to_world(self, world_lm: np.ndarray) -> np.ndarray:
         wl = np.asarray(world_lm, float).copy()
-        if self.mirror:
+        if self._last_chosen:
             wl[:, 0] *= -1.0
         return apply_similarity(wl, self.s, self.R, self.t)
 
@@ -744,7 +891,8 @@ class Aligner:
         self.mirror = None
         self.confident_frames = 0
         self.last_choice = None
-        print("[align] 手动重新标定")
+        self._bad_rms_warned = False
+        print("[align] 手动重新判定手性（锁定后将覆盖标定文件）")
 
 
 # ---------------------------------------------------------------------------
@@ -767,7 +915,7 @@ class Recording:
 
 
 def finalize_and_save(rec: Recording, out_dir: Path):
-    """插值 -> 平滑 -> 逐帧解算 -> 写 ardy npz。返回 (path, n, fps)。"""
+    """插值 -> 平滑 -> 逐帧解算 -> 跳变修复 -> 写 ardy npz。返回 (path, n, fps)。"""
     ts = np.asarray(rec.ts, dtype=np.float64)
     wp = np.stack(rec.wp)                       # [N,33,3]
     vis = np.stack(rec.vis)                     # [N,33]
@@ -815,29 +963,38 @@ def finalize_and_save(rec: Recording, out_dir: Path):
     else:
         roots[:] = (0.0, 0.954, 0.0)
 
+    # 输出端跳变修复：解算垃圾帧（举平板时肩/耳关键点被带偏 -> 胸翻转 180° 级）
+    # 在这里整帧桥接掉（解剖不变量 + 速度跳变检测）
+    bad = _detect_bad_frames(globs, roots)
+    globs, roots = _bridge_bad_frames(globs, roots, bad)
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / time.strftime("mocap_%Y%m%d_%H%M%S.npz")
+    fps = _derive_and_save(path, globs, roots, ts,
+                           f"mocap-recorder {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    return path, n, fps
+
+
+def _derive_and_save(path: Path, globs: np.ndarray, roots: np.ndarray,
+                     ts: np.ndarray, text: str) -> float:
+    """由（修复后的）全局旋转 + 根位置重算派生数组并写 npz。返回 fps。"""
+    n = len(roots)
     posed = np.zeros((n, 27, 3), dtype=np.float64)
     for i in range(n):
         posed[i] = fk_from_global(roots[i], globs[i])
-
-    # 局部旋转（父系），供参考/其他工具链
     local = np.zeros_like(globs)
     local[:, 0] = globs[:, 0]
     for j in range(1, 27):
         p = PARENT_IDX[j]
         local[:, j] = globs[:, p].transpose(0, 2, 1) @ globs[:, j]
-
     contacts = _foot_contacts(ts, posed)
     fwd = globs[:, 0] @ np.array([0.0, 0.0, 1.0])     # 根前向 -> 偏航 [cos, sin]
     heading = np.stack([fwd[:, 0], fwd[:, 2]], axis=1)
     heading /= np.maximum(np.linalg.norm(heading, axis=1, keepdims=True), 1e-9)
-
     dt = np.diff(ts)
     dt = dt[(dt > 1e-4) & (dt < 2.0)]
     fps = float(1.0 / np.median(dt)) if dt.size else 20.0
-
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    path = out_dir / time.strftime("mocap_%Y%m%d_%H%M%S.npz")
     np.savez(
         path,
         global_rot_mats=globs.astype(np.float32),
@@ -848,9 +1005,101 @@ def finalize_and_save(rec: Recording, out_dir: Path):
         foot_contacts=contacts,
         global_root_heading=heading.astype(np.float32),
         fps=np.asarray(fps),
-        text=np.asarray(f"mocap-recorder {time.strftime('%Y-%m-%d %H:%M:%S')}"),
+        text=np.asarray(text),
     )
-    return path, n, fps
+    return fps
+
+
+# 解剖不变量阈值：真人体不可能到达，超出即该帧解算垃圾（举平板时肩/耳
+# 关键点被带偏 -> 胸/头解算翻转 180° 级）。相对量不受"整个人转身"影响。
+_SPINE_BEND_LIMIT_DEG = 100.0   # 脊柱（Spine3）相对骨盆弯曲
+_HEAD_REL_LIMIT_DEG = 80.0      # 头相对胸转角（播放端注视包络 60°，这里放宽兜底）
+_JUMP_ROT_LIMIT = np.radians(60.0)   # 根/胸/头单帧转角（30fps 真实峰值 ~30-50°/帧）
+_JUMP_POS_LIMIT = 0.4           # 根位置单帧跳变（米）
+
+
+def _rel_angles(gA: np.ndarray, gB: np.ndarray) -> np.ndarray:
+    """每帧 B 相对 A 的旋转角（度）。gA/gB: [T,3,3]。"""
+    R = np.einsum('tij,tjk->tik', np.linalg.inv(gA), gB)
+    tr = np.einsum('tii->t', R)
+    return np.degrees(np.arccos(np.clip((tr - 1.0) / 2.0, -1.0, 1.0)))
+
+
+def _detect_bad_frames(globs: np.ndarray, roots: np.ndarray) -> np.ndarray:
+    """逐帧垃圾检测：解剖不变量（脊柱弯曲/头胸转角）+ 速度跳变 + 根位置跳变。"""
+    n = len(globs)
+    bad = np.zeros(n, dtype=bool)
+    bad |= _rel_angles(globs[:, 0], globs[:, 4]) > _SPINE_BEND_LIMIT_DEG
+    bad |= _rel_angles(globs[:, 4], globs[:, 6]) > _HEAD_REL_LIMIT_DEG
+    if n >= 2:
+        for j in (0, 4, 6):   # 根/胸/头的单帧转角（其他骨随链走）
+            bad[1:] |= _rel_angles(globs[:-1, j], globs[1:, j]) > \
+                float(np.degrees(_JUMP_ROT_LIMIT))
+        bad[1:] |= np.linalg.norm(np.diff(roots, axis=0), axis=1) > _JUMP_POS_LIMIT
+    return bad
+
+
+def _bridge_bad_frames(globs: np.ndarray, roots: np.ndarray, bad: np.ndarray):
+    """坏帧段整体桥接：段内所有骨用同一 slerp 参数在两端好帧间插值
+    （保持骨骼间一致性），根位置线性插值。首尾坏段保持最近好帧。"""
+    n = len(globs)
+    out_g, out_r = globs.copy(), roots.copy()
+    if not bad.any():
+        return out_g, out_r
+    qs = [[mat_to_quat(globs[t, j]) for j in range(27)] for t in range(n)]
+    t = 0
+    while t < n:
+        if not bad[t]:
+            t += 1
+            continue
+        s = t
+        while t < n and bad[t]:
+            t += 1
+        e = t   # 坏段 [s, e)
+        has_a, has_b = s > 0, e < n
+        for j in range(27):
+            qa = qs[s - 1][j] if has_a else None
+            qb = qs[e][j] if has_b else None
+            if qa is None and qb is None:
+                continue
+            qa = qb if qa is None else qa
+            qb = qa if qb is None else qb
+            if float(np.dot(qa, qb)) < 0:
+                qb = -qb
+            for k, tt in enumerate(range(s, e), start=1):
+                qs[tt][j] = quat_slerp(qa, qb, k / (e - s + 1))
+        for k, tt in enumerate(range(s, e), start=1):
+            f = k / (e - s + 1)
+            if has_a and has_b:
+                out_r[tt] = out_r[s - 1] + (out_r[e] - out_r[s - 1]) * f
+            elif has_b:
+                out_r[tt] = out_r[e]
+            else:
+                out_r[tt] = out_r[s - 1]
+        for tt in range(s, e):
+            for j in range(27):
+                out_g[tt, j] = quat_to_mat(qs[tt][j])
+    return out_g, out_r
+
+
+def repair_npz_file(path: Path) -> Path:
+    """修复已生成的 npz：解剖不变量/跳变检测 -> 坏帧整帧桥接 -> 重算派生数组。
+    输出 <原名>_fixed.npz（原文件不动）。"""
+    with np.load(path) as data:
+        globs = data["global_rot_mats"].astype(np.float64)
+        roots = data["root_positions"].astype(np.float64)
+        fps = float(data["fps"])
+    ts = np.arange(len(roots)) / max(fps, 1.0)
+    bad = _detect_bad_frames(globs, roots)
+    n_bad = int(bad.sum())
+    globs, roots = _bridge_bad_frames(globs, roots, bad)
+    print(f"[repair] 检出坏帧 {n_bad}/{len(roots)}，已桥接")
+    out = path.with_name(path.stem + "_fixed.npz")
+    _derive_and_save(out, globs, roots, ts, f"repaired {path.name}")
+    problems = validate_npz(out)
+    print(f"[repair] {path} -> {out}")
+    print("[repair] npz 校验：" + ("; ".join(problems) if problems else "通过"))
+    return out
 
 
 def _savgol(arr: np.ndarray, win: int, poly: int) -> np.ndarray:
@@ -1053,10 +1302,13 @@ def worker_loop(sh: Shared, out_dir: Path) -> None:
                 dw, dh = int(d_info.get("width", 0)), int(d_info.get("height", 0))
                 if dw and dh:
                     for i in CALIB_LANDMARKS:
-                        if vis33[i] < 0.55:
+                        if vis33[i] < 0.45:
                             continue
                         u_raw, v_raw = portrait_uv_to_raw_uv(pose_lms[i].x, pose_lms[i].y)
-                        z = sample_depth(depth, u_raw, v_raw)
+                        # 两级采样：9x9 取不到（轮廓边缘/空洞）再试 17x17
+                        z = sample_depth(depth, u_raw, v_raw, win=4)
+                        if not np.isfinite(z):
+                            z = sample_depth(depth, u_raw, v_raw, win=8)
                         if not np.isfinite(z):
                             continue
                         depth_pts[i] = unproject_to_world(
@@ -1094,8 +1346,10 @@ def worker_loop(sh: Shared, out_dir: Path) -> None:
             status.append(f"REC {len(sh.rec)} frames  [SPACE stop]")
         else:
             status.append("IDLE  [SPACE rec]  [C calib]  [Q quit]")
-        status.append(f"anchors={aligner.n_anchors} mirror={aligner.mirror} "
-                      f"rms={aligner.rms:.2f}m s={aligner.s:.2f} {proc_msg}")
+        status.append(f"anchors={aligner.n_used}/{aligner.n_anchors} {aligner.mode} "
+                      f"rms={aligner.rms:.2f}m s={aligner.s:.2f} "
+                      f"mirror={aligner._last_chosen}"
+                      f"{'L' if aligner.mirror is not None else '?'} {proc_msg}")
 
         img = annotate(bgr, pose_lms, smooth_wp, vis33,
                        posed if posed is not None else last_posed,
@@ -1219,8 +1473,12 @@ def main() -> None:
     parser.add_argument("--out-dir", default=str(OUT_DIR))
     parser.add_argument("--no-preview", action="store_true", help="不开预览窗，用控制台 r/q 控制")
     parser.add_argument("--selftest", action="store_true", help="跑合成数据自检（无需手机）")
+    parser.add_argument("--repair", metavar="NPZ", help="修复已生成的 npz（跳变桥接），输出 *_fixed.npz")
     args = parser.parse_args()
 
+    if args.repair:
+        repair_npz_file(Path(args.repair))
+        return
     if args.selftest:
         sys.exit(selftest())
 
@@ -1365,7 +1623,7 @@ def selftest() -> int:
     wl_seq[20:26, MP["l_wri"]] = np.nan
 
     # 走真实链路：aligner 把"MediaPipe 世界系"对齐到"深度锚点（ARKit 世界）"
-    al = Aligner()
+    al = Aligner(persist=False)
     wl_world = np.zeros_like(wl_seq)
     for f in range(n_frames):
         anchors = {i: wp_seq[f, i] for i in CALIB_LANDMARKS if vis[f, i] >= 0.6
@@ -1428,6 +1686,45 @@ def selftest() -> int:
                   np.allclose(
                       data["global_rot_mats"] @ data["global_rot_mats"].transpose(0, 1, 3, 2),
                       np.eye(3), atol=1e-4))
+
+    # 污染锚点回归：模拟"手持平板，关节处深度采到物体表面"，验证截断拟合
+    # 不再被少量坏锚点拖歪（2026-10 真机实测脊柱倾斜的根因）
+    print("[2b] 污染锚点回归")
+    al2 = Aligner(persist=False)
+    contaminated = {11, 26}   # 左肩 + 右膝，13 个锚点里污染 2 个（~15%）
+    for f in range(n_frames):
+        anchors = {}
+        for i in CALIB_LANDMARKS:
+            if vis[f, i] >= 0.6 and np.all(np.isfinite(wp_seq[f, i])):
+                p = wp_seq[f, i].copy()
+                if i in contaminated:
+                    p = p + np.array([0.0, 0.0, -0.25])   # 偏向相机 25cm
+                anchors[i] = p
+        al2.update(wl_seq[f], vis[f], anchors)
+    rot_err = float(np.degrees(np.arccos(
+        np.clip((np.trace(al2.R.T @ sim_R) - 1) / 2, -1, 1))))
+    check("污染 2/13 锚点旋转仍准 (<3deg)", rot_err < 3.0, f"err={rot_err:.2f}deg")
+    check("污染下 rms < 5cm", bool(np.isfinite(al2.rms)) and al2.rms < 0.05,
+          f"rms={al2.rms:.3f}m")
+
+    # 输出端跳变修复：单帧 ~150° 的解算垃圾必须被整帧桥接（2026-10 实测：举平板
+    # 时肩/耳关键点被带偏，胸解算翻转 179°，脸被蒙皮撕扯）
+    print("[2c] 解剖不变量坏帧修复")
+    gt = np.tile(np.eye(3), (12, 27, 1, 1))
+    for t in range(12):
+        gt[t] = rodrigues([0, 1, 0], 0.06 * t)          # 平滑慢转（全身一致）
+    for t in (5, 6, 7):                                  # 坏帧：Spine3 相对骨盆翻转 ~150°
+        gt[t, 4] = rodrigues([0, 1, 0], 2.6) @ gt[t, 4]
+    bad = _detect_bad_frames(gt, np.zeros((12, 3)))
+    # 5/6/7 是垃圾帧，8 是"垃圾->好帧"的退出跳变（一并桥接，锚点取 4 和 9）
+    check("坏帧检出（4 帧）", int(bad.sum()) == 4, f"bad={bad.astype(int)}")
+    fg, _fr = _bridge_bad_frames(gt, np.zeros((12, 3)), bad)
+    bend = _rel_angles(fg[:, 0], fg[:, 4])
+    check("修复后脊柱弯曲 < 100°", float(bend.max()) < 100.0, f"max={bend.max():.1f}°")
+    steps = _rel_angles(fg[:-1, 4], fg[1:, 4])
+    check("修复后单帧步进 < 60°", float(steps.max()) < 60.0, f"max={steps.max():.1f}°")
+    check("修复不碰好帧（首帧不变）",
+          bool(np.allclose(fg[0], gt[0], atol=1e-9)))
 
     print()
     if failures:

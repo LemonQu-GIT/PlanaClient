@@ -306,10 +306,16 @@ func _setup_motion_client() -> void:
 		return
 	motion_client = ArdyMotionClientScript.new()
 	motion_client.setup(model_stage.skeleton, model_stage)
+	# 注入给注视目标选择：npz 播放时头部朝向来自 npz（本函数在
+	# _setup_character_controller 之后调用，这里 motion_client 才已存在）
+	if character_controller != null:
+		character_controller.motion_client = motion_client
 	# 重定向调试开关：非空则启动即循环播放该 npz（走与实时流相同的重定向路径，
-	# 便于对照 viser 排查映射；调试完置空即恢复实时流）。
+	# 便于对照 viser 排查映射；调试完置空即恢复实时流）。头颈同样交给注视
+	# （与 play_npz 一致，npz 不驱动头颈）。
 	if DEBUG_ARDY_NPZ != "" and FileAccess.file_exists(DEBUG_ARDY_NPZ):
 		motion_client.load_npz_loop(DEBUG_ARDY_NPZ)
+		motion_client.set_head_look(true)
 
 
 func _setup_cloth() -> void:
@@ -402,7 +408,8 @@ func _process(delta: float) -> void:
 func _physics_process(delta: float) -> void:
 	hand_client.sync_colliders(cloth_simulators, spring_simulator)
 	# ARDY 动作流：先写身体骨骼。头颈骨不在映射表里（HEAD_BONES），look_at
-	# 相机注视常开、与动作互不冲突；眼球/眨眼/表情系统同样不受影响
+	# 注视常开、与动作互不冲突（npz 播放时注视目标由 motion client 提供）；
+	# 眼球/眨眼/表情系统同样不受影响
 	if motion_client != null:
 		motion_client.process_motion(delta)
 	if character_controller != null:
@@ -596,11 +603,21 @@ func _touch_viewport_pos(message: Dictionary) -> Vector2:
 
 
 func _apply_drag_motion(relative: Vector2) -> void:
+	# 手机横屏时串流画面转置显示，相机也随之 roll ≈±90°（basis.x.y ≈ ±1），
+	# 画面轴与屏幕轴互换：拖动轴按 roll 交换并翻转符号，拖动方向才与屏幕直觉
+	# 一致；竖屏（roll≈0）保持原语义
+	var roll: float = virtual_camera.global_transform.basis.x.y
 	if orbit_dragging:
-		model_stage.set_model_rotation(Vector3(
-			model_stage.model_rotation.x + relative.y * 0.01,
-			model_stage.model_rotation.y + relative.x * 0.01,
-			model_stage.model_rotation.z))
+		if absf(roll) > 0.7:
+			model_stage.set_model_rotation(Vector3(
+				model_stage.model_rotation.x - relative.x * roll * 0.01,
+				model_stage.model_rotation.y + relative.y * roll * 0.01,
+				model_stage.model_rotation.z))
+		else:
+			model_stage.set_model_rotation(Vector3(
+				model_stage.model_rotation.x + relative.y * 0.01,
+				model_stage.model_rotation.y + relative.x * 0.01,
+				model_stage.model_rotation.z))
 	elif pan_dragging:
 		_apply_pan_motion(relative)
 
@@ -610,11 +627,24 @@ func _apply_pan_motion(relative: Vector2) -> void:
 	var fwd := -basis.z
 	fwd.y = 0.0
 	fwd = fwd.normalized() if fwd.length() > 0.0001 else Vector3.FORWARD
-	var right := basis.x
-	right.y = 0.0
-	right = right.normalized() if right.length() > 0.0001 else Vector3.RIGHT
-	# 垂直拖拽控制前后（主要），水平拖拽控制左右（辅助）
-	var offset := fwd * (-relative.y) * DRAG_FORWARD_SPEED + right * relative.x * DRAG_LATERAL_SPEED
+	var roll: float = basis.x.y
+	var offset: Vector3
+	if absf(roll) > 0.7:
+		# 手机横屏：画面 x 轴≈世界垂直，basis.x 水平化会退化（旧回退 RIGHT 与
+		# 画面方向无关，横向拖动错乱）。此时画面 y 轴是水平的，取 -basis.y 作
+		# 平移轴（屏幕左右拖=左右平移，跟手）；画面 x 位移（屏幕上下拖）没有
+		# 地面投影（模型升降会被深度贴地覆盖），退而映射到 fwd 远近，保证可控
+		var lateral := -basis.y
+		lateral.y = 0.0
+		lateral = lateral.normalized() if lateral.length() > 0.0001 else Vector3.RIGHT
+		offset = lateral * (relative.y * DRAG_FORWARD_SPEED)
+		offset += fwd * (relative.x * roll * DRAG_LATERAL_SPEED)
+	else:
+		var right := basis.x
+		right.y = 0.0
+		right = right.normalized() if right.length() > 0.0001 else Vector3.RIGHT
+		# 垂直拖拽控制前后（主要），水平拖拽控制左右（辅助）
+		offset = fwd * (-relative.y) * DRAG_FORWARD_SPEED + right * relative.x * DRAG_LATERAL_SPEED
 	model_stage.set_model_position(model_stage.model_position + offset)
 
 
@@ -683,11 +713,27 @@ func _on_control_command(message: Dictionary) -> void:
 			if motion_client != null:
 				motion_client.on_stop()
 		"play_npz":
-			# 播放离线动作 npz（循环）；播放期间实时流被忽略（ai_main.play_motion_npz）
+			# 播放离线动作 npz（循环），实时流被忽略。头部不进重定向（DEF/MCH
+			# 头链实测大角度错位），改由实时注视机制转头：motion client 把 npz
+			# 头部朝向换算成注视目标点（npz_look_target），character_controller
+			# 喂给 look_at_point——yaw/pitch 两自由度 + 写死限位 + 平滑 + 眼球，
+			# 与看相机那套完全同源，只是目标跟着 npz 的头走。头颈六骨先归
+			# rest（注视只写颈级三根，头级残留会让脸带固定歪斜）。期间 AI 若
+			# 下发 set_eyesight(idle) 仍会停写头颈——播放 npz 时不要配 idle。
 			if motion_client != null:
 				motion_client.load_npz_loop(str(message.get("path", "")))
+				motion_client.set_head_look(true)
+			if character_controller != null:
+				character_controller.look_enabled = true
+				if character_controller.eyesight_mode == "idle":
+					character_controller.set_eyesight("gaze")
+				if character_controller.api != null:
+					for bn in ["MCH-ROT-neck", "MCH-ROT-head", "ORG-spine.004",
+							"ORG-spine.005", "DEF-spine.004", "DEF-spine.005"]:
+						character_controller.api.reset_bone(bn)
 		"stop_npz":
-			# 退出 npz 回放，恢复实时流
+			# 退出 npz 回放，恢复实时流（头颈归属维持注视接管，
+			# 与 play_npz 对称；ai_main.resume_live_motion 会再发 set_head_look）
 			if motion_client != null:
 				motion_client.exit_npz_loop()
 		"set_head_look":
@@ -720,6 +766,20 @@ func _on_control_command(message: Dictionary) -> void:
 			# default 等恢复。与摸头的眨眼屏蔽共用复位逻辑（眨到一半立即睁眼）。
 			if character_controller != null:
 				character_controller.blink_expression_enabled = bool(message.get("enabled", true))
+		"set_mesh_visible":
+			# Python 侧控制模型内网格显隐（control_channel.set_mesh_visible），
+			# 如雨伞 "Plana's Umbrella_mesh"。按名字精确查找 MeshInstance3D 后
+			# 设 visible；found=false 回报给 Python 排查名字写错的情况。
+			if model_stage != null and model_stage.imported_scene != null:
+				var mesh_name := str(message.get("node", ""))
+				var mesh := ModelStageScript.find_mesh_instance(model_stage.imported_scene, mesh_name)
+				if mesh != null:
+					mesh.visible = bool(message.get("visible", true))
+				control_client.send_message({
+					"type": "set_mesh_visible_result",
+					"node": mesh_name,
+					"found": mesh != null,
+				})
 		"list_shapes":
 			# 调试（send_expression.py --list）：收集模型实际加载的形态键
 			#（跨网格去重 + 命中网格数），附 expression_catalog.gd 的目录信息

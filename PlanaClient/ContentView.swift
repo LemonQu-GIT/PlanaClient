@@ -113,6 +113,12 @@ struct ContentView: View {
         max(portraitScreenWidth - 24, 0)
     }
 
+    /// 控制栏横向边距：竖屏 12pt；横屏加大到 20pt——贴充电口侧后端部恰好
+    /// 落在屏幕物理圆角（55pt）缩进最深的区域，12pt 会让胶囊端部穿出屏幕
+    private var panelHorizontalPadding: CGFloat {
+        panelHorizontalAlignment == .center ? 12 : 20
+    }
+
     // MARK: - 折叠态：底部胶囊，仅显示连接状态、回传 FPS 与网络延迟
 
     private var collapsedPanel: some View {
@@ -140,9 +146,9 @@ struct ContentView: View {
         // 与展开面板同理：frame + ignoresSafeArea 让胶囊贴住屏幕物理底边（12pt）。
         // 点击区域须在 frame 之内定义，否则全高 frame 会把可点区域撑满整屏
         .padding(.bottom, 12)
-        // 横屏时胶囊贴"充电口"一侧（左右 12pt 与展开面板边距一致）；竖屏保持居中。
+        // 横屏时胶囊贴"充电口"一侧（边距加大防圆角穿出）；竖屏保持居中。
         // 须忽略左右安全区：横屏时灵动岛/圆角侧有约 59pt 安全区，会把胶囊顶离物理边
-        .padding(.horizontal, 12)
+        .padding(.horizontal, panelHorizontalPadding)
         .frame(maxWidth: .infinity, alignment: Alignment(horizontal: panelHorizontalAlignment, vertical: .bottom))
         .frame(maxHeight: .infinity, alignment: .bottom)
         .ignoresSafeArea(.container, edges: [.leading, .trailing, .bottom])
@@ -216,13 +222,13 @@ struct ContentView: View {
         .frame(maxWidth: panelMaxWidth, alignment: .leading)
         .background(.ultraThinMaterial)
         .clipShape(RoundedRectangle(cornerRadius: screenCornerRadius, style: .continuous))
-        // 悬浮面板：四周与屏幕物理边缘留 12pt padding（左边距 == 底边距）。
+        // 悬浮面板：四周与屏幕物理边缘留 padding（横向边距见 panelHorizontalPadding）。
         // 顺序关键：固定尺寸视图直接加 ignoresSafeArea 并不会下移（仍停在
         // 安全区上方约 34pt，导致面板偏上）；必须先用
         // frame(maxHeight:.infinity, alignment:.bottom) 把布局区域撑到全屏高度，
         // 再忽略底部容器安全区，底边距才真正以屏幕物理边缘为基准。
         // keyboard 区域不忽略，保留键盘避让
-        .padding(.horizontal, 12)
+        .padding(.horizontal, panelHorizontalPadding)
         .padding(.bottom, 12)
         // 横屏时整栏贴"充电口"一侧（竖屏满宽，对齐方式无视觉效果）；同样须忽略
         // 左右安全区，否则灵动岛/圆角侧约 59pt 安全区会把面板顶离物理边

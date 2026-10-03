@@ -43,6 +43,11 @@ var max_pitch_down_deg := 45.0              # 低头最大角度
 # up/down/left/right=看向"用户视角"的四个方向（目标点见 _eyesight_target）
 var eyesight_mode := "gaze"
 
+# 动作客户端引用（receiver 注入）：npz 循环回放时其 npz_look_target 是本帧
+# 的注视目标（由 npz 头部朝向换算），转头机制仍走 look_at_point 那套
+# （yaw/pitch 两自由度 + 写死限位 + 平滑），只是目标不再永远是相机。
+var motion_client = null
+
 # ---- 眼球追踪（实时、无延迟）----
 var move_eyes := true                       # 眼球实时看向摄像机
 var eye_speed := 20.0                       # 眼球平滑速度，远大于头部，形成“眼先头后”
@@ -135,11 +140,18 @@ func process_character(delta: float) -> void:
 		return
 	# look_enabled=false 时完全停写头颈/眼球（npz 播放等场景，头随身体动作）；
 	# eyesight_mode=idle 时同样停写（视线冻结在原地），眨眼/表情照常推进
-	if camera != null and look_enabled and eyesight_mode != "idle":
-		if eyesight_mode in ["up", "down", "left", "right"]:
-			api.look_at_point(_eyesight_target(eyesight_mode), delta)
-		else:
-			api.look_at_point(camera.global_position, delta)
+	if look_enabled and eyesight_mode != "idle":
+		if motion_client != null and motion_client.npz_look_active:
+			# npz 头部跟随：旋转增量由 motion client 算好（胸世界旋转载体 +
+			# 头相对胸 75° 写死包络），走 look_with_rotation（look_at 同款
+			# 三骨写入 + 眼球）。弯腰时头跟身体一起低，蒙皮不撕扯。
+			api.look_with_rotation(motion_client.npz_head_rot_delta,
+				motion_client.npz_look_target, delta)
+		elif camera != null:
+			if eyesight_mode in ["up", "down", "left", "right"]:
+				api.look_at_point(_eyesight_target(eyesight_mode), delta)
+			else:
+				api.look_at_point(camera.global_position, delta)
 	_process_petting(delta)
 	_process_blink(delta)
 	_process_expressions(delta)

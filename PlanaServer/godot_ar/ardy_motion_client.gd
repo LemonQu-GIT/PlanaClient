@@ -97,6 +97,20 @@ const STALL_TIMEOUT_SEC := 1.0    # 缓冲耗尽超过该时长视为停流（ac
 var skeleton: Skeleton3D
 var active := false               # 缓冲里有动作在播（true 时建议停用头部注视）
 
+# npz 播放期间的头部注视目标（世界系）：头部不直接用 npz 旋转重定向（DEF/MCH
+# 头链实测大角度错位），而是把 npz 的头部朝向换算成：
+#   npz_head_rot_delta —— 头部旋转增量（写死限位=头相对胸总角 75°），由
+#                         character_controller 用 look_with_rotation 施加
+#                         （look_at 同款三骨写入 + 眼球追踪）；
+#   npz_look_target    —— 世界系目标点（眼球追踪用）。
+# 关键：增量以"胸的世界旋转"为载体——弯腰时头跟着身体一起低（头胸夹角始终
+# 在颈椎范围内），否则世界系包络会把头钉在原地、撕扯脸部蒙皮（实测撕裂根因）。
+# npz_look_active 仅在循环回放且有帧时为 true。
+var npz_look_target := Vector3.ZERO
+var npz_head_rot_delta := Quaternion.IDENTITY
+var npz_look_active := false
+const NPZ_HEAD_REL_LIMIT_DEG := 75.0   # 头相对胸总角限位（写死，对齐旧头部限位）
+
 var _model_stage                  # model_stage.gd 实例（写 motion_offset 根位移）
 var _fps := 20.0
 var _playhead := -1.0             # 单位：帧（float）
@@ -114,6 +128,8 @@ var _leg_ik := {}                 # "L"/"R" -> 求解所需常量字典
 var _gT_frame := {}               # 本帧各映射骨全局旋转 Basis（锚点与 IK 查询用）
 var _look_driven := {}            # 头颈骨 g_idx -> true（注视系统所有物）
 var _look_owns_head := false      # true = 注视接管头颈（动作跳过）；false = 动作驱动
+var _fwd_rest_skel := Vector3(0, 0, 1)   # 模型 rest 脸朝向（骨架空间，setup 时算）
+var _src_head_idx := 6            # 源 Head 在 SOURCE_NAMES 里的索引
 
 # 头部限位（穿模防护）：对齐 look_at 的安全包络（max_yaw 60 / pitch_up 55 /
 # pitch_down 45），对"头相对胸口"的旋转增量做欧拉限位——舞蹈甩头超出颈椎
@@ -143,6 +159,7 @@ var _parent_of := {}              # g_idx -> 父骨 g_idx（-1 = 无）
 var _apply_order: Array = []      # 映射骨按骨骼深度升序（父先于子写入）
 var _tpose_fix := {}              # T-pose 补偿（A-pose 模型）：g_idx -> R_swing 四元数
 var _warned_names := false
+var _primary_of_src: Array = []   # src 索引 -> 主目标骨 g_idx（BONE_MAP 值第一个；无则 -1）
 
 
 func setup(sk: Skeleton3D, model_stage) -> void:
@@ -266,6 +283,28 @@ func setup(sk: Skeleton3D, model_stage) -> void:
 			"a_rest_shin": (a - k).normalized(),           # 小腿段 rest 世界方向
 			"rest_ankle": a,                               # rest 踝位置（骨架系）
 		}
+	# 主目标骨表（姿势编辑器导出/同步用，见 export_source_rotations 的公式注释）
+	_primary_of_src.resize(SOURCE_NAMES.size())
+	_primary_of_src.fill(-1)
+	for src_name in BONE_MAP:
+		var tlist: Array = BONE_MAP[src_name] if BONE_MAP[src_name] is Array \
+			else [BONE_MAP[src_name]]
+		var prim := skeleton.find_bone(tlist[0])
+		if prim >= 0:
+			_primary_of_src[src_idx[src_name]] = prim
+
+	# 模型 rest 脸朝向（骨架空间）：npz 头部朝向换算注视目标时的基准向量。
+	# 与 mmd_bone_api.HEAD_FORWARD_AXIS 同源（MCH-ROT-neck 局部 (0,-1,0)）；
+	# 没有该骨（假骨架/异构 rig）退化用 DEF 头骨局部 +Z，再退 (0,0,1)。
+	_src_head_idx = SOURCE_NAMES.find("Head")
+	var mch_neck := skeleton.find_bone("MCH-ROT-neck")
+	if mch_neck >= 0:
+		_fwd_rest_skel = (_rest_global_basis[mch_neck] * Vector3(0, -1, 0)).normalized()
+	else:
+		var head_def := skeleton.find_bone("DEF-spine.005")
+		if head_def >= 0:
+			_fwd_rest_skel = (_rest_global_basis[head_def] * Vector3(0, 0, 1)).normalized()
+
 	print("ArdyMotionClient: 就绪，映射 %d/%d 骨，T-pose 补偿 %d 骨，腿 IK %d 条"
 		% [_apply_order.size(), BONE_MAP.size(), _tpose_fix.size(), _leg_ik.size()])
 
@@ -354,6 +393,7 @@ func on_stop() -> void:
 	_motion_id = -1
 	_playhead = -1.0
 	active = false
+	npz_look_active = false
 	if _model_stage != null:
 		_model_stage.set_motion_offset(Vector3.ZERO)   # 根位移归零（模型回锚点）
 	if skeleton != null:
@@ -369,6 +409,7 @@ func exit_npz_loop() -> void:
 	_motion_id = -1
 	_playhead = -1.0
 	active = false
+	npz_look_active = false
 	if _model_stage != null:
 		_model_stage.set_motion_offset(Vector3.ZERO)
 	if skeleton != null:
@@ -412,12 +453,14 @@ func load_npz_loop(path: String) -> bool:
 				Vector3(data[base + 2], data[base + 5], data[base + 8]))
 			rots[j] = basis.get_rotation_quaternion().normalized()
 		var o := f * 3
-		# 脚踝世界坐标（IK 用）：posed_joints 每帧 81 个 float，[骨*3+轴]
-		var feet := [Vector3.ZERO, Vector3.ZERO]
+		# 脚踝世界坐标（IK 用）：posed_joints 每帧 81 个 float，[骨*3+轴]。
+		# 无 posed_joints 的 npz（如姿势编辑器导出）feet=null，IK 跳过、
+		# 腿走纯旋转传递——不能退化成零向量，否则 IK 会把踝钉回 rest。
+		var feet = null
 		if has_pj:
 			var pbase := f * 81
-			feet[0] = Vector3(pj[pbase + 75], pj[pbase + 76], pj[pbase + 77])   # 25 LeftFoot
-			feet[1] = Vector3(pj[pbase + 63], pj[pbase + 64], pj[pbase + 65])   # 21 RightFoot
+			feet = [Vector3(pj[pbase + 75], pj[pbase + 76], pj[pbase + 77]),   # 25 LeftFoot
+				Vector3(pj[pbase + 63], pj[pbase + 64], pj[pbase + 65])]       # 21 RightFoot
 		_frames.append({"t": f, "pos": Vector3(roots[o], roots[o + 1], roots[o + 2]),
 			"rots": rots, "feet": feet})
 
@@ -425,7 +468,8 @@ func load_npz_loop(path: String) -> bool:
 	_loop_mode = true
 	_playhead = 0.0
 	_root_origin = _frames[0]["pos"]
-	_feet_origin = [_frames[0]["feet"][0], _frames[0]["feet"][1]]
+	if _frames[0]["feet"] != null:
+		_feet_origin = [_frames[0]["feet"][0], _frames[0]["feet"][1]]
 	_stall_t = 0.0
 	print("ArdyMotionClient: npz 循环回放 %d 帧 @%.0ffps (%s)" % [n_frames, _fps, path])
 	return true
@@ -499,9 +543,52 @@ func _np_header_field(header: String, prefix: String, suffix: String) -> String:
 	return header.substr(begin, end - begin) if end > begin else ""
 
 
+# ------------------------------------------------ 姿势编辑器（同步/导出） ----
+
+## 编辑器姿势同步：以各 src 主目标骨（DEF-*）的当前全局旋转为准，把附属目标骨
+## （ORG-*/MCH-*/EXTRA，本函数不写主目标）写成与主目标一致的全局旋转——局部
+## 姿势按播放公式 pose = anchor⁻¹·G_T 反推，与 process_motion 共用同一套
+## _apply_order/_anchor_* 表。前提：主目标骨已由编辑器按用户输入摆好。
+func sync_from_primary_targets() -> void:
+	_gT_frame.clear()
+	for g_idx in _apply_order:
+		var prim: int = _primary_of_src[_src_of_gidx[g_idx]]
+		if prim < 0 or g_idx == prim:
+			_gT_frame[g_idx] = skeleton.get_bone_global_pose(g_idx).basis
+			continue
+		var gT := skeleton.get_bone_global_pose(prim).basis
+		var anc: int = _anchor_ancestor[g_idx]
+		var anchor_basis: Basis = (_gT_frame[anc] if anc >= 0 else Basis.IDENTITY) \
+			* _anchor_path[g_idx]
+		skeleton.set_bone_pose_rotation(g_idx,
+			(anchor_basis.inverse() * gT).get_rotation_quaternion().normalized())
+		_gT_frame[g_idx] = gT
+
+
+## 编辑器导出：反解各 src 的 ardy 全局旋转 R_T。播放公式为
+##   G_T = R_T · R_swing · G_S   （process_motion 里的 Basis 复合，矩阵语义）
+## 故反解 R_T = G_T · G_S⁻¹ · R_swing⁻¹，G_T 取主目标骨当前全局（骨架系，不含
+## 节点变换）。返回按 SOURCE_NAMES 顺序的 27 个四元数；无目标的 src（Hips、
+## HandEnd/Thumb1）为单位阵。
+func export_source_rotations() -> Array:
+	var rots: Array = []
+	rots.resize(SOURCE_NAMES.size())
+	for src_i in SOURCE_NAMES.size():
+		var prim: int = _primary_of_src[src_i]
+		if prim < 0:
+			rots[src_i] = Quaternion.IDENTITY
+			continue
+		var rt: Basis = skeleton.get_bone_global_pose(prim).basis \
+			* _rest_global_basis[prim].inverse() \
+			* Basis(_tpose_fix.get(prim, Quaternion.IDENTITY)).inverse()
+		rots[src_i] = rt.get_rotation_quaternion().normalized()
+	return rots
+
+
 # ---------------------------------------------------------------- 每帧驱动 ----
 
 func process_motion(delta: float) -> void:
+	npz_look_active = false
 	if skeleton == null or _frames.is_empty():
 		active = false
 		return
@@ -590,6 +677,30 @@ func process_motion(delta: float) -> void:
 		skeleton.set_bone_pose_rotation(g_idx, pose_basis.get_rotation_quaternion().normalized())
 		_gT_frame[g_idx] = gT_basis
 
+	# ---- npz 头部跟随：头不进重定向（DEF/MCH 头链实测错位）。旋转增量 =
+	# 胸的世界旋转 ×（头相对胸的 npz 朝向，钳在写死包络内）。脸 rest 朝向
+	# 被"胸×头相对量"带动：弯腰时头跟着身体一起低（头胸夹角始终在颈椎范围
+	# 内，蒙皮不被撕扯——世界系包络会把头钉在原地，实测撕裂根因）。
+	# 写入由 character_controller 走 look_with_rotation（look_at 同款三骨同步
+	# + 眼球追踪）；最短弧构造免 roll、无万向锁退化。
+	if _loop_mode and _head_probe_idx >= 0:
+		var g_chest: Quaternion = f0["rots"][4]      # 源 Spine3
+		var g_head: Quaternion = f0["rots"][_src_head_idx]
+		if _frames.size() >= 2:
+			g_chest = g_chest.slerp(f1["rots"][4], alpha)
+			g_head = g_head.slerp(f1["rots"][_src_head_idx], alpha)
+		var rel: Quaternion = g_chest.inverse() * g_head   # 头相对胸（源）
+		var rel_ang := 2.0 * acos(clampf(absf(rel.w), -1.0, 1.0))
+		if rel_ang > deg_to_rad(NPZ_HEAD_REL_LIMIT_DEG):
+			rel = Quaternion.IDENTITY.slerp(rel.normalized(),
+				deg_to_rad(NPZ_HEAD_REL_LIMIT_DEG) / rel_ang).normalized()
+		var f_des: Vector3 = (Basis(g_chest * rel) * _fwd_rest_skel).normalized()
+		npz_head_rot_delta = _aligned_swing(_fwd_rest_skel, f_des)   # 最短弧增量
+		var head_world: Vector3 = skeleton.to_global(
+			skeleton.get_bone_global_pose(_head_probe_idx).origin)
+		npz_look_target = head_world + (skeleton.global_transform.basis * f_des) * 2.0
+		npz_look_active = true
+
 	# ---- 腿部两骨 IK：把脚踝精确踩到 ardy 轨迹（覆盖上面的腿骨旋转写入） ----
 	# 旋转传递只保证段方向；ardy 里"骨盆移动、脚不动"的补偿编码在腿骨旋转里，
 	# 而两副骨架骨长比例不同，只有位置级 IK 能同时做到脚贴地和走路真迈步。
@@ -670,8 +781,14 @@ func _aligned_swing(a_from: Vector3, a_to: Vector3) -> Quaternion:
 
 
 ## 头部限位：返回世界系修正增量（左乘到各 Head 目标的 gT 上）。
-## 以 DEF 头骨为探针：先限"头相对胸口的 rest 增量"的总摆角，再按 look_at 包络
-## （yaw/pitch/roll）限欧拉分量；未超限时返回单位阵。
+## 以 DEF 头骨为探针：rel = chest⁻¹·gT_probe（头相对胸的当前旋转），
+## excess = RR⁻¹·rel（相对 rest 头姿的偏转，RR = rest 胸⁻¹·rest 头）。
+## 修正目标：rel_new = RR·excess_clamped，即
+##   gT_new = chest·RR·excess_clamped = D·gT_probe
+##   =>  D = chest·RR·excess_clamped·rel⁻¹·chest⁻¹
+## 未超限时 excess_clamped == excess_raw，D 恒为单位阵（源旋转忠实透传）。
+## 旧实现在未超限时也返回 chest·excess·RR⁻¹·chest⁻¹，等效把偏转角翻倍
+## （源转 θ 实际写 2θ），小角度看不出、甩头时脸/发整体甩飞。
 func _compute_head_clamp_delta(chest_gT: Basis, gS_head: Quaternion) -> Basis:
 	var gT_probe: Basis = Basis(gS_head) \
 		* Basis(_tpose_fix.get(_head_probe_idx, Quaternion.IDENTITY)) \
@@ -684,8 +801,10 @@ func _compute_head_clamp_delta(chest_gT: Basis, gS_head: Quaternion) -> Basis:
 	if ang > PI:   # 转角以短方向计
 		axis = -axis
 		ang = TAU - ang
+	var clamped := false
 	if ang > deg_to_rad(HEAD_TOTAL_LIMIT_DEG):
 		excess = Basis(Quaternion(axis, deg_to_rad(HEAD_TOTAL_LIMIT_DEG)))
+		clamped = true
 	var e: Vector3 = excess.get_euler(EULER_ORDER_YXZ)
 	var c := Vector3(
 		clampf(e.x, -deg_to_rad(HEAD_PITCH_DOWN_DEG), deg_to_rad(HEAD_PITCH_UP_DEG)),
@@ -693,5 +812,9 @@ func _compute_head_clamp_delta(chest_gT: Basis, gS_head: Quaternion) -> Basis:
 		clampf(e.z, -deg_to_rad(HEAD_ROLL_LIMIT_DEG), deg_to_rad(HEAD_ROLL_LIMIT_DEG)))
 	if (c - e).length() > 1e-6:
 		excess = Basis.from_euler(c, EULER_ORDER_YXZ)
-	# 世界系增量：使 gT_probe -> chest · rel_rest · excess_clamped
-	return chest_gT * excess * _head_rel_rest[_head_probe_idx].inverse() * chest_gT.inverse()
+		clamped = true
+	if not clamped:
+		return Basis.IDENTITY
+	# 世界系增量：使 gT_probe -> chest · RR · excess_clamped
+	return chest_gT * _head_rel_rest[_head_probe_idx] * excess \
+		* rel.inverse() * chest_gT.inverse()

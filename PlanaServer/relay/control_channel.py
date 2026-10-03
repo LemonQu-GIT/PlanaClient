@@ -72,6 +72,29 @@ def set_expression_threadsafe(shape_name: str, value: float, duration: float = 0
         set_expression(shape_name, value, duration), _MAIN_LOOP)
 
 
+async def set_mesh_visible(node_name: str, visible: bool) -> int:
+    """控制模型内某个网格节点的显示/隐藏，如雨伞：
+    ``await set_mesh_visible("Plana's Umbrella_mesh", False)``。
+    Godot 端在导入的模型场景里按名字精确查找 MeshInstance3D 后设 visible，
+    并回报 set_mesh_visible_result（found=false = 没有这个名字的网格）。
+    返回送达数量，0 表示 Godot 未接入。"""
+    command = {
+        "type": "set_mesh_visible",
+        "node": str(node_name),
+        "visible": bool(visible),
+    }
+    return await send_command(command)
+
+
+def set_mesh_visible_threadsafe(node_name: str, visible: bool):
+    """线程侧入口（如 ASR/AI 线程调用）：把 set_mesh_visible 提交到服务器事件循环。
+    返回 concurrent.futures.Future，不关心结果可以不等待。"""
+    if _MAIN_LOOP is None:
+        raise RuntimeError("control channel not started (server not running)")
+    return asyncio.run_coroutine_threadsafe(
+        set_mesh_visible(node_name, visible), _MAIN_LOOP)
+
+
 async def _handle_control_client(websocket) -> None:
     """控制通道端点（/control）：Godot 或手动测试客户端。"""
     log("control client connected", "INFO", save=False)
