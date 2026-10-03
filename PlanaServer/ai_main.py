@@ -59,9 +59,13 @@ LIP_SMOOTH = 1.0            # 每块（200ms）向目标值趋近的比例，平
 LIP_RELEASE_SEC = 0.0       # 说完后台嘴的渐变时长
 
 EXPR_FADE_SEC = 0.5         # expression 行为的表情渐变时长（秒），避免变脸瞬跳
-EYESIGHT_MODES = ("gaze", "idle", "up", "down", "left", "right")
+EYESIGHT_MODES = ("gaze", "idle", "up", "down", "left", "right",
+                  "hand", "Lhand", "Rhand")
 # eyesight 行为的视线模式：gaze=注视用户（默认）；idle=停止跟踪（视线停在原地）；
-# up/down/left/right=看向用户视角的四个方向。Godot 端见 receiver 的 set_eyesight。
+# up/down/left/right=看向用户视角的四个方向；hand/Lhand/Rhand=盯着手看
+# （hand 默认右手，Lhand 左手，Rhand 右手）。手不在画面时 Godot 端每帧自动
+# 回看相机（模式保持不变），手回到画面继续看手，Python 端无需感知手的出没；
+# Godot 端见 receiver 的 set_eyesight。
 
 FRAME_MAX_AGE_SEC = 30.0    # 回传帧超过该秒数视为过期（Godot 没在跑），不喂给大脑
 
@@ -85,7 +89,7 @@ MOTION_SWITCH_SEC_MAX = 30.0
 # Godot 接入 /control 后自动循环播放的动捕 npz（mocap_recorder.py 产出，
 # 放 motions/ 下；*_fixed.npz 是 --repair 修过解算跳变帧的版本）。
 # 设为 None/"" 关闭"接入即播放"；resume_live_motion() 可退出。
-GODOT_CONNECT_NPZ = "mocap_20261003_205947.npz"
+GODOT_CONNECT_NPZ = ""
 GODOT_CONNECT_DELAY_SEC = 1.0  # 等 Godot 场景/模型加载完再发播放命令
 
 _speak_lock = asyncio.Lock()   # 防止上一段还没说完下一轮又叠加推流
@@ -287,7 +291,8 @@ async def set_eyesight(mode: str) -> bool:
     """LLM eyesight 行为出口：切换视线模式（EYESIGHT_MODES）。
 
     gaze=注视用户；idle=停止跟踪（Godot 端停写头颈/眼球，视线停在原地，
-    动作同步跳过头颈写入防打架）；up/down/left/right=看向用户视角四方向。
+    动作同步跳过头颈写入防打架）；up/down/left/right=看向用户视角四方向；
+    hand/Lhand/Rhand=盯着手看（手不在画面 Godot 端自动回看相机，模式保持）。
     返回是否为已知模式。
     """
     mode = str(mode)
