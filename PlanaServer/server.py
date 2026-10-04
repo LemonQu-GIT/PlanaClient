@@ -40,6 +40,8 @@ def _forward_model_position(payload: dict):
     - head_pat：摸头开始（character_controller.gd 检测手部贴近头部球体），
       投给 AI 主循环的摸头队列触发一轮大脑决策。返回协程由 control_channel
       自动调度。
+    - poke：戳一戳开始（character_controller.gd 检测伸直的食指伸入脸球），
+      同样投给 AI 主循环触发一轮大脑决策。
     """
     if payload.get("type") == "model_pos":
         position = payload.get("p")
@@ -47,6 +49,8 @@ def _forward_model_position(payload: dict):
             return broadcast_model_position(position)
     elif payload.get("type") == "head_pat":
         events.push_head_pat()
+    elif payload.get("type") == "poke":
+        events.push_poke()
 
 
 control_channel.on_message(_forward_model_position)

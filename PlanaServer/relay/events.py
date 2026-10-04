@@ -6,7 +6,9 @@
   - 用户说的话：ASR 转写线程（Qwen3-ASR，HTTP 调 asr_api.py）产出整句文本后
     push_user_message()；
   - 摸头：Godot（character_controller.gd）检测到手部贴近头部球体后经
-    /control 上报 {"type": "head_pat"}，server.py 调 push_head_pat()。
+    /control 上报 {"type": "head_pat"}，server.py 调 push_head_pat()；
+  - 戳一戳：Godot 检测到伸直的食指伸入脸球并前后进出后经 /control 上报
+    {"type": "poke"}，server.py 调 push_poke()。
 
 去抖（ai_main 的休眠轮询按 ready 语义消费，而不是见事件就处理）：
   三类触发都只是"刷新触发时间"，AI 主循环在【最后一次触发后安静 QUIET_SEC
@@ -34,6 +36,8 @@ SPEECH_PIPELINE_TIMEOUT = 15.0
 user_message_queue: "queue.Queue[str]" = queue.Queue()
 # 摸头事件；每次摸头开始投一个 True
 head_pat_queue: "queue.Queue[bool]" = queue.Queue()
+# 戳一戳事件；每次戳一戳开始投一个 True
+poke_queue: "queue.Queue[bool]" = queue.Queue()
 
 _last_trigger = 0.0           # 最近一次触发（开口/成句/摸头）的 monotonic 时刻
 _speech_pending = 0           # 语音管线中的 utterance 数（开口 -> 文本/丢弃）
@@ -102,6 +106,21 @@ def pop_head_pat() -> bool:
     """AI 主循环取走摸头事件；没有返回 False。"""
     try:
         head_pat_queue.get_nowait()
+        return True
+    except queue.Empty:
+        return False
+
+
+def push_poke() -> None:
+    """投递一次戳一戳事件（任意线程可调）：刷新窗口。"""
+    _mark_trigger()
+    poke_queue.put(True)
+
+
+def pop_poke() -> bool:
+    """AI 主循环取走戳一戳事件；没有返回 False。"""
+    try:
+        poke_queue.get_nowait()
         return True
     except queue.Empty:
         return False

@@ -6,12 +6,13 @@
   屏幕上的 AR 合成画面：真实环境 + 模型本体），按优先级组装触发语境：
       用户说话（Qwen3-ASR 语音转文字，relay/events.py 队列）
       > 摸头（Godot character_controller.gd 检测手部贴头，经 /control 上报）
+      > 戳一戳（Godot 检测伸直的食指伸入脸球，经 /control 上报）
       > 计划触发（大脑自己排的 schedule）
       > 空闲主动说话
   触发经过去抖（relay/events.py）：手机 VAD 开口时发 speech_start，此后
-  "最后一次触发（开口/成句/摸头）后安静 trigger_quiet_sec 秒且没有进行中的
-  语音管线（话说完+转写出文本）"才开工，期间新触发刷新窗口。手机没接入
-  /audio 时整个 AI 循环待机，连上后自动恢复。
+  "最后一次触发（开口/成句/摸头/戳一戳）后安静 trigger_quiet_sec 秒且没有
+  进行中的语音管线（话说完+转写出文本）"才开工，期间新触发刷新窗口。手机
+  没接入 /audio 时整个 AI 循环待机，连上后自动恢复。
   先过"大脑"模型（control）：带工具调用，输出行为 JSON
   （chat/motion/schedule/expression/eyesight）；
   chat 行为再交给"对话"模型生成回复（带相关长期记忆检索），最后
@@ -364,6 +365,7 @@ async def ai_brain_core() -> None:
     # 休眠轮询里取到但还没处理的触发事件（带到下一轮循环顶，防止 pop 后丢失）
     pending_user_msg: str | None = None
     pending_head_pat = False
+    pending_poke = False
     # 触发去抖窗口（秒）：最后一次触发后安静这么久才交给 AI
     quiet_sec = float(config["llm"].get("trigger_quiet_sec", 2.0))
 
@@ -381,13 +383,17 @@ async def ai_brain_core() -> None:
             this_round_user_msg = events.pop_user_message()
         this_round_head_pat = pending_head_pat or events.pop_head_pat()
         pending_head_pat = False
+        this_round_poke = pending_poke or events.pop_poke()
+        pending_poke = False
 
         user_triggered = this_round_user_msg is not None
         head_pat_triggered = bool(this_round_head_pat)
+        poke_triggered = bool(this_round_poke)
 
         triggers = [name for flag, name in (
             (user_triggered, "用户消息"),
             (head_pat_triggered, "摸头"),
+            (poke_triggered, "戳一戳"),
             (schedule_run is not None, "计划")) if flag] or ["空闲"]
         _brain.round_start("+".join(triggers))
 
@@ -404,7 +410,7 @@ async def ai_brain_core() -> None:
             else:
                 _brain.stage("!", "VISION", "无画面（Godot 未回传），仅凭文本决策")
 
-            # ========= 优先级：用户聊天 > 摸头 > 计划触发 > 常规 idle =========
+            # ========= 优先级：用户聊天 > 摸头 > 戳一戳 > 计划触发 > 常规 idle =========
             # 全部统一进入 control_reply 大脑决策，不再绕过大脑
             if user_triggered and this_round_user_msg:
                 no_respond_loops = 0
@@ -423,6 +429,15 @@ async def ai_brain_core() -> None:
                 ai_utils.log("处理摸头事件", "INFO", show=False)
                 assembled_content = (
                     f"现在是 {now}。用户伸手摸了摸你的头。请根据画面判断你的行为。"
+                    + _frame_or_none_text(frame))
+                schedule_run = None
+
+            elif poke_triggered:
+                no_respond_loops = 0
+                _brain.stage("✓", "INPUT", "戳一戳事件")
+                ai_utils.log("处理戳一戳事件", "INFO", show=False)
+                assembled_content = (
+                    f"现在是 {now}。用户伸出食指戳了戳你的脸。请根据画面判断你的行为。"
                     + _frame_or_none_text(frame))
                 schedule_run = None
 
@@ -531,6 +546,11 @@ async def ai_brain_core() -> None:
                             chat_user_prompt_text = (
                                 f"现在是:{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}。"
                                 f"用户摸了摸你的头。大脑给出的对话原因：{reason}"
+                                + _frame_or_none_text(chat_frame))
+                        elif poke_triggered:
+                            chat_user_prompt_text = (
+                                f"现在是:{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}。"
+                                f"用户伸出食指戳了戳你的脸。大脑给出的对话原因：{reason}"
                                 + _frame_or_none_text(chat_frame))
                         else:
                             chat_user_prompt_text = (
@@ -649,9 +669,9 @@ async def ai_brain_core() -> None:
             continue
 
         # ---- 休眠：轮询触发事件，凑齐去抖窗口才打断 ----
-        # 最后一次触发（用户开口/成句/摸头）后安静 quiet_sec 秒且语音管线空闲
-        # （话没说完/转写没出文本就继续等），AI 才开始处理；期间任何新触发都会
-        # 刷新窗口。每 0.2s 轮询一次，空闲计时到点同样要避开说话间隙。
+        # 最后一次触发（用户开口/成句/摸头/戳一戳）后安静 quiet_sec 秒且语音
+        # 管线空闲（话没说完/转写没出文本就继续等），AI 才开始处理；期间任何
+        # 新触发都会刷新窗口。每 0.2s 轮询一次，空闲计时到点同样要避开说话间隙。
         sleep_secs = base_sleep + (no_respond_loops // 4) * 5
         sleep_secs = min(sleep_secs, SLEEP_TIME_MAX)
         sleep_started = time.monotonic()
@@ -664,6 +684,8 @@ async def ai_brain_core() -> None:
                 detail = "用户消息 · 等去抖"
             elif pending_head_pat:
                 detail = "摸头 · 等去抖"
+            elif pending_poke:
+                detail = "戳一戳 · 等去抖"
             else:
                 detail = "waiting"
             _brain.status(
@@ -683,7 +705,10 @@ async def ai_brain_core() -> None:
                     pending_user_msg = got_msg
             if events.pop_head_pat():
                 pending_head_pat = True
-            have_trigger = pending_user_msg is not None or pending_head_pat
+            if events.pop_poke():
+                pending_poke = True
+            have_trigger = (pending_user_msg is not None
+                            or pending_head_pat or pending_poke)
             if not events.speech_busy():
                 if have_trigger and events.quiet_for(quiet_sec):
                     break   # 有触发且已安静 quiet_sec -> 交给 AI

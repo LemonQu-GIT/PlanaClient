@@ -163,6 +163,8 @@ func _ready() -> void:
 		character_controller.hand_points_provider = hand_client.get_world_points
 		# 视线看手（set_eyesight hand/Lhand/Rhand）：掌心锚点获取方式
 		character_controller.hand_look_provider = hand_client.get_hand_anchors
+		# 戳一戳检测：食指尖位置/伸直判定获取方式
+		character_controller.hand_index_provider = hand_client.get_index_tips
 	frame_publisher.setup(self)
 	frame_publisher.connect_socket()
 	RenderingServer.frame_post_draw.connect(_on_frame_post_draw)
@@ -292,13 +294,19 @@ func _setup_character_controller() -> void:
 	character_controller.name = "CharacterController"
 	world_root.add_child(character_controller)
 	character_controller.setup(model_stage.skeleton, virtual_camera)
-	# 摸头开始 -> /control 上报给 Python（server.py 投给 AI 主循环，触发摸头说话）
+	# 摸头/戳一戳开始 -> /control 上报给 Python（server.py 投给 AI 主循环，触发说话）
 	character_controller.head_pat_started.connect(_on_head_pat_started)
+	character_controller.poke_started.connect(_on_poke_started)
 
 
 ## 摸头确认开始：上报一次 head_pat 事件（AI 端每轮循环只消费一次）
 func _on_head_pat_started() -> void:
 	control_client.send_message({"type": "head_pat"})
+
+
+## 戳一戳确认开始：上报一次 poke 事件（AI 端每轮循环只消费一次）
+func _on_poke_started() -> void:
+	control_client.send_message({"type": "poke"})
 
 
 func _setup_motion_client() -> void:
