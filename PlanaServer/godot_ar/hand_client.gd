@@ -9,13 +9,17 @@ const HAND_WS_URL := "ws://127.0.0.1:8767"
 const HAND_COLLIDER_RADIUS := 0.02     # 手部关键点碰撞球半径（米）
 const HAND_COLLIDER_SAMPLE_RADIUS := 1 # 手部深度采样邻域半径（像素）
 
-# MediaPipe 21 点布局中捏合判定用到的关键点索引
+# MediaPipe 21 点布局中捏合/食指伸直判定用到的关键点索引
 const LM_THUMB_TIP := 4
 const LM_INDEX_TIP := 8
 const LM_WRIST := 0
 const LM_INDEX_MCP := 5
 # 掌心锚点取腕+四指根（0/5/9/13/17）的平均，视线看手时盯这里
 const LM_PALM_INDICES := [0, 5, 9, 13, 17]
+# 食指伸直判定：腕→食指尖距离 / 腕→食指根距离（伸直≈2.0，半握≈1.3，握拳≈1.1），
+# ON/OFF 双阈值滞回防临界抖动
+const INDEX_EXT_ON_RATIO := 1.7
+const INDEX_EXT_OFF_RATIO := 1.5
 
 # MediaPipe 的 handedness 按"输入已镜像（前置自拍）"假设判定；本项目是后置
 # 相机的非镜像画面，标签需互换才是用户的物理左右手（实测左右反了改此开关）
@@ -34,9 +38,11 @@ var hand_anchors: Array = []     # 每只手的掌心锚点 [{"side": "L"/"R", "
 var image_size := Vector2.ZERO   # 手部关键点对应的源图像分辨率
 var world_points: Array = []     # 最近一次同步重建出的手部关键点世界坐标（Vector3，已剔除无效点）
 var pinch_points: Array = []     # 当前捏合中的手：[{id, pos(世界坐标)}]，供布料抓取
+var index_tips: Array = []       # 每只手的食指尖 [{side, pos(世界坐标), extended(bool)}]，供戳一戳检测
 var last_error := ""
 
 var _pinch_state := {}           # 手索引 -> 是否捏合中（带滞回）
+var _index_ext_state := {}       # 手索引 -> 食指是否伸直（带滞回）
 
 var _overlay: Control
 var _depth: DepthDataScript
@@ -74,6 +80,7 @@ func poll(delta: float) -> void:
 			landmarks_uv = []  # 断线即清空，避免最后一帧关键点冻结成永久碰撞/抓取
 			hand_sides = []
 			hand_anchors = []
+			index_tips = []
 			if _overlay != null:
 				_overlay.set_hand_data([], Vector2.ZERO)
 		_reconnect_timer += delta
@@ -121,6 +128,7 @@ func sync_colliders(cloth_simulators: Array, spring_simulator) -> void:
 	world_points.clear()
 	pinch_points.clear()
 	hand_anchors.clear()
+	index_tips.clear()
 	if _depth.has_data and not landmarks_uv.is_empty() and image_size.x > 0.0 and image_size.y > 0.0:
 		for hi in landmarks_uv.size():
 			var hand: PackedVector2Array = landmarks_uv[hi]
@@ -133,9 +141,10 @@ func sync_colliders(cloth_simulators: Array, spring_simulator) -> void:
 					colliders.append({"pos": wp, "radius": HAND_COLLIDER_RADIUS})
 					world_points.append(wp)
 			_update_pinch(hi, wps)
+			var side: String = hand_sides[hi] if hi < hand_sides.size() else "R"
+			_update_index_tip(hi, wps, side)
 			var anchor := _palm_anchor(wps)
 			if _is_finite_vec3(anchor):
-				var side: String = hand_sides[hi] if hi < hand_sides.size() else "R"
 				hand_anchors.append({"side": side, "pos": anchor})
 	for cloth in cloth_simulators:
 		cloth.hand_colliders = colliders
@@ -171,6 +180,35 @@ func _update_pinch(hand_id: int, wps: PackedVector3Array) -> void:
 		pinch_points.append({"id": hand_id, "pos": (thumb + index) * 0.5})
 
 
+# 单手食指尖提取 + 伸直判定：腕→食指尖与腕→食指根的距离之比经 ON/OFF 双阈值
+# 滞回判定伸直/收回，结果连同指尖世界坐标写入 index_tips（戳一戳检测用，
+# character_controller 据此只认伸直的食指）；深度重建失败的帧直接视为收回。
+func _update_index_tip(hand_id: int, wps: PackedVector3Array, side: String) -> void:
+	if wps.size() <= LM_INDEX_TIP:
+		_index_ext_state[hand_id] = false
+		return
+	var tip := wps[LM_INDEX_TIP]
+	if not (_is_finite_vec3(tip) and _is_finite_vec3(wps[LM_WRIST])
+			and _is_finite_vec3(wps[LM_INDEX_MCP])):
+		_index_ext_state[hand_id] = false
+		return
+	var hand_scale := wps[LM_WRIST].distance_to(wps[LM_INDEX_MCP])
+	if hand_scale < 0.01:
+		_index_ext_state[hand_id] = false
+		return
+	var ratio := wps[LM_WRIST].distance_to(tip) / hand_scale
+	if _index_ext_state.get(hand_id, false):
+		if ratio < INDEX_EXT_OFF_RATIO:
+			_index_ext_state[hand_id] = false
+	elif ratio >= INDEX_EXT_ON_RATIO:
+		_index_ext_state[hand_id] = true
+	index_tips.append({
+		"side": side,
+		"pos": tip,
+		"extended": _index_ext_state.get(hand_id, false),
+	})
+
+
 ## 供外部（摸头检测）按帧拉取手部关键点世界坐标。
 func get_world_points() -> Array:
 	return world_points
@@ -179,6 +217,12 @@ func get_world_points() -> Array:
 ## 供外部（视线看手）按帧拉取每只手的掌心锚点 [{side: "L"/"R", pos: Vector3}]。
 func get_hand_anchors() -> Array:
 	return hand_anchors
+
+
+## 供外部（戳一戳检测）按帧拉取每只手的食指尖
+## [{side: "L"/"R", pos: Vector3, extended: bool}]。
+func get_index_tips() -> Array:
+	return index_tips
 
 
 ## handedness 标签（MediaPipe "Left"/"Right"）→ 用户视角左右（"L"/"R"）。

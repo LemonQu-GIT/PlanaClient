@@ -4,19 +4,23 @@ extends Node3D
 ##   2. 眼球实时追踪摄像头（无延迟，快于头部，头跟上后眼球自动回中）——MMDBoneAPI 内部完成；
 ##   3. 随机眨眼——优先用 まばたき 形态键（scene.glb 已换用无修改器导出版本，
 ##      v1.1 带 47 个真形态键）；找不到形态键的模型回退 DEF-lid 骨骼摆动。
-##   4. 摸头互动——手部关键点（receiver 注入 hand_client.get_world_points）接近
-##      头部球体并保持一小段时间时，表情渐变到 笑い；手离开后渐变回 0。
+##   4. 摸头互动——手部关键点（receiver 注入 hand_client.get_world_points）进入
+##      头顶判定球（球心抬高到头顶），且手掌锚点在球内沿相机水平轴扫过的
+##      路程超过阈值，才确认摸头：表情渐变到 笑い；手离开后渐变回 0。
 ##      摸头期间（表情强度上来后）暂停随机眨眼，避免眯眼状态上再叠闭眼。
-##   5. 远程表情控制——Python 控制通道（control_client.gd → receiver.gd）下发
+##   5. 戳一戳互动——伸直的食指尖（receiver 注入 hand_client.get_index_tips）
+##      伸入脸部判定球，且指尖沿戳入方向的进出路程超过阈值，确认戳一戳并
+##      上报 poke 事件（与摸头同构，只是不驱动表情）。
+##   6. 远程表情控制——Python 控制通道（control_client.gd → receiver.gd）下发
 ##      set_expression（可带渐变时长），供 AI 主循环驱动表情。摸头期间
 ##      笑い 被临时占用，摸头结束后按远程设置的基准值自动恢复。
-##   6. 远程视线控制——Python 控制通道下发 set_eyesight 切换注视模式：
+##   7. 远程视线控制——Python 控制通道下发 set_eyesight 切换注视模式：
 ##      gaze（注视相机，默认）/ idle（停写头颈/眼球，视线停在原地）/
 ##      up/down/left/right（看向用户视角的四个方向）/
 ##      hand/Lhand/Rhand（盯着用户举起的手看，默认右手/左手/右手；手不在画面
 ##      时自动回看相机，模式保持，手回到画面继续看手——切换与回退全在本节点
 ##      每帧完成，Python 端无需感知手的出没）。
-##   7. 程序化呼吸——非对称正弦（吸快呼慢）驱动胸段脊柱+双肩轻微起伏，
+##   8. 程序化呼吸——非对称正弦（吸快呼慢）驱动胸段脊柱+双肩轻微起伏，
 ##      与眨眼一样走 MMDBoneAPI（set_breath）。动作流/npz 播放期间自动
 ##      让位（motion 每帧绝对写脊柱/肩骨），结束后从当前姿势淡入恢复。
 ## 本节点只负责持有 API 实例、参数与各状态机，每帧转发调用。
@@ -89,24 +93,41 @@ var _expression_cache: Dictionary = {}
 var _blink_targets: Array = []
 
 # ---- 摸头互动 ----
-# 判定：手部关键点世界坐标进入“头部球体”并持续 pet_sustain 秒 → 正在摸头。
-# 球体由两眼骨骼（MCH-eye.L/R）中点推出，尺度基准取两眼间距——头部转动、模型
-# 缩放都自动跟随；进/出用不同距离（迟滞）防止临界抖动，短时接触不计入。
+# 判定（两步都过才确认摸头）：
+#   1. 手部关键点世界坐标进入"头顶判定球"——球心在两眼中点上方
+#      pet_head_up_scale × 两眼间距处（抬高到头顶，不再盖住整张脸），半径 =
+#      两眼间距 × pet_radius_scale；头部转动、模型缩放都自动跟随；
+#   2. 手掌锚点在判定球内期间，沿接触开始时记录的相机水平轴扫出的"左右
+#      路程"（投影跨度）达到 pet_travel_threshold——手放头上不动不算，得真摸。
+# 进/出用不同距离（迟滞）防止临界抖动；手退出迟滞圈清空跨度，下次重新累计。
 var petting_enabled := true
 var hand_points_provider: Callable = Callable()  # receiver 注入 hand_client.get_world_points
 var hand_look_provider: Callable = Callable()    # receiver 注入 hand_client.get_hand_anchors
-var pet_radius_scale := 2.0        # 触发半径 = 头部尺寸基准（两眼间距）× 该系数（盖住头发）
-var pet_head_up_scale := 0.5       # 球心位于两眼中点上方的偏移（× 两眼间距）
+var hand_index_provider: Callable = Callable()   # receiver 注入 hand_client.get_index_tips
+var pet_radius_scale := 1.3        # 触发半径 = 头部尺寸基准（两眼间距）× 该系数
+var pet_head_up_scale := 1.1       # 球心位于两眼中点上方的偏移（× 两眼间距），抬高到头顶
 var pet_exit_scale := 1.7          # 退出判定半径放大系数（迟滞；须 > 1）
-var pet_sustain := 0.15            # 接触需持续该时长才确认摸头（秒），防手扫过误触发
+var pet_travel_threshold := 0.10   # 确认摸头需要的水平左右累计路程（米，投影跨度）
 var pet_fade_in_time := 0.15       # 摸头确认后表情渐入到满值的时长（秒）
 var pet_fade_out_time := 0.20       # 停止摸头后表情渐出回 0 的时长（秒）
 var pet_blink_block_strength := 0.3  # 摸头表情强度超过该值时暂停眨眼（眼睛已眯起）
 
-# 摸头状态
+# ---- 戳一戳互动 ----
+# 与摸头同构：伸直的食指尖进入"脸部判定球"（球心=两眼中点、不加上偏移——
+# 戳的是脸不是头顶），且指尖沿戳入方向（首次进入时 指尖→球心 的方向）的
+# 进出路程（投影跨度）达到 poke_travel_threshold → 确认戳一戳，上报 poke 事件。
+# 指尖退出迟滞圈或食指收回（伸直判定失效）即结束，下次戳要重新伸入。
+var poke_enabled := true
+var poke_radius_scale := 1.15      # 脸部判定半径 = 两眼间距 × 该系数
+var poke_exit_scale := 1.5         # 退出判定半径放大系数（迟滞；须 > 1）
+var poke_travel_threshold := 0.04  # 确认戳一戳需要的前后进出累计路程（米，投影跨度）
+
+# 摸头/戳一戳状态
 var _pet_petting := false
-var _pet_contact_t := 0.0
 var _pet_strength := 0.0
+var _pet_span := {}                # 手侧别 -> {"axis": Vector3, "min": float, "max": float}
+var _poke_poking := false
+var _poke_span := {}               # 手侧别 -> {"axis": Vector3, "min": float, "max": float}
 var _pet_eye_l := -1                        # MCH-eye.L 骨骼索引
 var _pet_eye_r := -1                        # MCH-eye.R 骨骼索引
 var _pet_head := -1                         # head 骨骼索引（眼球缺失时的回退锚点）
@@ -133,6 +154,10 @@ var _remote_expressions: Dictionary = {}
 # 摸头确认开始（每次摸头会话只发一次）；receiver.gd 连接后经 /control 上报
 # {"type": "head_pat"} 给 Python，触发 AI 主循环的"摸头说话"决策
 signal head_pat_started
+
+# 戳一戳确认开始（每次戳一戳会话只发一次）；receiver.gd 连接后经 /control 上报
+# {"type": "poke"} 给 Python，触发 AI 主循环的"戳一戳说话"决策
+signal poke_started
 
 
 func setup(sk: Skeleton3D, cam: Camera3D) -> void:
@@ -192,6 +217,7 @@ func process_character(delta: float) -> void:
 			else:
 				api.look_at_point(camera.global_position, delta)
 	_process_petting(delta)
+	_process_poking()
 	_process_blink(delta)
 	_process_expressions(delta)
 
@@ -308,30 +334,11 @@ func _current_expression_value(shape_name: String, targets: Array) -> float:
 	return (pair[0] as MeshInstance3D).get_blend_shape_value(pair[1])
 
 
-## 摸头互动：手部关键点接近头部球体 → 表情渐入 PET_SHAPE，手离开后渐出回 0。
+## 摸头互动：确认摸头（进头顶判定球 + 水平扫动达标，见 _process_pat_detect）
+## → 表情渐入 PET_SHAPE，手离开后渐出回 0。
 ## 每帧调用；接收不到手部数据（未连接/无深度）时视作未摸头，自然衰减。
 func _process_petting(delta: float) -> void:
-	var sphere := _head_sphere()
-	var radius: float = sphere[1]
-	var touching := false
-	if radius > 0.0 and hand_points_provider.is_valid():
-		var nearest := _nearest_hand_distance(sphere[0])
-		if _pet_petting:
-			# 已在摸头：手退到迟滞圈外才算离开
-			if nearest > radius * pet_exit_scale:
-				_pet_petting = false
-				_pet_contact_t = 0.0
-				print("character_controller: 摸头结束")
-			touching = true
-		elif nearest <= radius:
-			# 进入触发圈，需持续 pet_sustain 秒才确认（手扫过不触发）
-			_pet_contact_t += delta
-			if _pet_contact_t >= pet_sustain:
-				_pet_petting = true
-				print("character_controller: 摸头开始")
-				head_pat_started.emit()
-		else:
-			_pet_contact_t = 0.0
+	var touching := _process_pat_detect()
 	# 表情线性渐变：渐入/渐出各按固定时长，到端点后保持。
 	# 完全空闲（没在摸头、强度已归零）时不再每帧改写 笑い，否则远程表情
 	# 永远会被压成 0；摸头占用结束后，按远程基准值把表情渐变回来。
@@ -357,10 +364,120 @@ func _process_petting(delta: float) -> void:
 			}
 
 
-## 头部球体 [中心(世界坐标), 半径(米)]。
+## 摸头检测：手部关键点进头顶判定球，且手掌锚点在球内沿相机水平轴的扫动
+## 跨度达标 → 确认摸头（head_pat_started 上报一次，表情由 _process_petting 接管）。
+## 手退出迟滞圈即结束并清空跨度，下次接触重新累计。返回是否正在摸头。
+func _process_pat_detect() -> bool:
+	var sphere := _head_sphere(pet_head_up_scale, pet_radius_scale)
+	var radius: float = sphere[1]
+	if radius <= 0.0 or not hand_points_provider.is_valid():
+		return false
+	var nearest := _nearest_hand_distance(sphere[0])
+	if _pet_petting:
+		# 已在摸头：手退到迟滞圈外才算离开
+		if nearest > radius * pet_exit_scale:
+			_pet_petting = false
+			_pet_span.clear()
+			print("character_controller: 摸头结束")
+		return _pet_petting
+	if nearest > radius:
+		_pet_span.clear()  # 不在判定球内：跨度不累计（悬空晃手不触发）
+		return false
+	# 在判定球内：跟踪每只手掌心锚点的水平扫动跨度，任一只达标即确认
+	if hand_look_provider.is_valid():
+		var axis := _camera_flat_right()
+		for anchor in hand_look_provider.call():
+			if not (anchor is Dictionary and anchor.get("pos") is Vector3):
+				continue
+			_span_update(_pet_span, str(anchor.get("side", "R")), anchor["pos"], axis)
+		for st in _pet_span.values():
+			if float(st["max"]) - float(st["min"]) >= pet_travel_threshold:
+				_pet_petting = true
+				print("character_controller: 摸头开始")
+				head_pat_started.emit()
+				break
+	return _pet_petting
+
+
+## 戳一戳检测：伸直的食指尖进脸部判定球，且指尖沿戳入方向的进出跨度达标
+## → 确认戳一戳（poke_started 上报一次）。指尖退出迟滞圈或食指收回即结束。
+func _process_poking() -> void:
+	if not poke_enabled:
+		_poke_poking = false
+		_poke_span.clear()
+		return
+	var sphere := _head_sphere(0.0, poke_radius_scale)
+	var radius: float = sphere[1]
+	if radius <= 0.0 or not hand_index_provider.is_valid():
+		return
+	var tips: Array = hand_index_provider.call()
+	# 只认伸直的食指：取伸直指尖里离球心最近的距离（收回的手不参与判定）
+	var nearest := INF
+	for tip in tips:
+		if not (tip is Dictionary and tip.get("pos") is Vector3):
+			continue
+		if not bool(tip.get("extended", false)):
+			continue
+		nearest = minf(nearest, sphere[0].distance_to(tip["pos"]))
+	if _poke_poking:
+		# 已在戳一戳：指尖退到迟滞圈外（含收回手指）才算结束
+		if nearest > radius * poke_exit_scale:
+			_poke_poking = false
+			_poke_span.clear()
+			print("character_controller: 戳一戳结束")
+		return
+	if nearest > radius:
+		_poke_span.clear()  # 指尖不在脸球内：跨度不累计
+		return
+	# 指尖在脸球内：跟踪伸直食指尖沿戳入轴（首次进入时 指尖→球心 方向）的
+	# 进出跨度，任一只达标即确认
+	for tip in tips:
+		if not (tip is Dictionary and tip.get("pos") is Vector3):
+			continue
+		if not bool(tip.get("extended", false)):
+			continue
+		var inward: Vector3 = sphere[0] - tip["pos"]
+		if inward.length_squared() < 0.000001:
+			continue  # 指尖恰在球心，方向退化，本帧跳过
+		_span_update(_poke_span, str(tip.get("side", "R")), tip["pos"],
+			inward.normalized())
+	for st in _poke_span.values():
+		if float(st["max"]) - float(st["min"]) >= poke_travel_threshold:
+			_poke_poking = true
+			print("character_controller: 戳一戳开始")
+			poke_started.emit()
+			break
+
+
+## 更新某只手的扫动跨度跟踪：投影轴固定取首次记录时传入的 axis（摸头=相机
+## 水平右向，戳一戳=指尖→球心的戳入方向），之后每帧只把位置投影到该轴上记
+## min/max。路程用"极差"而不是逐帧位移累加：深度反投影有毫米级抖动，逐帧
+## 累加会把抖动攒成假路程（手放头上不动也在涨）；极差只认真实扫过的范围，
+## 抖动影响只有 ±几毫米。按侧别分键，双手各自独立累计。
+func _span_update(state: Dictionary, side: String, pos: Vector3, axis: Vector3) -> void:
+	var st = state.get(side)
+	if st == null:
+		state[side] = {"axis": axis, "min": axis.dot(pos), "max": axis.dot(pos)}
+		return
+	var p: float = (st["axis"] as Vector3).dot(pos)
+	st["min"] = minf(float(st["min"]), p)
+	st["max"] = maxf(float(st["max"]), p)
+
+
+## 相机水平右向（摸头"左右路程"的投影轴）：取相机 basis.x 压平到水平面。
+func _camera_flat_right() -> Vector3:
+	var axis := Vector3.RIGHT
+	if camera != null:
+		axis = camera.global_transform.basis.x
+	axis.y = 0.0
+	return axis.normalized() if axis.length_squared() > 0.000001 else Vector3.RIGHT
+
+
+## 头部锚定球体 [中心(世界坐标), 半径(米)]。
 ## 优先以两眼中点为锚、两眼间距为尺度（自动跟随头部姿势与模型缩放）；
 ## 找不到眼球骨骼时回退 head 骨骼，以 head→颈部骨距为尺度；都缺失则半径 0（永不触发）。
-func _head_sphere() -> Array:
+## 摸头球心加上偏移（center_up_scale）抬高到头顶；戳一戳取两眼中点（脸）。
+func _head_sphere(center_up_scale: float, radius_scale: float) -> Array:
 	var center := Vector3.ZERO
 	var unit := 0.0
 	if _pet_eye_l >= 0 and _pet_eye_r >= 0:
@@ -372,7 +489,7 @@ func _head_sphere() -> Array:
 		center = _bone_world_pos(_pet_head)
 		if _pet_neck >= 0:
 			unit = center.distance_to(_bone_world_pos(_pet_neck))
-	return [center + Vector3.UP * (unit * pet_head_up_scale), unit * pet_radius_scale]
+	return [center + Vector3.UP * (unit * center_up_scale), unit * radius_scale]
 
 
 ## 手部关键点到头部球心的最近距离（无手部数据时返回 INF）。
