@@ -82,7 +82,7 @@ const CLOTH_TASKS := [
 	# 12 轮解算伸长降到 0.1%。也不能为 0——模型里没有围巾网格，acc shirt 蒙皮挂在
 	# スカーフ 骨上，gravity=0 时飘带悬浮、没有回复锚，被任何残余激励（动作流/
 	# 手碰撞）拽动后只靠弱 rest 弹簧回位，欠阻尼持续上下振荡（曾"启动后一直跳动"）。
-	{"mesh": "acc shirt", "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.2, "nonstretch_iterations": 12, "pin_edge": "top", "pin_y_margin": 0.10, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033, "body_collide_enabled": false},
+	#{"mesh": "acc shirt", "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.2, "nonstretch_iterations": 12, "pin_edge": "top", "pin_y_margin": 0.10, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033, "body_collide_enabled": false},
 ]
 
 # 模块实例
@@ -119,6 +119,11 @@ var character_controller  # 角色控制器（character_controller.gd 的实例�
 var motion_client  # ARDY 实时动作流客户端（ardy_motion_client.gd，Python 经 /control 推帧）
 var cloth_simulators: Array = []  # 仍使用布料模拟的对象
 var spring_simulator  # 头发/大衣/配饰共享的弹簧骨模拟器
+
+# npz 循环回放期间的注视挂起：回放前的 look_enabled / eyesight_mode，退出回放后
+# 恢复。回放中收到的 set_head_look/set_eyesight 只记录到这里（否则大脑在 npz
+# 播放中下发 set_eyesight 会把头颈归属夺走，头冻结不再跟随 npz）。
+var _npz_look_saved := {}
 
 # 编辑器（未追踪到 AR 位姿时）的环视视角
 var editor_target := Vector3(0.0, 0.0, -2.0)
@@ -316,16 +321,15 @@ func _setup_motion_client() -> void:
 		return
 	motion_client = ArdyMotionClientScript.new()
 	motion_client.setup(model_stage.skeleton, model_stage)
-	# 注入给注视目标选择：npz 播放时头部朝向来自 npz（本函数在
-	# _setup_character_controller 之后调用，这里 motion_client 才已存在）
+	# 注入给 character_controller（呼吸系统读 motion_client.active 判断让位；
+	# 本函数在 _setup_character_controller 之后调用，此时引用才有效）
 	if character_controller != null:
 		character_controller.motion_client = motion_client
 	# 重定向调试开关：非空则启动即循环播放该 npz（走与实时流相同的重定向路径，
-	# 便于对照 viser 排查映射；调试完置空即恢复实时流）。头颈同样交给注视
-	# （与 play_npz 一致，npz 不驱动头颈）。
+	# 便于对照 viser 排查映射；调试完置空即恢复实时流）。
 	if DEBUG_ARDY_NPZ != "" and FileAccess.file_exists(DEBUG_ARDY_NPZ):
-		motion_client.load_npz_loop(DEBUG_ARDY_NPZ)
-		motion_client.set_head_look(true)
+		if motion_client.load_npz_loop(DEBUG_ARDY_NPZ):
+			_start_npz_visual_gate()
 
 
 func _setup_cloth() -> void:
@@ -418,8 +422,7 @@ func _process(delta: float) -> void:
 func _physics_process(delta: float) -> void:
 	hand_client.sync_colliders(cloth_simulators, spring_simulator)
 	# ARDY 动作流：先写身体骨骼。头颈骨不在映射表里（HEAD_BONES），look_at
-	# 注视常开、与动作互不冲突（npz 播放时注视目标由 motion client 提供）；
-	# 眼球/眨眼/表情系统同样不受影响
+	# 相机注视常开、与动作互不冲突；眼球/眨眼/表情系统同样不受影响
 	if motion_client != null:
 		motion_client.process_motion(delta)
 	if character_controller != null:
@@ -723,54 +726,36 @@ func _on_control_command(message: Dictionary) -> void:
 			if motion_client != null:
 				motion_client.on_stop()
 		"play_npz":
-			# 播放离线动作 npz（循环），实时流被忽略。头部不进重定向（DEF/MCH
-			# 头链实测大角度错位），改由实时注视机制转头：motion client 把 npz
-			# 头部朝向换算成注视目标点（npz_look_target），character_controller
-			# 喂给 look_at_point——yaw/pitch 两自由度 + 写死限位 + 平滑 + 眼球，
-			# 与看相机那套完全同源，只是目标跟着 npz 的头走。头颈六骨先归
-			# rest（注视只写颈级三根，头级残留会让脸带固定歪斜）。期间 AI 若
-			# 下发 set_eyesight(idle) 仍会停写头颈——播放 npz 时不要配 idle。
-			if motion_client != null:
-				motion_client.load_npz_loop(str(message.get("path", "")))
-				motion_client.set_head_look(true)
-			if character_controller != null:
-				character_controller.look_enabled = true
-				if character_controller.eyesight_mode == "idle":
-					character_controller.set_eyesight("gaze")
-				if character_controller.api != null:
-					for bn in ["MCH-ROT-neck", "MCH-ROT-head", "ORG-spine.004",
-							"ORG-spine.005", "DEF-spine.004", "DEF-spine.005"]:
-						character_controller.api.reset_bone(bn)
+			# 播放离线动作 npz（循环）；播放期间实时流被忽略（ai_main.play_motion_npz）。
+			# 回放成功后动作完全接管头颈（挂起注视，与 pose_editor 回放同语义）
+			if motion_client != null \
+					and motion_client.load_npz_loop(str(message.get("path", ""))):
+				_start_npz_visual_gate()
 		"stop_npz":
-			# 退出 npz 回放，恢复实时流（头颈归属维持注视接管，
-			# 与 play_npz 对称；ai_main.resume_live_motion 会再发 set_head_look）
+			# 退出 npz 回放，恢复实时流（含回放前的注视状态）
 			if motion_client != null:
 				motion_client.exit_npz_loop()
+				_end_npz_visual_gate()
 		"set_head_look":
 			# 暂停/恢复头部实时看向相机（眼睛/眨眼/表情不受影响）。
 			# 暂停：注视停写 + 头颈骨回 rest，动作的头颈旋转接管（头发经 MCH 链跟随）；
 			# 恢复：注视平滑重新接管（每帧覆盖动作写入）。
-			if character_controller != null:
-				character_controller.look_enabled = bool(message.get("enabled", true))
-				if character_controller.look_enabled \
-						and character_controller.eyesight_mode == "idle":
-					character_controller.set_eyesight("gaze")   # 恢复注视时退出视线冻结
-				if not character_controller.look_enabled and character_controller.api != null:
-					for bn in ["MCH-ROT-neck", "ORG-spine.004", "DEF-spine.004"]:
-						character_controller.api.reset_bone(bn)
-				if motion_client != null:
-					motion_client.set_head_look(bool(message.get("enabled", true)))
+			# npz 回放期间只记录请求，退出回放后恢复（回放中动作始终接管头颈）。
+			if motion_client != null and motion_client.npz_playing():
+				_npz_look_saved["look"] = bool(message.get("enabled", true))
+			else:
+				_handle_set_head_look(bool(message.get("enabled", true)))
 		"set_eyesight":
 			# AI 视线控制（ai_main.set_eyesight）：gaze=注视用户（默认）；
 			# idle=停止跟踪（视线停在原地）；up/down/left/right=看向用户视角四方向；
 			# hand/Lhand/Rhand=盯着手看（手不在画面 Godot 端自动回看相机，模式不变）。
 			# idle 时头颈骨也要冻结在原地：动作同步跳过头颈写入（复用 set_head_look
 			# 的归属标志），恢复其他模式时动作恢复写头颈、注视接管。
-			if character_controller != null:
-				character_controller.set_eyesight(str(message.get("mode", "gaze")))
-				if motion_client != null:
-					motion_client.set_head_look(
-						character_controller.eyesight_mode != "idle")
+			# npz 回放期间只记录请求，退出回放后恢复。
+			if motion_client != null and motion_client.npz_playing():
+				_npz_look_saved["eyesight"] = str(message.get("mode", "gaze"))
+			else:
+				_handle_set_eyesight(str(message.get("mode", "gaze")))
 		"set_blink":
 			# AI 表情级眨眼开关（ai_main.apply_expression，按 expression_dict 的
 			# blink 字段下发）：闭眼类表情（笑い/> <眼/墨镜等）暂停随机眨眼，
@@ -840,6 +825,56 @@ static func _collect_shape_info(root: Node) -> Array:
 			"note": "（目录外键）" if info.is_empty() else str(info.get("note", "")),
 		})
 	return out
+
+
+# ------------------------------------------------ npz 回放的注视挂起 ----
+
+## 进入 npz 循环回放：动作完全接管头颈（与 pose_editor 回放同语义）。
+## look_at 停写头颈/眼球，回放前的注视状态记入 _npz_look_saved，退出时恢复。
+func _start_npz_visual_gate() -> void:
+	if motion_client == null:
+		return
+	if _npz_look_saved.is_empty() and character_controller != null:
+		_npz_look_saved = {"look": character_controller.look_enabled,
+			"eyesight": character_controller.eyesight_mode}
+	if character_controller != null:
+		character_controller.look_enabled = false
+	motion_client.set_head_look(false)   # 挂起注视归属请求，动作接管头颈
+
+
+## 退出 npz 循环回放：按回放前的状态恢复注视（期间记录的 set_head_look/
+## set_eyesight 请求一并生效）。
+func _end_npz_visual_gate() -> void:
+	if _npz_look_saved.is_empty():
+		return
+	var look: bool = _npz_look_saved.get("look", true)
+	var eyesight: String = _npz_look_saved.get("eyesight", "gaze")
+	_npz_look_saved = {}
+	_handle_set_head_look(look)
+	_handle_set_eyesight(eyesight)
+
+
+## set_head_look 命令的处理体（npz 回放挂起时由 _end_npz_visual_gate 复用）
+func _handle_set_head_look(enabled: bool) -> void:
+	if character_controller == null:
+		return
+	character_controller.look_enabled = enabled
+	if character_controller.look_enabled and character_controller.eyesight_mode == "idle":
+		character_controller.set_eyesight("gaze")   # 恢复注视时退出视线冻结
+	if not character_controller.look_enabled and character_controller.api != null:
+		for bn in ["MCH-ROT-neck", "ORG-spine.004", "DEF-spine.004"]:
+			character_controller.api.reset_bone(bn)
+	if motion_client != null:
+		motion_client.set_head_look(enabled)
+
+
+## set_eyesight 命令的处理体（npz 回放挂起时由 _end_npz_visual_gate 复用）
+func _handle_set_eyesight(mode: String) -> void:
+	if character_controller == null:
+		return
+	character_controller.set_eyesight(mode)
+	if motion_client != null:
+		motion_client.set_head_look(character_controller.eyesight_mode != "idle")
 
 
 func _update_editor_camera() -> void:

@@ -90,6 +90,8 @@ MOTION_SWITCH_SEC_MAX = 30.0
 # Godot 接入 /control 后自动循环播放的动捕 npz（mocap_recorder.py 产出，
 # 放 motions/ 下；*_fixed.npz 是 --repair 修过解算跳变帧的版本）。
 # 设为 None/"" 关闭"接入即播放"；resume_live_motion() 可退出。
+
+# "gen_20261005_125553_a_japanese_girl_jumping_happily.npz"
 GODOT_CONNECT_NPZ = ""
 GODOT_CONNECT_DELAY_SEC = 1.0  # 等 Godot 场景/模型加载完再发播放命令
 
@@ -184,15 +186,14 @@ async def _speak_text(text: str) -> bool:
 async def play_motion_npz(path: str) -> None:
     """让 Godot 循环播放离线动作 npz（如跳舞），并暂停 ardy 实时生成。
 
-    npz 先用 generate_motion_offline.py / mocap_recorder.py 离线产出；播放期间
-    动作编排与说话都不切 prompt。头部不进重定向：receiver 收到 play_npz 会把
-    头颈交给注视机制，注视目标由 npz 的头部朝向换算（转头用 look_at 那套
-    yaw/pitch + 写死限位，npz 头链重定向实测错位），所以这里不能再
-    pause_head_look——那会停写头颈、注视失效。配 resume_live_motion() 恢复。
+    npz 先用 generate_motion_offline.py 离线产出；播放期间动作编排与说话
+    都不切 prompt，且自动暂停头部看向相机（大幅舞蹈下注视会扭脖子穿模）。
+    配 resume_live_motion() 恢复实时动作流。
     """
     global _npz_playing
     _npz_playing = True
     await ardy_motion.stop()   # 暂停实时生成（服务没开也不影响 Godot 播 npz）
+    await pause_head_look()
     sent = await control_channel.send_command({"type": "play_npz", "path": path})
     ai_utils.log(f"ai_main: play npz {path} (delivered={sent})", "INFO")
 
@@ -228,6 +229,7 @@ async def _play_npz_on_godot_connect() -> None:
             await asyncio.sleep(GODOT_CONNECT_DELAY_SEC)
             if control_channel.CONTROL_CLIENTS:   # 延迟里断开就不播了
                 await play_motion_npz(path)
+                await control_channel.set_mesh_visible("Plana's Umbrella_mesh", False)
         was_connected = connected
         await asyncio.sleep(0.5)
 
