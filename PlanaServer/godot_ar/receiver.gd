@@ -67,10 +67,10 @@ const DRAG_LATERAL_SPEED := 0.0025   # 左右方向（辅助）
 # 缓解 toon 明暗分界随粗三角形呈锯齿（头发建议 0.5 左右）；0 = 完全跟随模拟法线。
 const CLOTH_TASKS := [
 	{"mesh": "skirt", "damping": 0.8, "constraint_iterations": 5, "structural_stiffness": 0.9, "bending_stiffness": 0.7, "gravity": 9.8, "rest_position_strength": 0.08, "rest_position_damping": 0.35},
-	#{"mesh": "Hair", "damping": 0.7, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 0.1, "gravity": 0.0, "pin_edge": "top", "pin_y_margin": 0.2, "rest_position_strength": 1.0, "rest_position_damping": 0.35, "sample_cell": 0.04, "simulation_interval": 0.033, "rest_normal_blend": 0.5},
+	#{"mesh": "Hair", "damping": 0.7, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 0.1, "gravity": 0.0, "pin_edge": "top", "pin_y_margin": 0.2, "rest_position_strength": 1.0, "rest_position_damping": 0.35, "simulation_interval": 0.033, "rest_normal_blend": 0.5},
 	# ↑ 长发（Hair）已退回弹簧骨模拟：布料版抽稀后乱糟糟且 CPU 开销大；
 	# 不穿模由 spring_bones.gd 的脊柱碰撞球负责（後ろ髪 11 链 × 8 骨）。
-	#{"mesh": "Jacket", "damping": 0.86, "constraint_iterations": 1, "structural_stiffness": 0.8, "bending_stiffness": 0.55, "gravity": 7.0, "pin_edge": "top", "pin_y_margin": 0.4, "rest_position_strength": 0.8, "rest_position_damping": 0.35, "sample_cell": 0.04, "simulation_interval": 0.033},
+	#{"mesh": "Jacket", "damping": 0.86, "constraint_iterations": 1, "structural_stiffness": 0.8, "bending_stiffness": 0.55, "gravity": 7.0, "pin_edge": "top", "pin_y_margin": 0.4, "rest_position_strength": 0.8, "rest_position_damping": 0.35, "simulation_interval": 0.033},
 	{"mesh": "acc hair", "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "pin_region": {"min": Vector3(-0.13, 1.25, -0.10), "max": Vector3(-0.025, 1.38, 0.10)}, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033},
 	# acc shirt（胸口蝴蝶结+双飘带）：网格是 16 个不连通岛，两条飘带（各 ~600 顶点）
 	# 与结在拓扑上不相连，pin_y_margin=0.10 让钉扎带（y>=0.948）覆盖飘带顶端，
@@ -82,7 +82,7 @@ const CLOTH_TASKS := [
 	# 12 轮解算伸长降到 0.1%。也不能为 0——模型里没有围巾网格，acc shirt 蒙皮挂在
 	# スカーフ 骨上，gravity=0 时飘带悬浮、没有回复锚，被任何残余激励（动作流/
 	# 手碰撞）拽动后只靠弱 rest 弹簧回位，欠阻尼持续上下振荡（曾"启动后一直跳动"）。
-	#{"mesh": "acc shirt", "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.2, "nonstretch_iterations": 12, "pin_edge": "top", "pin_y_margin": 0.10, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033, "body_collide_enabled": false},
+	{"mesh": "acc shirt", "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "nonstretch_iterations": 12, "pin_edge": "top", "pin_y_margin": 0.10, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033, "body_collide_enabled": false},
 ]
 
 # 模块实例

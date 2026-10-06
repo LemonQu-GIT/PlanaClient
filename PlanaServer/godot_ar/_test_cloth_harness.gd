@@ -111,8 +111,7 @@ func _run() -> void:
 			any_perp = axis_dir.cross(Vector3(1, 0, 0))
 		any_perp = any_perp.normalized()
 		var mid := (pa + pb) * 0.5 + any_perp * 0.01
-		skirt._pos[test_i] = mid
-		skirt._prev[test_i] = mid
+		skirt.force_set_point(test_i, mid)
 		skirt._refresh_collider_cache()
 		skirt._collide_body()
 		var d := _dist_point_segment(skirt._pos[test_i], pa, pb)
@@ -280,12 +279,20 @@ func _run() -> void:
 		if skel.get_bone_name(e["bone"]).begins_with("スカーフ"):
 			scarf_in_spring += 1
 	_check(scarf_in_spring == 0, "スカーフ 骨已从弹簧链排除（残留 %d 根）" % scarf_in_spring)
-	var shirt_idx := -1
-	for ci in cloths.size():
-		if cloths[ci].name.begins_with("acc shirt"):
-			shirt_idx = ci
+	var shirt_active := false
+	for t in tasks:
+		if t["mesh"] == "acc shirt":
+			shirt_active = true
 			break
-	_check(shirt_idx >= 0, "acc shirt 布料实例存在")
+	var shirt_idx := -1
+	if shirt_active:
+		for ci in cloths.size():
+			if cloths[ci].name.begins_with("acc shirt"):
+				shirt_idx = ci
+				break
+		_check(shirt_idx >= 0, "acc shirt 布料实例存在")
+	else:
+		print("  SKIP acc shirt 抖动回归（任务已在 CLOTH_TASKS 停用）")
 	if shirt_idx >= 0:
 		var shirt = cloths[shirt_idx]
 		var free_n := 0

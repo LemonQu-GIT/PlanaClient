@@ -1,0 +1,28 @@
+#!/usr/bin/env python
+"""PlanaCloth GDExtension 构建脚本。
+
+用法（在 cloth_ext 目录下，推荐用带工具链查找逻辑的 build.sh）：
+  ./build.sh                      # editor 目标
+  ./build.sh target=template_release
+
+产物输出到 ../godot_ar/bin/，由 godot_ar/bin/plana_cloth.gdextension 加载。
+默认注入 extension_api.json（由本机 Godot 4.7.2 --dump-extension-api 导出），
+保证绑定与运行引擎精确同版本；命令行显式传 custom_api_file= 可覆盖。
+"""
+import os
+
+if "custom_api_file" not in ARGUMENTS:
+    api = File("extension_api.json").abspath
+    if os.path.exists(api):
+        ARGUMENTS["custom_api_file"] = api
+
+env = SConscript("godot-cpp/SConstruct")
+
+env.Append(CPPPATH=["src/"])
+sources = Glob("src/*.cpp")
+
+library = env.SharedLibrary(
+    "../godot_ar/bin/libplana_cloth{}{}".format(env["suffix"], env["SHLIBSUFFIX"]),
+    sources,
+)
+Default(library)

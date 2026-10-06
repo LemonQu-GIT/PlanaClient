@@ -157,6 +157,16 @@ var _simulation_interval_actual := 0.033
 var _simulation_elapsed := 0.0
 var _dirty := true                  # 几何是否有可见变化（静止时跳过整面重建上传）
 
+# ---- C++ 求解器（GDExtension ClothSolver，可选加速）----
+# 命中时积分/约束/碰撞/法线重算跑在 C++ 里，_pos 只是帧末镜像（每帧从求解器取回）；
+# 扩展缺失或 use_cpp=false 时走纯 GDScript 路径（行为等价，慢）。
+var _use_cpp := true
+var _solver: RefCounted = null      # ClothSolver 实例（ClassDB 反射创建，避免硬依赖）
+var _pin_targets := PackedVector3Array()
+var _collider_pa := PackedVector3Array()
+var _collider_pb := PackedVector3Array()
+var _collider_r := PackedFloat32Array()
+
 # 渲染顶点展开（抽稀模式）：位置偏移沿「插值质点法线」而非粗三角形面法线，
 # 跨粗三角形边界 C0 连续，消除量化硬边；大网格用 WorkerThreadPool 分块并行展开。
 var _rest_particle_normals := PackedVector3Array()  # 静止姿态质点法线（带符号），绑定偏移的基准
@@ -175,7 +185,7 @@ var _collider_cache: Array = []     # [{pa, pb, radius, verts}]
 var _setup_grid := {}
 var _grid_cell := 0.05
 
-const MAX_SIMULATION_VERTICES := 12000
+const MAX_SIMULATION_VERTICES := 18000
 const FOLLOWER_VERTEX_BUDGET := 7000
 
 
@@ -209,6 +219,7 @@ func configure(params: Dictionary) -> void:
 	_rest_normal_blend = clampf(float(params.get("rest_normal_blend", 0.0)), 0.0, 1.0)
 	_nonstretch_iterations = maxi(1, int(params.get("nonstretch_iterations", 4)))
 	_structural_hard = structural_stiffness >= 0.999
+	_use_cpp = bool(params.get("use_cpp", _use_cpp))
 
 
 var _pin_edge := "top"
@@ -245,11 +256,29 @@ func setup(sk: Skeleton3D, source_mesh: MeshInstance3D) -> bool:
 	_body_bone_idx = sk.find_bone(body_collider_bone)
 	if body_collide_enabled:
 		_build_collider_defs()
-	print("Cloth: %s / %s%d 个质点 / 结构边 %d / 弯曲约束 %d / 钉扎 %d / 跟随面 %d / 身体碰撞体 %d / 步长 %.0fms" % [
+	_init_solver()
+	print("Cloth: %s / %s%d 个质点 / 结构边 %d / 弯曲约束 %d / 钉扎 %d / 跟随面 %d / 身体碰撞体 %d / 步长 %.0fms / 求解器 %s" % [
 		source_mesh.name, "采样自 %d 顶点, " % _full_n if _decimated else "", _n,
 		_sa.size(), _ba.size(), _pin_idx.size(), _followers.size(),
-		_collider_defs.size(), _simulation_interval_actual * 1000.0])
+		_collider_defs.size(), _simulation_interval_actual * 1000.0,
+		"C++" if _solver != null else "GDScript"])
 	return true
+
+
+# 初始化 C++ 求解器（GDExtension ClothSolver）：喂入静止位置/约束/钉扎/碰撞体宽相位表。
+# 扩展缺失（ClassDB 查不到类）时保持 _solver=null，走纯 GDScript 路径。
+func _init_solver() -> void:
+	if not _use_cpp or not ClassDB.class_exists("ClothSolver"):
+		if _use_cpp:
+			print("Cloth: GDExtension ClothSolver 未加载，使用 GDScript 模拟")
+		return
+	_solver = ClassDB.instantiate("ClothSolver")
+	_solver.setup(_rest)
+	_solver.set_constraints(_sa, _sb, _slen, _ba, _bb, _blen)
+	_pin_targets.resize(_pin_idx.size())
+	_solver.set_pins(_pin_idx)
+	for c in _collider_defs:
+		_solver.add_collider(c["capsule"], c["radius"], c["verts"])
 
 
 # 提取 surf0：全量模式直接用原顶点；抽稀模式按空间网格采样质点子集
@@ -830,7 +859,10 @@ func _upload_follower(f: Follower) -> void:
 # 位置 = 重心插值 + 沿当前面法线的偏移，法线 = 质点法线重心插值。
 func _upload_mesh() -> void:
 	if not _decimated:
-		_recompute_normals()
+		if _solver != null:
+			_normals = _solver.compute_normals(_indices, _normal_sign)
+		else:
+			_recompute_normals()
 		array_mesh.clear_surfaces()
 		var arrays := []
 		arrays.resize(Mesh.ARRAY_MAX)
@@ -1029,6 +1061,9 @@ func process_cloth(delta: float) -> void:
 	_simulation_elapsed = 0.0
 	delta = clampf(delta, 0.0, 0.05)
 	var down := skeleton.global_transform.basis.inverse() * Vector3.DOWN
+	if _solver != null:
+		_process_cloth_cpp(delta, down)
+		return
 	_update_pins()
 	_update_grabs()
 	_integrate(delta, down)
@@ -1051,15 +1086,73 @@ func process_cloth(delta: float) -> void:
 		_update_followers()
 
 
+# C++ 求解器路径：流程与 GDScript 路径逐阶段对应，重循环全在 ClothSolver 里。
+# _pos 在帧末从求解器取回（作为镜像供抓取判定/测试脚本/抽稀展开读取）。
+func _process_cloth_cpp(delta: float, down: Vector3) -> void:
+	_update_pins()
+	_update_grabs()
+	var rps := _rest_position_strength
+	if rps > 0.0 and not _grabs.is_empty():
+		rps *= grab_rest_strength_scale
+	_solver.integrate(delta, down, rps, _rest_position_damping, gravity, damping)
+	_refresh_collider_cache()
+	_push_colliders_to_solver()
+	_solver.solve(constraint_iterations, structural_stiffness, bending_stiffness, body_push_strength)
+	if _structural_hard:
+		_solver.solve_nonstretch(_nonstretch_iterations)
+	_solver.collide_body(body_push_strength)
+	_collide_hands()
+	_pos = _solver.get_positions()
+	if _solver.take_dirty():
+		_dirty = true
+	if _dirty:
+		_dirty = false
+		_upload_mesh()
+		_update_followers()
+
+
+# 把 _collider_cache（骨骼当帧位置）摊平喂给 C++ 求解器（顺序与 setup 时 add_collider 一致）
+func _push_colliders_to_solver() -> void:
+	var count := _collider_cache.size()
+	if count == 0:
+		return
+	if _collider_pa.size() != count:
+		_collider_pa.resize(count)
+		_collider_pb.resize(count)
+		_collider_r.resize(count)
+	for c in count:
+		var d: Dictionary = _collider_cache[c]
+		_collider_pa[c] = d["pa"]
+		_collider_pb[c] = d["pb"]
+		_collider_r[c] = d["radius"]
+	_solver.update_colliders(_collider_pa, _collider_pb, _collider_r)
+
+
+# 强制写入单个质点（测试/调试用）：镜像与求解器同步置位
+func force_set_point(i: int, p: Vector3) -> void:
+	_pos[i] = p
+	_prev[i] = p
+	if _solver != null:
+		_solver.force_set_point(i, p)
+
+
 # 每帧把钉扎质点贴到骨架当前姿态，保证布料上沿跟随身体
 func _update_pins() -> void:
+	var use_solver := _solver != null
+	if use_solver and _pin_targets.size() != _pin_idx.size():
+		_pin_targets.resize(_pin_idx.size())
 	for p in _pin_idx.size():
 		var i := _pin_idx[p]
 		var target: Vector3 = skeleton.get_bone_global_pose(_pin_bone[p]) * _pin_bind[p]
+		if use_solver:
+			_pin_targets[p] = target
+			continue
 		if _pos[i].distance_squared_to(target) > _DIRTY_EPS2:
 			_dirty = true
 		_pos[i] = target
 		_prev[i] = target
+	if use_solver:
+		_solver.update_pin_positions(_pin_targets)
 
 
 # ---- 手部捏合抓取 ----
@@ -1097,10 +1190,17 @@ func _update_grabs() -> void:
 			var grab: Dictionary = _grabs[id]
 			var verts: PackedInt32Array = grab["verts"]
 			var offsets: PackedVector3Array = grab["offsets"]
-			for k in verts.size():
-				var i := verts[k]
-				_prev[i] = _pos[i]
-				_pos[i] = center + offsets[k]
+			if _solver != null:
+				var targets := PackedVector3Array()
+				targets.resize(verts.size())
+				for k in verts.size():
+					targets[k] = center + offsets[k]
+				_solver.move_points(verts, targets)
+			else:
+				for k in verts.size():
+					var i := verts[k]
+					_prev[i] = _pos[i]
+					_pos[i] = center + offsets[k]
 			_dirty = true
 		else:
 			_try_start_grab(id, center)
@@ -1132,6 +1232,8 @@ func _try_start_grab(id: int, center: Vector3) -> void:
 			offsets.append(_pos[i] - _pos[anchor])
 			_inv_mass[i] = 0.0
 			_prev[i] = _pos[i]  # 抓取瞬间不注入速度
+	if _solver != null:
+		_solver.set_grabbed(verts)
 	_grabs[id] = {"verts": verts, "offsets": offsets, "missed": 0}
 
 
@@ -1142,6 +1244,8 @@ func _release_grab(id: int) -> void:
 	var verts: PackedInt32Array = grab["verts"]
 	for k in verts.size():
 		_inv_mass[verts[k]] = 1.0  # prev/pos 保持最后一帧差值，速度自然交还积分器
+	if _solver != null:
+		_solver.release_grabbed(verts)
 	_grabs.erase(id)
 
 
@@ -1294,6 +1398,12 @@ func _refresh_collider_cache() -> void:
 
 # 身体碰撞：在约束迭代循环内调用，反复把附近质点推出球/胶囊
 func _collide_body() -> void:
+	if _solver != null:
+		# 直调入口（测试/调试用；主循环走 _solver.solve 内部的碰撞）：同步回镜像
+		_push_colliders_to_solver()
+		_solver.collide_body(body_push_strength)
+		_pos = _solver.get_positions()
+		return
 	for c in _collider_cache:
 		var verts: PackedInt32Array = c["verts"]
 		if verts.is_empty():
@@ -1331,6 +1441,10 @@ func _collide_hands() -> void:
 		mx = mx.max(center + Vector3(radius, radius, radius))
 	var count := centers.size()
 	if count == 0:
+		return
+	if _solver != null:
+		# collide_hands 无返回值；内部置的 dirty 由帧末 take_dirty() 统一取回
+		_solver.collide_hands(centers, radii, hand_push_strength)
 		return
 	for i in _n:
 		if _inv_mass[i] <= 0.0:

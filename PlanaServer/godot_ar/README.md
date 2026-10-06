@@ -63,3 +63,41 @@ PlanaServer/engine/Godot_v4.7.2-stable_win64.exe --headless --path PlanaServer/g
 ```
 
 导出公式（`ardy_motion_client.gd::export_source_rotations`）：播放公式 `G_T = R_T · R_swing · G_S` 反解为 `R_T = G_T · G_S⁻¹ · R_swing⁻¹`，G_T 取主目标骨当前全局（骨架系）；cskel27 关节坐标来自 `ardy_cskel27.gd`（`E:\ardy\ardy\assets\skeletons\cskel27\joints.p`）。
+
+## 布料 C++ 内核（ClothSolver GDExtension）
+
+衣物布料（`skirt_cloth.gd`）的重循环——Verlet 积分 / PBD 距离投影 / 身体与手部碰撞 / 法线重算——在 C++ GDExtension `ClothSolver` 中运行（headless 实测：skirt 0.85ms、acc hair 0.08ms、Jacket 全量 1.18 万质点 0.76ms 每帧，比 GDScript 快 6~21 倍）。扩展缺失时**自动回退**纯 GDScript 路径（行为一致、慢），也可用 `"use_cpp": false` 强制关闭。
+
+- 源码：`PlanaServer/cloth_ext/`（`SConstruct` + `src/`）；产物：`godot_ar/bin/libplana_cloth.windows.editor.x86_64.dll` + `plana_cloth.gdextension`
+- 工具链、godot-cpp 上游与构建产物不进库（见根 `.gitignore`）
+
+### 构建
+
+依赖：**scons**（`pip install scons`，任意 python 环境）+ **MinGW-w64 GCC 16+**（[mingw-builds](https://github.com/niXman/mingw-builds-binaries/releases)，选 `x86_64-*-posix-seh-*` 版）。工具链三选一：解压到 `cloth_ext/mingw64/`；或放任意位置后设环境变量 `CLOTH_MINGW_BIN` 指向其 `bin`；或加入 `PATH`。
+
+```bash
+# Git Bash，cloth_ext 目录下
+./build.sh                          # editor 目标（日常开发用）
+./build.sh target=template_release  # 导出正式包前需要
+```
+
+DLL 输出到 `godot_ar/bin/`。构建默认使用与运行引擎精确同版本的 API 定义 `cloth_ext/extension_api.json`（已入库）；升级 Godot 版本后需重新导出：`Godot --headless --dump-extension-api`。
+
+### 新 clone 首次运行
+
+`.godot/` 不进库，运行模式因此不知道要加载哪些 GDExtension——先跑一次编辑器扫描生成扩展清单：
+
+```powershell
+PlanaServer/engine/Godot_v4.7.2-stable_win64.exe --headless --editor --quit --path PlanaServer/godot_ar
+```
+
+没构建 DLL 也能跑：布料自动回退 GDScript（明显变卡，启动日志有 "ClothSolver 未加载" 提示行）。
+
+### headless 测试与基准
+
+```powershell
+# 布料回归（胶囊碰撞/捏合抓取/钉扎跟随/抬腿防穿模等）
+PlanaServer/engine/Godot_v4.7.2-stable_win64.exe --headless --path PlanaServer/godot_ar --script res://_test_cloth_harness.gd
+# GDScript vs C++ A/B 计时与位置偏差（含 Jacket 全量可行性）
+PlanaServer/engine/Godot_v4.7.2-stable_win64.exe --headless --path PlanaServer/godot_ar --script res://_bench_cloth_ab.gd
+```

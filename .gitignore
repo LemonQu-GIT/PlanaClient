@@ -13,7 +13,16 @@ PlanaServer/motions/
 PlanaServer/godot_ar/_*
 !PlanaServer/godot_ar/_test_cloth_harness.gd
 !PlanaServer/godot_ar/_test_cloth_harness.gd.uid
+!PlanaServer/godot_ar/_bench_cloth_ab.gd
+!PlanaServer/godot_ar/_bench_cloth_ab.gd.uid
 .godot/
+
+# 布料 C++ 扩展：工具链/上游依赖/构建产物不进库（源码与 .gdextension 正常提交）
+PlanaServer/cloth_ext/godot-cpp/
+PlanaServer/cloth_ext/.sconsign.dblite
+PlanaServer/cloth_ext/src/*.o
+PlanaServer/godot_ar/bin/*.dll
+PlanaServer/godot_ar/bin/*.a
 __pycache__/
 *.pyc
 *.task
