@@ -54,9 +54,8 @@ var max_pitch_down_deg := 45.0              # 低头最大角度
 # hand/Lhand/Rhand=盯着用户的手（锚点见 _hand_look_target，手不在画面回看相机）
 var eyesight_mode := "gaze"
 
-# 动作客户端引用（receiver 注入）：npz 循环回放时其 npz_look_target 是本帧
-# 的注视目标（由 npz 头部朝向换算），转头机制仍走 look_at_point 那套
-# （yaw/pitch 两自由度 + 写死限位 + 平滑），只是目标不再永远是相机。
+# 动作客户端引用（receiver 注入）：呼吸系统读 motion_client.active 判断
+# 动作/npz 播放是否激活（激活时呼吸让位）。
 var motion_client = null
 
 # ---- 眼球追踪（实时、无延迟）----
@@ -198,24 +197,17 @@ func process_character(delta: float) -> void:
 	_process_breathing(delta)
 	# look_enabled=false 时完全停写头颈/眼球（npz 播放等场景，头随身体动作）；
 	# eyesight_mode=idle 时同样停写（视线冻结在原地），眨眼/表情照常推进
-	if look_enabled and eyesight_mode != "idle":
-		if motion_client != null and motion_client.npz_look_active:
-			# npz 头部跟随：旋转增量由 motion client 算好（胸世界旋转载体 +
-			# 头相对胸 75° 写死包络），走 look_with_rotation（look_at 同款
-			# 三骨写入 + 眼球）。弯腰时头跟身体一起低，蒙皮不撕扯。
-			api.look_with_rotation(motion_client.npz_head_rot_delta,
-				motion_client.npz_look_target, delta)
-		elif camera != null:
-			if eyesight_mode in ["up", "down", "left", "right"]:
-				api.look_at_point(_eyesight_target(eyesight_mode), delta)
-			elif eyesight_mode in ["hand", "Lhand", "Rhand"]:
-				# 看手：手不在画面（没检测到/该侧手缺失）时回看相机，模式不变，
-				# 手回来继续看——look_at_point 自带平滑，两种目标切换不跳变
-				var hand_target = _hand_look_target(eyesight_mode)
-				api.look_at_point(
-					hand_target if hand_target != null else camera.global_position, delta)
-			else:
-				api.look_at_point(camera.global_position, delta)
+	if camera != null and look_enabled and eyesight_mode != "idle":
+		if eyesight_mode in ["up", "down", "left", "right"]:
+			api.look_at_point(_eyesight_target(eyesight_mode), delta)
+		elif eyesight_mode in ["hand", "Lhand", "Rhand"]:
+			# 看手：手不在画面（没检测到/该侧手缺失）时回看相机，模式不变，
+			# 手回来继续看——look_at_point 自带平滑，两种目标切换不跳变
+			var hand_target = _hand_look_target(eyesight_mode)
+			api.look_at_point(
+				hand_target if hand_target != null else camera.global_position, delta)
+		else:
+			api.look_at_point(camera.global_position, delta)
 	_process_petting(delta)
 	_process_poking()
 	_process_blink(delta)

@@ -4,8 +4,91 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
+  config:
+    name: Parse release.conf
+    runs-on: ubuntu-latest
+    outputs:
+      build_ipa: ${{ steps.parse.outputs.build_ipa }}
+      release: ${{ steps.parse.outputs.release }}
+      version: ${{ steps.parse.outputs.version }}
+      title: ${{ steps.parse.outputs.title }}
+      notes: ${{ steps.parse.outputs.notes }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Parse release.conf
+        id: parse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ ! -f release.conf ]; then
+            echo "::error::根目录下没有 release.conf"
+            exit 1
+          fi
+
+          tr -d '\r' < release.conf > /tmp/release.conf
+          CFG=/tmp/release.conf
+
+          get_value() {
+            sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$CFG" | head -n 1 | sed 's/[[:space:]]*$//'
+          }
+
+          BUILD_IPA=$(get_value build_ipa | tr '[:upper:]' '[:lower:]')
+          RELEASE=$(get_value release | tr '[:upper:]' '[:lower:]')
+          VERSION=$(get_value version)
+          TITLE=$(get_value title)
+          NOTES=$(sed -n 's/^[[:space:]]*note[[:space:]]*=[[:space:]]*//p' "$CFG" | sed '/^[[:space:]]*$/d')
+
+          case "$BUILD_IPA" in true) ;; *) BUILD_IPA=false ;; esac
+          case "$RELEASE" in true) ;; *) RELEASE=false ;; esac
+
+          if [ "$RELEASE" = "true" ]; then
+            if [ -z "$VERSION" ]; then
+              echo "::error::release=true 但 version 为空，请填写版本号（格式 A.B.C，例如 1.2.3）。"
+              exit 1
+            fi
+            if ! printf '%s\n' "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::version=\"$VERSION\" 格式不正确，应为 A.B.C（例如 1.2.3）。"
+              exit 1
+            fi
+            if [ -z "$TITLE" ]; then
+              TITLE="PlanaClient v$VERSION"
+            fi
+            if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "::error::Release v$VERSION 已存在，请换一个版本号，或先删除旧 Release。"
+              exit 1
+            fi
+          fi
+
+          echo "build_ipa=$BUILD_IPA" >> "$GITHUB_OUTPUT"
+          echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "title=$TITLE" >> "$GITHUB_OUTPUT"
+          if [ -n "$NOTES" ]; then
+            {
+              echo "notes<<__PLANA_NOTES_EOF__"
+              printf '%s\n' "$NOTES"
+              echo "__PLANA_NOTES_EOF__"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "$BUILD_IPA" = "false" ] && [ "$RELEASE" = "false" ]; then
+            echo "::notice::build_ipa=false 且 release=false，本次跳过构建。"
+          elif [ "$RELEASE" = "true" ]; then
+            echo "::notice::将构建并发布 Release v$VERSION：$TITLE"
+          else
+            echo "::notice::将构建（release=false，不发布 Release）。"
+          fi
+
   build:
+    name: Build & Release IPA
+    needs: config
+    if: needs.config.outputs.build_ipa == 'true' || needs.config.outputs.release == 'true'
     runs-on: macos-15
 
     steps:
@@ -28,17 +111,45 @@ jobs:
             build
 
       - name: Package IPA
+        env:
+          DO_RELEASE: ${{ needs.config.outputs.release }}
+          VERSION: ${{ needs.config.outputs.version }}
         run: |
+          IPA_NAME="PlanaClient-unsigned.ipa"
+          if [ "$DO_RELEASE" = "true" ]; then
+            IPA_NAME="PlanaClient-v$VERSION.ipa"
+          fi
           mkdir -p Payload
           cp -R build/DerivedData/Build/Products/Release-iphoneos/PlanaClient.app Payload/
           /usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" Payload/PlanaClient.app/Info.plist
           /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" Payload/PlanaClient.app/Info.plist
           /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Payload/PlanaClient.app/Info.plist
           /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Payload/PlanaClient.app/Info.plist
-          /usr/bin/zip -r PlanaClient-unsigned.ipa Payload
+          /usr/bin/zip -r "$IPA_NAME" Payload
+          echo "IPA_NAME=$IPA_NAME" >> "$GITHUB_ENV"
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
           name: PlanaClient-unsigned-ipa
-          path: PlanaClient-unsigned.ipa
+          path: ${{ env.IPA_NAME }}
+
+      - name: Create GitHub Release
+        if: needs.config.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.config.outputs.version }}
+          TITLE: ${{ needs.config.outputs.title }}
+          NOTES: ${{ needs.config.outputs.notes }}
+        run: |
+          set -euo pipefail
+          if [ -n "$NOTES" ]; then
+            printf '%s\n' "$NOTES" > release_notes.md
+          fi
+
+          TAG="v$VERSION"
+          ARGS=("$TAG" "$IPA_NAME" --target "$GITHUB_SHA" --title "$TITLE")
+          if [ -f release_notes.md ]; then
+            ARGS+=(--notes-file release_notes.md)
+          fi
+          gh release create "${ARGS[@]}"

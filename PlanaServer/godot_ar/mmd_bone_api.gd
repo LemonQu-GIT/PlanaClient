@@ -304,26 +304,6 @@ func look_at_point(world_pos: Vector3, delta := 0.016) -> void:
 		_track_eyes(world_pos, delta, rot_delta)
 
 
-## 按"注视同款三骨写入"直接施加一个头部旋转增量（npz 头部跟随用）：
-## 转动 MCH-ROT-neck 并同步 ORG-spine.004 / DEF-spine.004（同 look_at_point
-## 的写入段），眼球朝 eye_target 追踪。与 look_at_point 的区别：旋转增量由
-## 调用方给（npz 头相对胸的朝向，已含写死限位），不做世界系 yaw/pitch 限位
-## ——弯腰时头要跟着身体一起低，世界系包络会把头"钉"在原地、撕扯脸部蒙皮。
-func look_with_rotation(rot_delta: Quaternion, eye_target: Vector3, delta: float) -> void:
-	if skeleton == null or not is_instance_valid(skeleton) or not look_enabled:
-		return
-	var head_idx := bone_idx(HEAD_BONE)
-	if head_idx < 0:
-		return
-	_set_bone_global_rotation(head_idx, (rot_delta * _rest_global_rot[head_idx]).normalized())
-	for bn in HEAD_SYNC_BONES:
-		var idx := bone_idx(bn)
-		if idx >= 0:
-			_set_bone_global_rotation(idx, (rot_delta * _rest_global_rot[idx]).normalized())
-	if move_eyes:
-		_track_eyes(eye_target, delta, rot_delta)
-
-
 ## 眼球实时追踪（每帧调用，由 look_at_point 内部触发）。
 ## 眼球网格节点经 MCH-eye.* ← master_eye.* ← ORG-face ← ORG-spine.004 继承头部旋转，
 ## 因此以"头部实际转角 head_rot 下的正前方"为基准，向目标方向偏转并限制最大偏角；

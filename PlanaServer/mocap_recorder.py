@@ -13,20 +13,23 @@ local_rot_mats / foot_contacts / global_root_heading / smooth_root_pos），
 Godot 端 ardy_motion_client.gd::load_npz_loop 可直接循环播放：
     /control 发 {"type":"play_npz","path":"<绝对路径>"}
 
-3D 估计策略：MediaPipe 的 world_landmarks（髋部原点、米）形状好但无绝对位置，
-LiDAR 深度能给出绝对位置但关节处常有空洞。每帧把 world landmarks 经
-Umeyama 相似变换（旋转+缩放+平移）对齐到"深度反投影出的高置信度关节点"上；
-镜像（手性）候选一并尝试——它是 MediaPipe 模型的固定性质，首次自动判定后
-写入 mocap_calibration.json 持久化，此后不再重判（按 C 强制重判），避免运行中
-镜像翻转又恢复的抖动。拟合带外点剔除/缩放钳制/EMA 平滑，锚点不足时退化为
-仅平移拟合。
+3D 估计策略（深度只做"定位+前后"，不做逐点修正）：
+  1) MediaPipe world landmarks（髋部原点、米）提供骨架的相对形状/方向——2D 稳定
+     但绝对比例因人而异，因此先按 S 做 8 秒 A-pose 体型标定（骨长存
+     mocap_body.json），运行时把 MP 骨架逐段重建为"方向 MP、长度标定值"；
+  2) 深度锚点（肩/髋/膝等）经 Umeyama 相似变换（镜像候选自动判定并持久化到
+     mocap_calibration.json）给骨架做全局定位/朝向——这就是深度的"基本位置
+     +前后"职责。镜像候选加滞后：证据不足沿用上一帧，防对称姿势逐帧翻转。
+  3) 不做逐关键点的深度位置替换：轮廓边缘/手持物会让深度采样采到背景或
+     物体表面，反而把姿势带歪（实测直立被识别成弯腰）。
 
 conda pro 环境运行：python mocap_recorder.py
 依赖：websockets numpy opencv-python mediapipe(>=1.0 tasks API)
 模型：pose_landmarker_full.task（与本脚本同目录，下载地址见 MODEL_URL）
 
-预览窗口按键：  空格=开始/停止录制（停止即解算写盘）  C=重新标定  Q/Esc=退出
-无预览模式（--no-preview）在控制台输入：r=开始/停止  q=退出
+预览窗口按键：  空格=开始/停止录制  S=体型标定（8秒走到位后自动采集A-pose）
+                C=重新判定手性  Q/Esc=退出
+无预览模式（--no-preview）在控制台输入：r=开始/停止  s=体型标定  q=退出
 自检（无需手机）：python mocap_recorder.py --selftest
 """
 
@@ -64,7 +67,8 @@ OUT_DIR = Path(__file__).resolve().parent / "motions"
 
 DRAIN_TIMEOUT = 0.005      # 丢积压帧的探测窗口（秒）
 VIS_MIN = 0.5              # 关键点可见性门槛
-_HEAD_REL_NECK_LIMIT = np.radians(60.0)   # 头相对颈的总角限位（MediaPipe 耳/鼻翻车兜底）
+_HEAD_REL_NECK_LIMIT = np.radians(60.0)   # 头相对颈的总角限位（转头 >90° 时 MediaPipe
+# 会把远侧耳朵估到错误一侧，耳线翻转会让头 180° "镜像"+甩出身体，这里兜底）
 
 # cskel27 骨序（ardy/skeleton/definitions.py::CoreSkeleton27），
 # npz 的 global_rot_mats/posed_joints 轴 1 必须严格按此顺序。
@@ -573,7 +577,8 @@ def solve_global_rotations(targets: dict, tvis: dict) -> np.ndarray:
         glob[BONE_INDEX[j]] = wahba(pairs, glob[PARENT_IDX[BONE_INDEX[j]]])
 
     # 胸：颈 + 两锁骨。肩点权重压到 0.5——MediaPipe 肩点随手臂抬升移动
-    # （举平板/举手时肩点被带得远离 rest 方向），权重高会把胸解算带翻
+    # （举平板/举手时肩点被带得远离 rest 方向），权重高会把胸解算带翻、
+    # 骨架超出身体
     glob[BONE_INDEX["Spine3"]] = wahba(
         [pair("Spine3", "Neck"),
          (REST_BONE[BONE_INDEX["RightShoulder"]],
@@ -593,8 +598,9 @@ def solve_global_rotations(targets: dict, tvis: dict) -> np.ndarray:
             neck_pairs.append(((1.0, 0, 0), lat, 0.5 * tvis.get("Head", 0.5)))
     glob[BONE_INDEX["Neck"]] = wahba(neck_pairs, glob[BONE_INDEX["Spine3"]])
 
-    # 头：耳线定侧向、鼻尖定前向。双耳可见度都要够（单耳/低置信时 MediaPipe
-    # 的耳朵估计经常翻车，产生大角度歪头），不够就退化为跟随颈部
+    # 头：耳线定侧向、鼻尖定前向。双耳可见度都要够——转头超过 ~90° 时远侧
+    # 耳朵被头挡住，MediaPipe 会把它估到错误一侧，耳线一翻转头就 180° "镜像"；
+    # 不够就退化为跟随颈部
     head_pairs = []
     le, re, nose = T.get("_l_ear"), T.get("_r_ear"), T.get("Head")
     ok_ears = (le is not None and re is not None
@@ -608,8 +614,7 @@ def solve_global_rotations(targets: dict, tvis: dict) -> np.ndarray:
             if fwd is not None:
                 head_pairs.append(((0.0, 0, 1.0), fwd, tvis.get("Head", 0.0)))
     glob[BONE_INDEX["Head"]] = wahba(head_pairs, glob[BONE_INDEX["Neck"]])
-    # 头相对颈的总角限位：耳/鼻线索偶发翻车时兜底，超限部分向"与颈同向"收缩。
-    # Godot 端限位是相对胸 75° 总角（含颈的份额），这里 60° 提前兜住
+    # 头相对颈的总角限位：超出颈椎范围的部分向"与颈同向"收缩（翻车兜底）
     i_neck, i_head = BONE_INDEX["Neck"], BONE_INDEX["Head"]
     rel_q = mat_to_quat(glob[i_neck].T @ glob[i_head])
     ang = 2.0 * float(np.arccos(np.clip(abs(rel_q[3]), -1.0, 1.0)))
@@ -755,7 +760,7 @@ class Aligner:
         self.n_used = 0
         self.mode = "hold"          # fit / t-only / hold（HUD 用）
         self.s, self.R, self.t = 1.0, np.eye(3), np.zeros(3)
-        self._last_chosen = False   # 本帧实际使用的手性（to_world 与之配套）
+        self._last_chosen = None   # 本帧实际使用的手性（to_world 与之配套）；None=尚无
         self._has_fit = False
         self._bad_rms_warned = False
         self._calib_path = CALIB_JSON if persist else None
@@ -849,7 +854,15 @@ class Aligner:
                         self._persist()
                         print(f"[align] 手性锁定 mirror={self.mirror} "
                               f"(rms={min(fit0[3], fit1[3]):.3f}m)")
-                chosen = bool(self.mirror) if self.mirror is not None else mirror_now
+                # 手性选择：已锁定用锁定值；检测期证据不足（两候选 RMS 差
+                # ≤3cm，多见于对称姿势）时沿用上一帧，避免逐帧翻转出现"镜像"
+                if self.mirror is not None:
+                    chosen = bool(self.mirror)
+                elif self._last_chosen is not None and mirror_now != self._last_chosen \
+                        and abs(fit0[3] - fit1[3]) <= 0.03:
+                    chosen = self._last_chosen
+                else:
+                    chosen = mirror_now
                 fit = fit1 if chosen else fit0
                 s, R, t, rms = fit[0], fit[1], fit[2], fit[3]
                 self.n_used = fit[4]
@@ -893,6 +906,105 @@ class Aligner:
         self.last_choice = None
         self._bad_rms_warned = False
         print("[align] 手动重新判定手性（锁定后将覆盖标定文件）")
+
+
+# ---------------------------------------------------------------------------
+# 体型标定：A-pose 采集骨长，运行时"方向用 MediaPipe、长度用标定值"重建骨架。
+# 深度只负责全局定位/朝向（对齐器锚点）与前后关系，不再逐点修正位置。
+# ---------------------------------------------------------------------------
+
+BODY_FILE = Path(__file__).resolve().parent / "mocap_body.json"
+CALIB_DELAY_SEC = 8.0    # 按 S 后走到镜头前摆好 A-pose 的准备时间
+CALIB_CAPTURE_SEC = 2.0  # 到位后的采集时长（平均多帧抗抖动）
+CALIB_MIN_FRAMES = 20    # 采集期有效帧下限（不足判失败）
+
+
+def compute_body_lengths(frames) -> dict:
+    """A-pose 采集帧（raw MP world [33,3] 列表）-> 每段骨长（米）。"""
+    m = np.mean(np.stack(frames), axis=0)
+    pelvis = (m[23] + m[24]) * 0.5
+    sho_mid = (m[11] + m[12]) * 0.5
+    ear_mid = (m[7] + m[8]) * 0.5
+    return {
+        "torso": float(np.linalg.norm(sho_mid - pelvis)),
+        "neck_head": float(np.linalg.norm(ear_mid - sho_mid)),
+        "shoulder_half": float(np.linalg.norm(m[11] - sho_mid)),
+        "upper_arm": float(np.mean([np.linalg.norm(m[13] - m[11]),
+                                    np.linalg.norm(m[14] - m[12])])),
+        "forearm": float(np.mean([np.linalg.norm(m[15] - m[13]),
+                                  np.linalg.norm(m[16] - m[14])])),
+        "thigh": float(np.mean([np.linalg.norm(m[25] - m[23]),
+                                np.linalg.norm(m[26] - m[24])])),
+        "shin": float(np.mean([np.linalg.norm(m[27] - m[25]),
+                               np.linalg.norm(m[28] - m[26])])),
+        "foot": float(np.mean([np.linalg.norm(m[31] - m[27]),
+                               np.linalg.norm(m[32] - m[28])])),
+    }
+
+
+def save_body_lengths(L: dict) -> None:
+    BODY_FILE.write_text(json.dumps(
+        {"lengths": L, "saved_at": time.strftime("%Y-%m-%d %H:%M:%S")},
+        ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def load_body_lengths():
+    if not BODY_FILE.exists():
+        return None
+    try:
+        return json.loads(BODY_FILE.read_text(encoding="utf-8"))["lengths"]
+    except (ValueError, KeyError, OSError) as e:
+        print(f"[body] 体型文件读取失败（忽略）: {e}")
+        return None
+
+
+def rescale_to_body(wl: np.ndarray, L: dict) -> np.ndarray:
+    """按标定骨长重建 MP 世界骨架：方向用 MediaPipe 的，长度用标定值。
+
+    原数组不改；某段关键点缺失/退化时该段保持 MP 原样。"""
+    out = wl.copy()
+
+    def seg(parent: np.ndarray, child: int, length: float) -> None:
+        d = wl[child] - parent
+        u = _unit(d)
+        if u is not None:
+            out[child] = parent + u * length
+
+    pelvis = (wl[23] + wl[24]) * 0.5
+    sho_mid = (wl[11] + wl[12]) * 0.5
+    d = _unit(sho_mid - pelvis)
+    if d is not None:
+        sho_mid = pelvis + d * L["torso"]           # 躯干
+    for i in (11, 12):                              # 双肩（半肩宽）
+        u = _unit(wl[i] - (wl[11] + wl[12]) * 0.5)
+        if u is not None:
+            out[i] = sho_mid + u * L["shoulder_half"]
+    for sho, elb, wri in ((11, 13, 15), (12, 14, 16)):   # 大小臂
+        if np.all(np.isfinite(out[sho])):
+            seg(out[sho], elb, L["upper_arm"])
+        if np.all(np.isfinite(out[elb])):
+            seg(out[elb], wri, L["forearm"])
+    ear_mid = (wl[7] + wl[8]) * 0.5                 # 头：耳中点沿颈方向重建
+    d = _unit(ear_mid - (wl[11] + wl[12]) * 0.5)
+    if d is not None:
+        off = sho_mid + d * L["neck_head"] - ear_mid
+        for i in (7, 8, 0):                          # 耳/鼻保持相对偏移
+            if np.all(np.isfinite(wl[i])):
+                out[i] = wl[i] + off
+    for hip, knee, ank, toe, heel in ((23, 25, 27, 31, 29), (24, 26, 28, 32, 30)):
+        seg(wl[hip], knee, L["thigh"])               # 大小腿/脚
+        if np.all(np.isfinite(out[knee])):
+            seg(out[knee], ank, L["shin"])
+        if np.all(np.isfinite(out[ank])):
+            seg(out[ank], toe, L["foot"])
+            if np.all(np.isfinite(wl[heel])):
+                out[heel] = out[ank] + (wl[heel] - wl[ank])
+    for wri, extras in ((15, (17, 19, 21)), (16, (18, 20, 22))):   # 手指保持相对腕偏移
+        if np.all(np.isfinite(out[wri])):
+            for e in extras:
+                if np.all(np.isfinite(wl[e])):
+                    out[e] = out[wri] + (wl[e] - wl[wri])
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -963,38 +1075,29 @@ def finalize_and_save(rec: Recording, out_dir: Path):
     else:
         roots[:] = (0.0, 0.954, 0.0)
 
-    # 输出端跳变修复：解算垃圾帧（举平板时肩/耳关键点被带偏 -> 胸翻转 180° 级）
-    # 在这里整帧桥接掉（解剖不变量 + 速度跳变检测）
-    bad = _detect_bad_frames(globs, roots)
-    globs, roots = _bridge_bad_frames(globs, roots, bad)
-
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / time.strftime("mocap_%Y%m%d_%H%M%S.npz")
-    fps = _derive_and_save(path, globs, roots, ts,
-                           f"mocap-recorder {time.strftime('%Y-%m-%d %H:%M:%S')}")
-    return path, n, fps
-
-
-def _derive_and_save(path: Path, globs: np.ndarray, roots: np.ndarray,
-                     ts: np.ndarray, text: str) -> float:
-    """由（修复后的）全局旋转 + 根位置重算派生数组并写 npz。返回 fps。"""
-    n = len(roots)
     posed = np.zeros((n, 27, 3), dtype=np.float64)
     for i in range(n):
         posed[i] = fk_from_global(roots[i], globs[i])
+
+    # 局部旋转（父系），供参考/其他工具链
     local = np.zeros_like(globs)
     local[:, 0] = globs[:, 0]
     for j in range(1, 27):
         p = PARENT_IDX[j]
         local[:, j] = globs[:, p].transpose(0, 2, 1) @ globs[:, j]
+
     contacts = _foot_contacts(ts, posed)
     fwd = globs[:, 0] @ np.array([0.0, 0.0, 1.0])     # 根前向 -> 偏航 [cos, sin]
     heading = np.stack([fwd[:, 0], fwd[:, 2]], axis=1)
     heading /= np.maximum(np.linalg.norm(heading, axis=1, keepdims=True), 1e-9)
+
     dt = np.diff(ts)
     dt = dt[(dt > 1e-4) & (dt < 2.0)]
     fps = float(1.0 / np.median(dt)) if dt.size else 20.0
+
     np.savez(
         path,
         global_rot_mats=globs.astype(np.float32),
@@ -1005,101 +1108,9 @@ def _derive_and_save(path: Path, globs: np.ndarray, roots: np.ndarray,
         foot_contacts=contacts,
         global_root_heading=heading.astype(np.float32),
         fps=np.asarray(fps),
-        text=np.asarray(text),
+        text=np.asarray(f"mocap-recorder {time.strftime('%Y-%m-%d %H:%M:%S')}"),
     )
-    return fps
-
-
-# 解剖不变量阈值：真人体不可能到达，超出即该帧解算垃圾（举平板时肩/耳
-# 关键点被带偏 -> 胸/头解算翻转 180° 级）。相对量不受"整个人转身"影响。
-_SPINE_BEND_LIMIT_DEG = 100.0   # 脊柱（Spine3）相对骨盆弯曲
-_HEAD_REL_LIMIT_DEG = 80.0      # 头相对胸转角（播放端注视包络 60°，这里放宽兜底）
-_JUMP_ROT_LIMIT = np.radians(60.0)   # 根/胸/头单帧转角（30fps 真实峰值 ~30-50°/帧）
-_JUMP_POS_LIMIT = 0.4           # 根位置单帧跳变（米）
-
-
-def _rel_angles(gA: np.ndarray, gB: np.ndarray) -> np.ndarray:
-    """每帧 B 相对 A 的旋转角（度）。gA/gB: [T,3,3]。"""
-    R = np.einsum('tij,tjk->tik', np.linalg.inv(gA), gB)
-    tr = np.einsum('tii->t', R)
-    return np.degrees(np.arccos(np.clip((tr - 1.0) / 2.0, -1.0, 1.0)))
-
-
-def _detect_bad_frames(globs: np.ndarray, roots: np.ndarray) -> np.ndarray:
-    """逐帧垃圾检测：解剖不变量（脊柱弯曲/头胸转角）+ 速度跳变 + 根位置跳变。"""
-    n = len(globs)
-    bad = np.zeros(n, dtype=bool)
-    bad |= _rel_angles(globs[:, 0], globs[:, 4]) > _SPINE_BEND_LIMIT_DEG
-    bad |= _rel_angles(globs[:, 4], globs[:, 6]) > _HEAD_REL_LIMIT_DEG
-    if n >= 2:
-        for j in (0, 4, 6):   # 根/胸/头的单帧转角（其他骨随链走）
-            bad[1:] |= _rel_angles(globs[:-1, j], globs[1:, j]) > \
-                float(np.degrees(_JUMP_ROT_LIMIT))
-        bad[1:] |= np.linalg.norm(np.diff(roots, axis=0), axis=1) > _JUMP_POS_LIMIT
-    return bad
-
-
-def _bridge_bad_frames(globs: np.ndarray, roots: np.ndarray, bad: np.ndarray):
-    """坏帧段整体桥接：段内所有骨用同一 slerp 参数在两端好帧间插值
-    （保持骨骼间一致性），根位置线性插值。首尾坏段保持最近好帧。"""
-    n = len(globs)
-    out_g, out_r = globs.copy(), roots.copy()
-    if not bad.any():
-        return out_g, out_r
-    qs = [[mat_to_quat(globs[t, j]) for j in range(27)] for t in range(n)]
-    t = 0
-    while t < n:
-        if not bad[t]:
-            t += 1
-            continue
-        s = t
-        while t < n and bad[t]:
-            t += 1
-        e = t   # 坏段 [s, e)
-        has_a, has_b = s > 0, e < n
-        for j in range(27):
-            qa = qs[s - 1][j] if has_a else None
-            qb = qs[e][j] if has_b else None
-            if qa is None and qb is None:
-                continue
-            qa = qb if qa is None else qa
-            qb = qa if qb is None else qb
-            if float(np.dot(qa, qb)) < 0:
-                qb = -qb
-            for k, tt in enumerate(range(s, e), start=1):
-                qs[tt][j] = quat_slerp(qa, qb, k / (e - s + 1))
-        for k, tt in enumerate(range(s, e), start=1):
-            f = k / (e - s + 1)
-            if has_a and has_b:
-                out_r[tt] = out_r[s - 1] + (out_r[e] - out_r[s - 1]) * f
-            elif has_b:
-                out_r[tt] = out_r[e]
-            else:
-                out_r[tt] = out_r[s - 1]
-        for tt in range(s, e):
-            for j in range(27):
-                out_g[tt, j] = quat_to_mat(qs[tt][j])
-    return out_g, out_r
-
-
-def repair_npz_file(path: Path) -> Path:
-    """修复已生成的 npz：解剖不变量/跳变检测 -> 坏帧整帧桥接 -> 重算派生数组。
-    输出 <原名>_fixed.npz（原文件不动）。"""
-    with np.load(path) as data:
-        globs = data["global_rot_mats"].astype(np.float64)
-        roots = data["root_positions"].astype(np.float64)
-        fps = float(data["fps"])
-    ts = np.arange(len(roots)) / max(fps, 1.0)
-    bad = _detect_bad_frames(globs, roots)
-    n_bad = int(bad.sum())
-    globs, roots = _bridge_bad_frames(globs, roots, bad)
-    print(f"[repair] 检出坏帧 {n_bad}/{len(roots)}，已桥接")
-    out = path.with_name(path.stem + "_fixed.npz")
-    _derive_and_save(out, globs, roots, ts, f"repaired {path.name}")
-    problems = validate_npz(out)
-    print(f"[repair] {path} -> {out}")
-    print("[repair] npz 校验：" + ("; ".join(problems) if problems else "通过"))
-    return out
+    return path, n, fps
 
 
 def _savgol(arr: np.ndarray, win: int, poly: int) -> np.ndarray:
@@ -1175,6 +1186,7 @@ class Shared:
         self.recording = False
         self.saving = False
         self.recalib = False
+        self.calib_request = False    # GUI/控制台置位 -> worker 跑 A-pose 骨长标定
         self.stop_request = False     # GUI/控制台置位，worker 线程里落盘
         self.quit_after_save = False
         self.rec = Recording()
@@ -1249,11 +1261,27 @@ def worker_loop(sh: Shared, out_dir: Path) -> None:
     fps_counter, fps_t0 = 0, time.monotonic()
     proc_msg = ""
     rec_start_ts = None
+    body_lengths = load_body_lengths()   # 体型标定（S 键 A-pose 采集）
+    if body_lengths:
+        print("[body] 已加载体型标定：torso=%.3fm upper_arm=%.3fm thigh=%.3fm"
+              % (body_lengths["torso"], body_lengths["upper_arm"],
+                 body_lengths["thigh"]))
+    else:
+        print("[body] 未标定体型（预览窗按 S 做 8 秒 A-pose 标定，骨架比例更准）")
+    calib_phase = None         # None / "wait"（走到位倒计时）/ "capture"（采集中）
+    calib_deadline = 0.0
+    calib_frames = []
 
     while not sh.quit.is_set():
         if sh.recalib:
             sh.recalib = False
             aligner.recalibrate()
+        if sh.calib_request:
+            sh.calib_request = False
+            calib_phase = "wait"
+            calib_deadline = time.monotonic() + CALIB_DELAY_SEC
+            print(f"[body] {CALIB_DELAY_SEC:.0f} 秒内走到镜头前、摆好 A-pose"
+                  f"（正对镜头、全身入画）...")
         with sh.lock:
             packet = sh.latest
             sh.latest = None
@@ -1295,6 +1323,34 @@ def worker_loop(sh: Shared, out_dir: Path) -> None:
             wl = np.array([[p.x, p.y, p.z] for p in world_lms], dtype=np.float64)
             vis33 = np.array([getattr(p, "visibility", 1.0) for p in world_lms],
                              dtype=np.float64)
+            # 体型标定：wait 倒计时（走到位）-> capture 采 2 秒 -> 求骨长存盘。
+            # 采集期间用原始 MP world（不做骨长重建）；只收全部所需关键点
+            # 都有效的帧，不足则判失败提示重试。
+            if calib_phase == "wait" and time.monotonic() >= calib_deadline:
+                calib_phase = "capture"
+                calib_deadline = time.monotonic() + CALIB_CAPTURE_SEC
+                calib_frames = []
+                print("[body] 开始采集 A-pose（保持不动）...")
+            if calib_phase == "capture":
+                need = [7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 31, 32]
+                if all(np.all(np.isfinite(wl[i])) for i in need):
+                    calib_frames.append(wl.copy())
+                if time.monotonic() >= calib_deadline:
+                    if len(calib_frames) >= CALIB_MIN_FRAMES:
+                        body_lengths = compute_body_lengths(calib_frames)
+                        save_body_lengths(body_lengths)
+                        print("[body] 标定完成已保存 %s：torso=%.3fm upper_arm=%.3fm "
+                              "forearm=%.3fm thigh=%.3fm shin=%.3fm"
+                              % (BODY_FILE.name, body_lengths["torso"],
+                                 body_lengths["upper_arm"], body_lengths["forearm"],
+                                 body_lengths["thigh"], body_lengths["shin"]))
+                    else:
+                        print(f"[body] 标定失败：有效帧只有 {len(calib_frames)} 帧"
+                              f"（需 ≥{CALIB_MIN_FRAMES}）——确认全身入画后再按 S 重试")
+                    calib_phase = None
+                    calib_frames = []
+            elif body_lengths:
+                wl = rescale_to_body(wl, body_lengths)   # 方向 MP、长度标定
             # 深度反投影：竖屏归一化 -> 横向 -> 深度采样 -> ARKit 世界
             depth_pts = {}
             if pose_lms is not None and depth.size:
@@ -1350,6 +1406,12 @@ def worker_loop(sh: Shared, out_dir: Path) -> None:
                       f"rms={aligner.rms:.2f}m s={aligner.s:.2f} "
                       f"mirror={aligner._last_chosen}"
                       f"{'L' if aligner.mirror is not None else '?'} {proc_msg}")
+        if calib_phase is not None:
+            remain = max(0.0, calib_deadline - time.monotonic())
+            status.append("BODY CALIB " + ("到位倒计时 %.1fs" % remain
+                                           if calib_phase == "wait" else "采集中"))
+        else:
+            status.append("body:calib" if body_lengths else "body:raw  [S calib]")
 
         img = annotate(bgr, pose_lms, smooth_wp, vis33,
                        posed if posed is not None else last_posed,
@@ -1395,7 +1457,7 @@ def _request_stop(sh: Shared, quit_after: bool) -> None:
 
 def gui_loop(sh: Shared, out_dir: Path) -> None:
     """预览线程：显示 + 按键（HighGUI 只在本线程触碰）。"""
-    window = "mocap-recorder (SPACE=rec C=calib Q=quit)"
+    window = "mocap-recorder (SPACE=rec S=calib C=mirror Q=quit)"
     cv2.namedWindow(window, cv2.WINDOW_NORMAL)
     while not sh.quit.is_set():
         with sh.lock:
@@ -1413,14 +1475,16 @@ def gui_loop(sh: Shared, out_dir: Path) -> None:
                 print("[rec] 开始录制")
             else:
                 _request_stop(sh, False)
+        elif key == ord('s'):
+            sh.calib_request = True   # A-pose 体型标定（8 秒）
         elif key in (ord('c'), ord('C')):
             sh.recalib = True
     cv2.destroyAllWindows()
 
 
 def console_loop(sh: Shared, out_dir: Path) -> None:
-    """无预览模式的控制台控制：r=开始/停止录制，q=退出。"""
-    print("控制台命令：r=开始/停止录制，q=退出")
+    """无预览模式的控制台控制：r=开始/停止录制，s=A-pose 体型标定，q=退出。"""
+    print("控制台命令：r=开始/停止录制，s=A-pose 体型标定（8 秒），q=退出")
     while not sh.quit.is_set():
         try:
             cmd = input().strip().lower()
@@ -1428,6 +1492,8 @@ def console_loop(sh: Shared, out_dir: Path) -> None:
             break
         if cmd == "q":
             _request_stop(sh, True)
+        elif cmd == "s":
+            sh.calib_request = True
         elif cmd == "r":
             if not sh.recording and not sh.saving and not sh.stop_request:
                 sh.rec = Recording()
@@ -1473,12 +1539,8 @@ def main() -> None:
     parser.add_argument("--out-dir", default=str(OUT_DIR))
     parser.add_argument("--no-preview", action="store_true", help="不开预览窗，用控制台 r/q 控制")
     parser.add_argument("--selftest", action="store_true", help="跑合成数据自检（无需手机）")
-    parser.add_argument("--repair", metavar="NPZ", help="修复已生成的 npz（跳变桥接），输出 *_fixed.npz")
     args = parser.parse_args()
 
-    if args.repair:
-        repair_npz_file(Path(args.repair))
-        return
     if args.selftest:
         sys.exit(selftest())
 
@@ -1706,25 +1768,6 @@ def selftest() -> int:
     check("污染 2/13 锚点旋转仍准 (<3deg)", rot_err < 3.0, f"err={rot_err:.2f}deg")
     check("污染下 rms < 5cm", bool(np.isfinite(al2.rms)) and al2.rms < 0.05,
           f"rms={al2.rms:.3f}m")
-
-    # 输出端跳变修复：单帧 ~150° 的解算垃圾必须被整帧桥接（2026-10 实测：举平板
-    # 时肩/耳关键点被带偏，胸解算翻转 179°，脸被蒙皮撕扯）
-    print("[2c] 解剖不变量坏帧修复")
-    gt = np.tile(np.eye(3), (12, 27, 1, 1))
-    for t in range(12):
-        gt[t] = rodrigues([0, 1, 0], 0.06 * t)          # 平滑慢转（全身一致）
-    for t in (5, 6, 7):                                  # 坏帧：Spine3 相对骨盆翻转 ~150°
-        gt[t, 4] = rodrigues([0, 1, 0], 2.6) @ gt[t, 4]
-    bad = _detect_bad_frames(gt, np.zeros((12, 3)))
-    # 5/6/7 是垃圾帧，8 是"垃圾->好帧"的退出跳变（一并桥接，锚点取 4 和 9）
-    check("坏帧检出（4 帧）", int(bad.sum()) == 4, f"bad={bad.astype(int)}")
-    fg, _fr = _bridge_bad_frames(gt, np.zeros((12, 3)), bad)
-    bend = _rel_angles(fg[:, 0], fg[:, 4])
-    check("修复后脊柱弯曲 < 100°", float(bend.max()) < 100.0, f"max={bend.max():.1f}°")
-    steps = _rel_angles(fg[:-1, 4], fg[1:, 4])
-    check("修复后单帧步进 < 60°", float(steps.max()) < 60.0, f"max={steps.max():.1f}°")
-    check("修复不碰好帧（首帧不变）",
-          bool(np.allclose(fg[0], gt[0], atol=1e-9)))
 
     print()
     if failures:
