@@ -1,8 +1,9 @@
 class_name FramePublisher
 extends RefCounted
 
-# 回传：把整个 Godot 窗口渲染结果（相机背景+模型+手部覆盖+标签）编码成 JPEG，
-# 通过 WebSocket 推给统一中继服务器（server.py）的 /publish，再由 iPhone 订阅显示。
+# 回传：把串流合成视口（receiver 的 stream_viewport：相机背景+模型+手部覆盖+气泡）
+# 渲染结果编码成 JPEG，通过 WebSocket 推给统一中继服务器（server.py）的 /publish，
+# 再由 iPhone 订阅显示。串流视口分辨率只由回传长边决定，与桌面窗口大小彻底解耦。
 #
 # 回传参数（长边上限/帧率/码率）由手机端在面板里配置，经中继转发文本
 # {"type":"stream_settings", "return":{...}} 下发（见 receiver.gd 的 _on_stream_settings）。
@@ -12,9 +13,9 @@ const RETURN_WS_URL := "ws://127.0.0.1:8765/publish"
 const RETURN_DEFAULT_LONG_SIDE := 1920
 const RETURN_DEFAULT_FPS := 30
 const RETURN_DEFAULT_JPEG_QUALITY := 0.9
-# 回传画面长边上限：stretch=canvas_items 时渲染分辨率=窗口物理分辨率，
-# 窗口最大化（如 4K）会让 get_image() 直接抓回 4K 帧并把单帧 JPEG 推到 1~2MB。
-# 手机屏幕 ~460ppi，长边 1920 已是视频可分辨极限（1080p 级别，Moonlight 同级）
+# 回传画面长边上限：串流视口按该值建（receiver._resize_stream_viewport），
+# 与桌面窗口大小无关。手机屏幕 ~460ppi，长边 1920 已是视频可分辨极限
+#（1080p 级别，Moonlight 同级）
 const RETURN_MIN_LONG_SIDE := 240
 const RETURN_MAX_LONG_SIDE_LIMIT := 4096
 # 码率闭环：每秒用实测平均帧体积与目标比较，偏差超 ±20% 才调一档质量（0.05），
@@ -40,6 +41,7 @@ var target_frame_bytes := 0  # >0 时按实测帧均值闭环逼近目标码率
 var measured_mbps := 0.0     # 闭环窗口内的实测码率（HUD 显示用）
 
 var _owner: Node
+var _source_viewport: Viewport  # 串流合成视口（抓帧目标，由 receiver 注入）
 var _reconnect_timer := 0.0
 var _last_capture_ms := 0
 var _bitrate_timer := 0.0
@@ -55,8 +57,9 @@ var _encode_mutex := Mutex.new()
 var _encode_result := PackedByteArray()
 
 
-func setup(owner_node: Node) -> void:
+func setup(owner_node: Node, source_viewport: Viewport) -> void:
 	_owner = owner_node
+	_source_viewport = source_viewport
 
 
 func connect_socket() -> void:
@@ -132,10 +135,10 @@ func _update_bitrate_loop(delta: float) -> void:
 	_frames_in_window = 0
 
 
-# 在每帧渲染结束后抓取整个窗口内容（含相机背景、模型、手部覆盖与标签），
+# 在每帧渲染结束后抓取串流合成视口（含相机背景、模型、手部覆盖与气泡），
 # GPU 读回后交编码线程，编码完成由 poll() 在主线程发送。
 func capture_and_send() -> void:
-	if not connected or _owner == null:
+	if not connected or _source_viewport == null:
 		return
 	var now := Time.get_ticks_msec()
 	if now - _last_capture_ms < capture_ms:
@@ -146,20 +149,15 @@ func capture_and_send() -> void:
 	if socket.get_current_outbound_buffered_amount() > maxi(_last_jpeg_bytes * 2, BACKLOG_SKIP_BYTES_MIN):
 		return
 	_last_capture_ms = now
-	var img := _owner.get_viewport().get_texture().get_image()
+	var img := _source_viewport.get_texture().get_image()
 	if img == null or img.is_empty():
 		return
-	# get_window/content_scale 只能主线程访问，编码线程要用的窗口参数在这里取好
-	var base: Vector2 = _owner.get_window().content_scale_size
-	if base.x <= 0.0 or base.y <= 0.0:
-		base = Vector2(720.0, 1280.0)
-	var keep_aspect := _owner.get_window().content_scale_aspect == Window.CONTENT_SCALE_ASPECT_KEEP
-	_encode_task_id = WorkerThreadPool.add_task(_encode_frame.bind(img, base, keep_aspect))
+	_encode_task_id = WorkerThreadPool.add_task(_encode_frame.bind(img))
 
 
 # 编码线程体：只用参数和成员标量，不碰 _owner/场景树。
-func _encode_frame(img: Image, base: Vector2, keep_aspect: bool) -> void:
-	var clamped := _clamp_image(img, base, keep_aspect)
+func _encode_frame(img: Image) -> void:
+	var clamped := _clamp_image(img)
 	var jpeg := clamped.save_jpg_to_buffer(jpeg_quality)
 	_encode_mutex.lock()
 	_encode_result = jpeg
@@ -185,23 +183,9 @@ func _collect_encoded_frame() -> void:
 		_frames_in_window += 1
 
 
-# 把回传帧限制在固定码率预算内：先裁掉 canvas_items + aspect=keep 产生的信箱黑边，
-# 再把长边压回 max_long_side。保证回传码率与窗口大小解耦，
-# 默认 720x1280 窗口时本函数为纯透传（无裁剪、无缩放、无行为变化）。
-# base/keep_aspect 由主线程抓帧时取好传入：编码线程不得访问 _owner/窗口。
-func _clamp_image(img: Image, base: Vector2, keep_aspect: bool) -> Image:
-	var win := img.get_size()
-	if win.x <= 0.0 or win.y <= 0.0:
-		return img
-	if keep_aspect:
-		var scale := minf(win.x / base.x, win.y / base.y)
-		if scale > 0.0:
-			var cw := int(base.x * scale)
-			var ch := int(base.y * scale)
-			var ox := (int(win.x) - cw) / 2
-			var oy := (int(win.y) - ch) / 2
-			if cw > 0 and ch > 0 and (ox > 0 or oy > 0 or cw != int(win.x) or ch != int(win.y)):
-				img = img.get_region(Rect2i(ox, oy, cw, ch))
+# 长边压回 max_long_side：正常情况下串流视口就是按该值建的，此处为纯透传，
+# 仅兜底手机端中途下调分辨率与视口重建完成之间的竞态帧。
+func _clamp_image(img: Image) -> Image:
 	var longest := maxi(img.get_width(), img.get_height())
 	if longest > max_long_side:
 		var s := float(max_long_side) / float(longest)

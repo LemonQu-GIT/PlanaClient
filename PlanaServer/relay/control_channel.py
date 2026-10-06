@@ -95,6 +95,44 @@ def set_mesh_visible_threadsafe(node_name: str, visible: bool):
         set_mesh_visible(node_name, visible), _MAIN_LOOP)
 
 
+async def show_dialog(text: str, duration: float = 0.0) -> int:
+    """模型头顶冒泡显示一句话（Godot 端二维气泡框，始终面向镜头，见
+    dialog_bubble.gd）。台词气泡会跟随模型头顶（头部骨骼逐帧投影）。
+
+    duration <= 0：常驻显示，直到下一次 show_dialog / hide_dialog（开口时用）；
+    duration > 0：显示 duration 秒后自动淡出（说完话续期时用；文本相同只
+    刷新淡出倒计时，不重播弹入动画）。text 为空等价 hide_dialog。
+    返回送达数量，0 表示 Godot 未接入。
+    """
+    command = {
+        "type": "show_dialog",
+        "text": str(text),
+        "duration": max(0.0, float(duration)),
+    }
+    return await send_command(command)
+
+
+def show_dialog_threadsafe(text: str, duration: float = 0.0):
+    """线程侧入口（如 ASR/AI 线程调用）：把 show_dialog 提交到服务器事件循环。
+    返回 concurrent.futures.Future，不关心结果可以不等待。"""
+    if _MAIN_LOOP is None:
+        raise RuntimeError("control channel not started (server not running)")
+    return asyncio.run_coroutine_threadsafe(
+        show_dialog(text, duration), _MAIN_LOOP)
+
+
+async def hide_dialog() -> int:
+    """立即隐藏头顶台词气泡。返回送达数量，0 表示 Godot 未接入。"""
+    return await send_command({"type": "hide_dialog"})
+
+
+def hide_dialog_threadsafe():
+    """线程侧入口：把 hide_dialog 提交到服务器事件循环。"""
+    if _MAIN_LOOP is None:
+        raise RuntimeError("control channel not started (server not running)")
+    return asyncio.run_coroutine_threadsafe(hide_dialog(), _MAIN_LOOP)
+
+
 async def _handle_control_client(websocket) -> None:
     """控制通道端点（/control）：Godot 或手动测试客户端。"""
     log("control client connected", "INFO", save=False)

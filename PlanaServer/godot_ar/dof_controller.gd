@@ -32,13 +32,14 @@ var dof_amount := 0.0                # 景深总量 0~1（模型不可见时淡�
 
 var _skeleton: Skeleton3D
 var _camera: Camera3D
-var _owner: Node
-var _image_size := Vector2i.ZERO     # 相机图尺寸缓存（blur_texel 换算用）
+var _camera_view: TextureRect      # 背景显示节点（全幅），其尺寸即合成画布尺寸
+var _image_size := Vector2i.ZERO   # 相机图尺寸缓存（blur_texel 换算用）
+var _canvas_size := Vector2i.ZERO  # 合成画布尺寸缓存（随串流分辨率变化）
 var _model_viewport: SubViewport
 var _model_viewport_size := Vector2i.ZERO
 
 
-func build(camera_view: TextureRect, camera: Camera3D, owner_node: Node, depth_uv_rotation: int) -> void:
+func build(camera_view: TextureRect, camera: Camera3D, depth_uv_rotation: int) -> void:
 	var shader := Shader.new()
 	shader.code = ARShadersLib.BG_DOF_SHADER_SRC
 	material = ShaderMaterial.new()
@@ -48,8 +49,8 @@ func build(camera_view: TextureRect, camera: Camera3D, owner_node: Node, depth_u
 	material.set_shader_parameter("max_blur_px", DOF_MAX_BLUR_PX)
 	material.set_shader_parameter("near_sharp_margin", DOF_NEAR_SHARP_MARGIN)
 	camera_view.material = material
+	_camera_view = camera_view
 	_camera = camera
-	_owner = owner_node
 
 
 func set_skeleton(value: Skeleton3D) -> void:
@@ -60,7 +61,7 @@ func set_skeleton(value: Skeleton3D) -> void:
 # dof_amount 每帧随背景一起更新；胶囊与相机基由 cast_shadow_controller 同步写入
 # 背景与模型两份材质。对焦距离 = 模型最近表面，因此模型层模糊只落在「比对焦面
 # 远出近场清晰容差」的身体部分（镜头贴近时的躯干/腿脚、伸向镜头的手反衬出的身体）。
-func build_model_layer(model_view: TextureRect, viewport: SubViewport, owner_node: Node) -> void:
+func build_model_layer(model_view: TextureRect, viewport: SubViewport) -> void:
 	var shader := Shader.new()
 	shader.code = ARShadersLib.MODEL_DOF_SHADER_SRC
 	model_material = ShaderMaterial.new()
@@ -70,7 +71,6 @@ func build_model_layer(model_view: TextureRect, viewport: SubViewport, owner_nod
 	model_material.set_shader_parameter("near_sharp_margin", DOF_NEAR_SHARP_MARGIN)
 	model_view.material = model_material
 	_model_viewport = viewport
-	_owner = owner_node
 
 
 # 首次接入深度纹理（1x1 占位）
@@ -207,16 +207,20 @@ func _ray_capsules_min_hit(origin: Vector3, dir: Vector3, bones: PackedVector3Ar
 
 
 # blur_texel = 画布像素 → 相机图 UV 的换算系数（COVERED 显示尺寸的倒数），
-# 相机图尺寸变化时才重算
+# 相机图或画布尺寸变化时才重算。画布 = camera_view 的实际尺寸（全幅锚点下
+# 等于串流合成视口分辨率），不再依赖窗口 content_scale
 func _update_blur_texel(image_size: Vector2) -> void:
 	if image_size.x <= 1 or image_size.y <= 1:
 		return
-	if image_size == Vector2(_image_size):
+	if _camera_view == null:
+		return
+	var canvas := _camera_view.size
+	if canvas.x <= 1.0 or canvas.y <= 1.0:
+		return
+	if image_size == Vector2(_image_size) and canvas == Vector2(_canvas_size):
 		return
 	_image_size = Vector2i(image_size)
-	var canvas := Vector2(_owner.get_window().content_scale_size)
-	if canvas.x <= 0.0 or canvas.y <= 0.0:
-		canvas = Vector2(720.0, 1280.0)
+	_canvas_size = Vector2i(canvas)
 	var fs := Vector2(image_size)
 	var cover := maxf(canvas.x / fs.x, canvas.y / fs.y)
 	var displayed := fs * cover

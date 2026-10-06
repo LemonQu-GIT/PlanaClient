@@ -89,11 +89,7 @@ DEFAULTS = {
         "talk_frequency": "normal",
         # 触发去抖：最后一次触发（用户开口/成句/摸头）后安静多少秒才交给 AI
         "trigger_quiet_sec": 2.0,
-        # 长期记忆检索用的 embedding 服务（OpenAI 兼容 /v1/embeddings）
-        "embedding_endpoint": "http://127.0.0.1:8002/v1/embeddings",
-        "embedding_model": "bge-small-zh-v1.5",
-        "embedding_api_key": "embedding-api-key",
-        # 长期记忆与对话上下文的存放目录
+        # 长期记忆（memory.md）与对话上下文的存放目录
         "memory_dir": "./memory",
         # 控制大脑/对话模型保留的最近消息条数
         "max_recent": 15,

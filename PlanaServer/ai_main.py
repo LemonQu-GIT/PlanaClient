@@ -15,13 +15,13 @@
   没接入 /audio 时整个 AI 循环待机，连上后自动恢复。
   先过"大脑"模型（control）：带工具调用，输出行为 JSON
   （chat/motion/schedule/expression/eyesight）；
-  chat 行为再交给"对话"模型生成回复（带相关长期记忆检索），最后
+  chat 行为再交给"对话"模型生成回复（system prompt 带全量长期记忆），最后
   GPT-SoVITS 合成语音推流到手机（/audio 下行），推流中按 RMS 驱动 "あ" 口型。
-  长期记忆：对话后由 LLM 抽取值得保存的信息写入 FAISS（memory_utils.py），
-  对话前按大脑给的 info 检索注入。桌宠特有的移动/爬窗等动作不做。
+  长期记忆：memory.md 一行一条存 memory_dir（memory_utils.py），每轮全量
+  注入对话 system prompt，对话后由 LLM 抽取新条目（带查重）。
+  桌宠特有的移动/爬窗等动作不做。
 
-GPT-SoVITS API 服务器由用户自行启动（推荐命令见 relay/tts_client.py 文件头；
-长期记忆还需要 embedding 服务，见 config.json 的 llm.embedding_endpoint）。
+GPT-SoVITS API 服务器由用户自行启动（推荐命令见 relay/tts_client.py 文件头）。
 Qwen3-ASR 转写同样走独立进程 `python asr_api.py`（HTTP API + Qwen3-ASR-0.6B，
 relay/audio_relay.py 经 HTTP 调用它；服务没开时只影响语音转写，其余照常）。
 ARDY 动作模型不在本进程加载：另开终端跑 `python ardy_api_server.py`
@@ -58,6 +58,8 @@ LIP_MAX = 0.7               # 口型强度上限
 LIP_GAIN = 4.0              # RMS -> 表情值的增益（语音块 RMS 通常 0.02~0.25）
 LIP_SMOOTH = 1.0            # 每块（200ms）向目标值趋近的比例，平滑口型
 LIP_RELEASE_SEC = 0.0       # 说完后台嘴的渐变时长
+
+DIALOG_HOLD_SEC = 6.0       # 说完话头顶气泡停留基数（秒），长句按字数延长
 
 EXPR_FADE_SEC = 0.5         # expression 行为的表情渐变时长（秒），避免变脸瞬跳
 EYESIGHT_MODES = ("gaze", "idle", "up", "down", "left", "right",
@@ -162,12 +164,17 @@ async def _speak_text(text: str) -> bool:
 
     async with _speak_lock:
         ai_utils.log(f"ai_main: speaking: {speak_text}", "EVENT")
+        # 头顶冒泡：开口即常驻显示台词（模型头顶气泡框，始终面向镜头）；
+        # 说完按字数停留几秒自动淡出。TTS 失败也照常显示——听不到声音
+        # 至少能看到台词。文本相同的二次下发只续期，不重播弹入动画。
+        await control_channel.show_dialog(speak_text)
         drive, rest = _make_mouth_driver()
         async with _brain.thinking("TTS 合成语音"):
             pcm = await tts_client.synthesize_pcm(speak_text)
         if not pcm:
             ai_utils.log("ai_main: TTS failed (GPT-SoVITS API started? "
                          "see relay/tts_client.py header)", "ERROR")
+            await control_channel.show_dialog(speak_text, DIALOG_HOLD_SEC)
             return False
         # 说话期间动作切到"边说边打手势"；说完随机回到编排池（跳跃/走动/跳舞/待机）。
         # npz 播放期间不动 prompt（Godot 在播离线动作，实时流被忽略）
@@ -177,6 +184,8 @@ async def _speak_text(text: str) -> bool:
         await rest()
         if not _npz_playing:
             await ardy_motion.set_prompt(random.choice(MOTION_REPERTOIRE))
+        hold = min(12.0, DIALOG_HOLD_SEC + 0.08 * len(speak_text))
+        await control_channel.show_dialog(speak_text, hold)
         if not sent:
             ai_utils.log("ai_main: phone audio not on /audio, speech not delivered",
                          "WARNING", save=False)
@@ -215,6 +224,7 @@ async def _play_npz_on_godot_connect() -> None:
     重连也重放（Godot 重启后动作从头循环）；期间 _npz_playing 置位，
     动作编排与大脑 motion 行为自动让位。发 0.5s 轮询足够，不值得动 relay。
     """
+
     if not GODOT_CONNECT_NPZ:
         return
     path = (Path(__file__).resolve().parent /
@@ -344,18 +354,30 @@ async def ai_brain_core() -> None:
         await asyncio.to_thread(
             ai_utils.save_context, control_messages, "control_context")
 
+    # 长期记忆整块并入对话 system prompt（全量在场，无检索环节）
+    async with _brain.thinking("MEMORY 记忆库加载"):
+        manager = await asyncio.to_thread(memory_utils.MemoryManager)
+        mem_prompt = manager.get_memory_prompt()
+    if mem_prompt:
+        _brain.stage("✓", "MEMORY",
+                     f"记忆库 {len(manager.entries)} 条，全量注入")
+    else:
+        _brain.stage("✓", "MEMORY", "记忆库为空")
+    chat_sys_prompt = ai_utils.chat_sys_prompt + \
+        (f"\n\n{mem_prompt}" if mem_prompt else "")
+
     fcm_chat = await asyncio.to_thread(ai_utils.load_context, "chat_context")
     if fcm_chat:
         chat_messages: list[ChatCompletionMessageParam] = fcm_chat
+        # 上次保存的 system 消息里是旧记忆快照，刷成当前内容
+        if chat_messages and chat_messages[0].get("role") == "system":
+            chat_messages[0]["content"] = chat_sys_prompt
     else:
         chat_messages: list[ChatCompletionMessageParam] = [
             {"role": "system", "content": chat_sys_prompt}]
         await asyncio.to_thread(ai_utils.save_context, chat_messages, "chat_context")
 
     last_activity_time = time.time()
-
-    async with _brain.thinking("MEMORY 记忆库加载"):
-        manager = await asyncio.to_thread(memory_utils.MemoryManager)
 
     base_sleep = _base_sleep_time()
 
@@ -502,41 +524,18 @@ async def ai_brain_core() -> None:
                         if reason:
                             _brain.stage("→", "REASON", str(reason), para=True)
 
-                    # 第一遍：chat 任务先跑对话模型（含记忆检索）拿到回复文本
+                    # 第一遍：chat 任务先跑对话模型（长期记忆已在 system prompt）
+                    # 拿到回复文本
                     for task in control_reply_json:
                         if not isinstance(task, dict) or task.get("action") != "chat":
                             continue
                         reason = task.get("reason", "")
-                        info = task.get("info", []) or []
 
                         ai_utils.log(
                             f"正在处理"
                             f"{'用户消息' if user_triggered and this_round_user_msg else '对话任务'}"
-                            f"，原因: {reason} "
-                            f"{'记忆：' if info else ''}{', '.join(info)}",
+                            f"，原因: {reason}",
                             "EVENT", show=False)
-
-                        if info:
-                            _brain.stage("→", "MEMORY",
-                                         "检索条件：" + _short(", ".join(info), 80))
-                            async with _brain.thinking("MEMORY 检索"):
-                                retrieved_mems = await asyncio.to_thread(
-                                    manager.retrieve_for_chat, info)
-                            if retrieved_mems:
-                                _brain.stage("✓", "MEMORY",
-                                             f"找到 {len(retrieved_mems)} 条相关记忆")
-                                mem_text = "\n".join(
-                                    f"- {m.get('content', '')}" for m in retrieved_mems)
-                                mem_sys_prompt = {
-                                    "role": "system",
-                                    "content": f"[相关历史记忆]:\n{mem_text}",
-                                }
-                                chat_messages.append(
-                                    mem_sys_prompt)  # type:ignore
-                            else:
-                                _brain.stage("✓", "MEMORY", "无相关记忆")
-                        else:
-                            _brain.stage("→", "MEMORY", "无检索条件，跳过")
 
                         chat_frame = _latest_frame()
                         if user_triggered and this_round_user_msg:
@@ -586,21 +585,33 @@ async def ai_brain_core() -> None:
                             async with _brain.thinking("LEARN 整理长期记忆"):
                                 new_memories = await asyncio.to_thread(
                                     manager.generate_memories, mem_for, chat_reply)
+                            added = 0
                             for mem in new_memories:
-                                if isinstance(mem, dict):
-                                    mem_content = mem.get("content")
-                                    if mem_content is None:
-                                        continue
-                                    await asyncio.to_thread(
-                                        manager.add_memory,
-                                        content=mem_content,
-                                        type=mem.get("type", "fact"),
-                                        importance=mem.get("importance", 5),
-                                    )
-                                    ai_utils.log(
-                                        f"新记忆已添加: {mem_content}", "INFO", show=False)
-                                    _brain.stage("✓", "LEARN",
-                                                 f"新记忆：{_short(mem_content, 80)}")
+                                if not isinstance(mem, dict):
+                                    continue
+                                mem_content = await asyncio.to_thread(
+                                    manager.add_memory,
+                                    content=mem.get("content"),
+                                    type=mem.get("type", "fact"),
+                                    importance=mem.get("importance", 5),
+                                )
+                                if not mem_content:  # 空内容或与现有记忆重复
+                                    continue
+                                added += 1
+                                ai_utils.log(
+                                    f"新记忆已添加: {mem_content}", "INFO", show=False)
+                                _brain.stage("✓", "LEARN",
+                                             f"新记忆：{_short(mem_content, 80)}")
+                            if added:
+                                # 新记忆并入对话 system prompt，本轮即生效
+                                chat_sys_prompt = ai_utils.chat_sys_prompt + \
+                                    f"\n\n{manager.get_memory_prompt()}"
+                                if chat_messages and \
+                                        chat_messages[0].get("role") == "system":
+                                    chat_messages[0] = {
+                                        "role": "system",
+                                        "content": chat_sys_prompt,
+                                    }
 
                     # 第二遍：按顺序执行行为（说话/排计划/切动作）
                     for task in control_reply_json:

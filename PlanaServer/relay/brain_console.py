@@ -18,18 +18,26 @@
 log() 打印始终落在滚动区内；终端尺寸变化时整框重建。所有输出（log() 与本类）
 共用 log_util.console_lock 串行化，跨线程不撕裂。退出时解除滚动区域把终端
 还原给用户（atexit）。
+
+渲染线程化：Windows 终端写很慢（一次全量重画 5~30ms），而 relay 的事件循环
+同时负责传感器/回传帧转发，任何在循环线程里的终端写都会变成转发停顿——AI
+决策期间（转圈+流式回显 8fps 重画）曾表现为串流周期性卡顿。因此所有渲染都
+在专用渲染线程执行：本类的事件循环侧 API（round_start/stage/status/set_note/
+thinking）只改 _entries 后 _kick() 置脏，log() 的上屏也经 sink 入队由渲染线程
+统一落盘。渲染线程阻塞自己，永远不阻塞转发循环。
 """
-import asyncio
 import atexit
 import contextlib
 import os
+import queue
 import shutil
 import sys
+import threading
 import time
 import unicodedata
 from datetime import datetime
 
-from .log_util import console_lock
+from .log_util import console_lock, set_console_sink
 
 _SPINNER_CHARS = "|/-\\"
 
@@ -42,6 +50,10 @@ _RED = "\x1b[31m"        # → 准备做 / ✗ 异常
 _DIM = "\x1b[90m"        # 思维链
 
 _MARK_COLOR = {"✓": _GREEN, "→": _RED, "!": _YELLOW, "✗": _RED}
+
+# log_util 日志级别 -> ANSI（渲染线程写滚动日志区用；与 log_util 里 rich 的配色一致）
+_LOG_COLOR = {"INFO": _GREEN, "WARNING": _YELLOW, "EVENT": "\x1b[38;5;215m",
+              "ERROR": _RED, "CRITICAL": "\x1b[1;31m"}
 
 # 超长段落（流式 THINK/REPLY）重排时只取尾部：_wrap 是逐字符 O(n)，流式期间
 # 每次重排都对全量文本跑一遍会随段落增长变成 O(n²)。截尾后行数必然超出内容区
@@ -126,12 +138,78 @@ class BrainConsole:
         self._rows = 0
         self._content_rows = 15          # 内容区行数（随终端高度自适应）
         self._tty = sys.stdout.isatty()
+        self._dirty = False              # 事件循环侧置脏，渲染线程消费
+        self._wake = threading.Event()   # 置脏/停止时唤醒渲染线程
+        self._stopping = False
+        self._log_queue: queue.SimpleQueue = queue.SimpleQueue()  # log() 上屏队列
+        self._render_thread: threading.Thread | None = None
         if self._tty:
             if sys.platform == "win32":
                 os.system("")            # 让老式 conhost 开启 ANSI/VT 转义
             with contextlib.suppress(Exception):
                 sys.stdout.reconfigure(errors="replace")
             atexit.register(self._shutdown)
+            self._render_thread = threading.Thread(
+                target=self._render_loop, daemon=True, name="brain-console")
+            self._render_thread.start()
+            # log() 的控制台上屏交给渲染线程（见模块头），文件落盘仍在调用线程
+            set_console_sink(self._enqueue_log)
+
+    # ---- 渲染线程（唯一允许写终端的地方）----
+
+    def _kick(self) -> None:
+        """内容有变：置脏并唤醒渲染线程。事件循环/工作线程侧只做这两步。"""
+        self._dirty = True
+        self._wake.set()
+
+    def _enqueue_log(self, line: str, event_type: str) -> None:
+        """log_util 的控制台 sink：入队后唤醒渲染线程，本线程绝不写终端。"""
+        self._log_queue.put((line, event_type))
+        self._kick()
+
+    def _flush_log_queue(self) -> None:
+        """把攒下的日志行写进滚动区（须持 console_lock，且先于框渲染）。"""
+        while True:
+            try:
+                line, event_type = self._log_queue.get_nowait()
+            except queue.Empty:
+                break
+            color = _LOG_COLOR.get(event_type.upper(), "")
+            sys.stdout.write(f"{color}{line}{_RESET}\n")
+        sys.stdout.flush()
+
+    def _render_loop(self) -> None:
+        """渲染线程体：置脏/有转圈行/有日志时重画，其余时候挂起零开销。
+
+        转圈行（busy）在框内时要按 ~8fps 持续重画（动画+计时），即使没有新
+        内容；本线程阻塞自己只影响控制台显示，不影响 relay 转发循环。
+        """
+        while not self._stopping:
+            self._wake.wait(0.12)
+            self._wake.clear()
+            if self._stopping:
+                break
+            with console_lock:
+                has_busy = any(e["kind"] == "busy" for e in self._entries)
+                if not self._dirty and not has_busy and self._log_queue.empty():
+                    continue
+                self._dirty = False
+                self._flush_log_queue()
+                self._render()
+
+    def _shutdown(self) -> None:
+        """退出时停渲染线程、把残留日志落盘、解除滚动区域（否则 shell 里
+        滚动会一直只滚框以下的行）。"""
+        self._stopping = True
+        self._wake.set()
+        with contextlib.suppress(Exception):
+            if self._render_thread is not None:
+                self._render_thread.join(timeout=0.5)
+            if self._tty:
+                with console_lock:
+                    self._flush_log_queue()
+                sys.stdout.write("\x1b[r")
+                sys.stdout.flush()
 
     # ---- 终端布局 ----
 
@@ -149,12 +227,6 @@ class BrainConsole:
             f"\x1b[{box_rows + 1};{self._rows}r"     # 滚动区域 = 框以下
             f"\x1b[{box_rows + 1};1H")               # 光标落到日志区顶部
         sys.stdout.flush()
-
-    def _shutdown(self) -> None:
-        """退出时解除滚动区域（否则 shell 里滚动会一直只滚框以下的行）。"""
-        with contextlib.suppress(Exception):
-            sys.stdout.write("\x1b[r")
-            sys.stdout.flush()
 
     # ---- 渲染 ----
 
@@ -244,7 +316,7 @@ class BrainConsole:
             self._entries = [
                 {"kind": "raw", "mark": "", "text": f"触发: {trigger}"}]
             self._status_id = None
-            self._render()
+            self._kick()
 
     def stage(self, mark: str, tag: str, text: str, para: bool = False) -> None:
         """追加一条阶段记录：✓ 完成 / → 准备做 / ! 事件 / ✗ 异常。
@@ -259,7 +331,7 @@ class BrainConsole:
             else:
                 self._entries.append({"kind": "line", "mark": mark, "tag": tag,
                                       "text": str(text)})
-            self._render()
+            self._kick()
 
     def status(self, mark: str, text: str) -> None:
         """待机/休眠等长期状态行：原地更新不叠加（round_start 后重新开行）。"""
@@ -274,7 +346,7 @@ class BrainConsole:
                 self._entries.append(entry)
             else:
                 entry["mark"], entry["text"] = mark, str(text)
-            self._render()
+            self._kick()
 
     def set_note(self, key: str, text: str) -> None:
         """更新/清除一条框头备注（relay 带宽统计等）；text 为空表示清除。"""
@@ -284,7 +356,7 @@ class BrainConsole:
                 self._notes[key] = text
             else:
                 self._notes.pop(key, None)
-            self._render()
+            self._kick()
 
     @contextlib.asynccontextmanager
     async def thinking(self, label: str, stream: bool = False):
@@ -292,37 +364,22 @@ class BrainConsole:
 
         stream=True 时 yield 一个 _StreamPrinter（作为 on_delta 回调传给
         run_llm_with_tools）：思维链/正文增量以 → THINK / → REPLY 段落实时
-        续进框内，转圈行照常计时。
+        续进框内，转圈行照常计时。转圈动画与流式回显的重画全部由渲染线程
+        按 ~8fps 驱动（历史上 spin() 跑在事件循环里，决策期间周期性阻塞转发）。
         """
         tag, _, rest = str(label).partition(" ")
         entry = {"kind": "busy", "tag": tag if rest else "",
                  "label": rest or tag, "t0": time.monotonic()}
         with console_lock:
             self._entries.append(entry)
-            self._render()
-
-        async def spin() -> None:
-            while True:
-                await asyncio.sleep(0.12)
-                # 渲染持锁：与工作线程的增量追加、log() 输出互斥（与模块头
-                # "共用 console_lock 串行化"的约定一致），锁内只有轻渲染
-                with console_lock:
-                    self._render()   # 耗时/转圈字符在渲染时重算
-
-        task = asyncio.create_task(spin())
-        printer = _StreamPrinter(self) if stream else None
+            self._kick()
         try:
-            yield printer
+            yield _StreamPrinter(self) if stream else None
         finally:
-            if printer is not None:
-                printer.close()
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
             with console_lock:
                 if entry in self._entries:
                     self._entries.remove(entry)
-                self._render()
+                self._kick()
 
 
 class _StreamPrinter:
@@ -344,11 +401,9 @@ class _StreamPrinter:
             return
         if not text:
             return
-        # 只攒文本，绝不在这里渲染。本回调跑在 LLM 的工作线程里，若每个 delta
-        # 全量重画终端（O(段落长度) 逐字符重排 + Windows 控制台慢 flush），
-        # 控制台写队列会被灌满：事件循环上 spin()/log() 的控制台写跟着排队
-        # 阻塞，而循环线程一阻塞整个转发循环（传感器/回传帧）就冻结——表现
-        # 为 AI 每次决策期间串流延迟飙升。增量由 spin() 以 ~8fps 统一重画。
+        # 只攒文本+置脏，绝不在这里渲染。本回调跑在 LLM 的工作线程里，若每个
+        # delta 全量重画终端（O(段落长度) 逐字符重排 + Windows 控制台慢 flush），
+        # 控制台写会拖住整个进程；渲染由渲染线程以 ~8fps 统一执行。
         with console_lock:
             if not self._brain._tty:
                 return
@@ -362,6 +417,10 @@ class _StreamPrinter:
                 self._brain._entries.append(self._entry)
             else:
                 self._entry["text"] += text
+            self._brain._kick()
+
+    def close(self) -> None:
+        self._kind, self._entry = None, None
 
     def close(self) -> None:
         self._kind, self._entry = None, None

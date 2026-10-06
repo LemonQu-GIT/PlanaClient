@@ -16,6 +16,7 @@ const HAND_OVERLAY_SCRIPT := preload("res://hand_overlay.gd")
 const CHARACTER_CONTROLLER_SCRIPT := preload("res://character_controller.gd")
 const SKIRT_CLOTH_SCRIPT := preload("res://skirt_cloth.gd")
 const SPRING_BONES_SCRIPT := preload("res://spring_bones.gd")
+const DIALOG_BUBBLE_SCRIPT := preload("res://dialog_bubble.gd")
 
 # 拆分出的模块（preload 引用，避免依赖 class_name 全局缓存）
 const SensorClientScript := preload("res://sensor_client.gd")
@@ -115,6 +116,11 @@ var model_view := TextureRect.new()
 var camera_view := TextureRect.new()
 var status_label := Label.new()
 var hand_overlay: Control
+var dialog_bubble  # 头顶冒泡对话框（dialog_bubble.gd，AI 说话台词）
+# 串流合成视口：整个 AR 画面（背景+相机+模型+覆盖层）的渲染目标，分辨率只由
+# 手机端下发的回传长边决定，与桌面窗口大小彻底解耦；桌面窗口只是它的显示面
+var stream_viewport: SubViewport
+var stream_display := TextureRect.new()  # 串流画面在桌面窗口里的预览显示面
 
 # 角色动画 / 物理模拟
 var character_controller  # 角色控制器（character_controller.gd 的实例）
@@ -156,6 +162,7 @@ func _ready() -> void:
 	_build_interface()
 	_build_preview()
 	_build_hand_overlay()
+	_build_dialog_bubble()
 	sensor_client.frame_received.connect(_on_sensor_frame)
 	sensor_client.touch_received.connect(_on_touch_message)
 	sensor_client.settings_received.connect(_on_stream_settings)
@@ -172,7 +179,7 @@ func _ready() -> void:
 		character_controller.hand_look_provider = hand_client.get_hand_anchors
 		# 戳一戳检测：食指尖位置/伸直判定获取方式
 		character_controller.hand_index_provider = hand_client.get_index_tips
-	frame_publisher.setup(self)
+	frame_publisher.setup(self, stream_viewport)
 	frame_publisher.connect_socket()
 	RenderingServer.frame_post_draw.connect(_on_frame_post_draw)
 	set_process(true)
@@ -180,11 +187,19 @@ func _ready() -> void:
 
 
 func _build_interface() -> void:
+	# 串流合成视口：整个 AR 画面画在这个独立分辨率的 SubViewport 里（手机端
+	# 下发回传设置时经 _resize_stream_viewport 重建），桌面窗口大小不再影响
+	# 串流分辨率；窗口里只放一个预览显示面 + HUD
+	stream_viewport = SubViewport.new()
+	stream_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	add_child(stream_viewport)
+	_resize_stream_viewport()
+
 	var background := ColorRect.new()
 	background.color = Color("#080b10")
 	background.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	background.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	add_child(background)
+	stream_viewport.add_child(background)
 
 	camera_view.name = "LiveCamera"
 	camera_view.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -194,11 +209,11 @@ func _build_interface() -> void:
 	camera_view.modulate = Color.WHITE
 	camera_view.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	camera_view.visible = true
-	add_child(camera_view)
+	stream_viewport.add_child(camera_view)
 	camera_texture = ImageTexture.create_from_image(Image.create(1, 1, false, Image.FORMAT_RGB8))
 	camera_view.texture = camera_texture
 	dof = DofControllerScript.new()
-	dof.build(camera_view, virtual_camera, self, DepthDataScript.DEPTH_UV_ROTATION)
+	dof.build(camera_view, virtual_camera, DepthDataScript.DEPTH_UV_ROTATION)
 
 	# 模型层显示节点：透明 SubViewport 渲染的模型经它合成到背景上，材质挂模型
 	# 层景深（dof.build_model_layer）。不用 SubViewportContainer 直接显示，是因为
@@ -209,9 +224,21 @@ func _build_interface() -> void:
 	model_view.stretch_mode = TextureRect.STRETCH_SCALE
 	model_view.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
 	model_view.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	add_child(model_view)
+	stream_viewport.add_child(model_view)
 
-	# 左上角极简 HUD（NVIDIA 风格）：单行小字 = 状态 / FPS / 手数，黑描边保证亮背景下可读
+	# 桌面显示面：把串流视口画面铺进窗口（串流画布与设计画布同为 9:16，不会
+	# 出现内层信箱），只做本地预览，与串流分辨率无关
+	stream_display.name = "StreamDisplay"
+	stream_display.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	stream_display.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	stream_display.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	stream_display.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
+	stream_display.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	stream_display.texture = stream_viewport.get_texture()
+	add_child(stream_display)
+
+	# 左上角极简 HUD（NVIDIA 风格）：单行小字 = 状态 / FPS / 手数，黑描边保证亮背景下可读。
+	# 挂在根视口（桌面调试信息），不进串流画面
 	status_label.position = Vector2(10, 8)
 	status_label.add_theme_font_size_override("font_size", 14)
 	status_label.add_theme_color_override("font_color", Color("#8ef0c7"))
@@ -227,7 +254,7 @@ func _build_preview() -> void:
 	preview_viewport.size = _canvas_size()
 	preview_viewport.msaa_3d = Viewport.MSAA_4X
 	# SubViewport 挂在根节点下只负责渲染（不经容器显示），画面由 model_view 合成；
-	# 尺寸每帧与画布同步（原 SubViewportContainer.stretch 的职责）
+	# 尺寸每帧与串流画布同步（原 SubViewportContainer.stretch 的职责）
 	add_child(preview_viewport)
 	preview_viewport.add_child(world_root)
 	model_view.texture = preview_viewport.get_texture()
@@ -268,7 +295,7 @@ func _build_preview() -> void:
 	dof.set_skeleton(model_stage.skeleton)
 	# 模型层景深：与背景共享对焦距离/景深总量（须先于 cast_shadow.build，
 	# 后者要把胶囊/相机基写进 dof.model_material）
-	dof.build_model_layer(model_view, preview_viewport, self)
+	dof.build_model_layer(model_view, preview_viewport)
 
 	# 模型投影阴影：把骨骼胶囊在最强关键光下的剪影投到带深度的摄像头背景上
 	# （复用背景景深材质，逐帧解析骨架 → 胶囊 → 着色器 uniform）
@@ -276,7 +303,7 @@ func _build_preview() -> void:
 	cast_shadow.build([dof.material, dof.model_material], virtual_camera, model_stage.skeleton, preview_viewport, DepthDataScript.DEPTH_UV_SCALE)
 	# Halo 辉光：掩码视口 + 合成层加法混合（须在 occlusion.prepare 之后，材质工厂才可用）
 	halo_glow = HaloGlowScript.new()
-	halo_glow.build(self, model_stage, occlusion, virtual_camera)
+	halo_glow.build(stream_viewport, camera_view, model_stage, occlusion, virtual_camera)
 	halo_glow.process(_canvas_size())
 	_setup_character_controller()
 	_setup_motion_client()
@@ -291,7 +318,20 @@ func _build_hand_overlay() -> void:
 	hand_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	hand_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	hand_overlay.set_draw_enabled(SHOW_HAND_OVERLAY)
-	add_child(hand_overlay)
+	stream_viewport.add_child(hand_overlay)
+
+
+func _build_dialog_bubble() -> void:
+	# 头顶冒泡对话框（AI 说话台词，show_dialog 命令驱动）：屏幕空间 2D Control，
+	# 锚点 = 头部骨骼逐帧投影，天然始终面向镜头。挂在串流画布最顶层（手部叠加层之上）
+	dialog_bubble = DIALOG_BUBBLE_SCRIPT.new()
+	dialog_bubble.name = "DialogBubble"
+	dialog_bubble.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	dialog_bubble.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	stream_viewport.add_child(dialog_bubble)
+	dialog_bubble.setup(model_stage.skeleton, virtual_camera)
+	# 串流画布比设计画布大时像素指标等比放大，保持画面内相对大小
+	dialog_bubble.set_ui_scale(_stream_ui_scale())
 
 
 func _setup_character_controller() -> void:
@@ -383,11 +423,13 @@ func _setup_spring_bones() -> void:
 
 
 func _process(delta: float) -> void:
-	# 模型视口分辨率跟随画布（原 SubViewportContainer.stretch 的职责），保证
+	# 模型视口分辨率跟随串流画布（原 SubViewportContainer.stretch 的职责），保证
 	# 1:1 像素映射——贴地/手部碰撞球都依赖 virtual_camera.unproject 的视口尺寸
 	var canvas := _canvas_size()
 	if preview_viewport.size != canvas:
 		preview_viewport.size = canvas
+		# 渲染目标随尺寸重建，旧纹理会失效成白图，必须重抓（同 halo_glow 的掩码视口）
+		model_view.texture = preview_viewport.get_texture()
 	model_stage.update_halo(delta)
 	if halo_glow != null:
 		halo_glow.process(canvas)
@@ -500,13 +542,42 @@ func _on_frame_post_draw() -> void:
 	frame_publisher.capture_and_send()
 
 
-# 画布设计尺寸（stretch=canvas_items 下 Control 坐标系的大小），模型视口须与
-# 之一致才能保证 1:1 像素映射
+# 串流画布尺寸（stream_viewport 的渲染分辨率）：只由手机端下发的回传长边决定，
+# 与桌面窗口大小无关；模型视口与覆盖层画布须与之一致，才能保证 unproject/贴地/
+# 手部碰撞球的 1:1 像素映射
 func _canvas_size() -> Vector2i:
-	var sz := get_window().content_scale_size
+	var sz := stream_viewport.size
 	if sz.x <= 0 or sz.y <= 0:
 		return Vector2i(720, 1280)
 	return sz
+
+
+# 串流视口分辨率：长边 = 手机端下发的回传长边（默认 1920），短边按设计画布
+#（竖屏 9:16）比例推算。桌面窗口大小不参与，串流分辨率与窗口彻底解耦
+func _resize_stream_viewport() -> void:
+	var design := get_window().content_scale_size
+	if design.x <= 0 or design.y <= 0:
+		design = Vector2i(720, 1280)
+	var long_side := frame_publisher.max_long_side
+	var target := Vector2i(
+		maxi(int(round(float(long_side) * float(design.x) / float(design.y))), 1),
+		long_side)
+	if stream_viewport.size == target:
+		return
+	stream_viewport.size = target
+	# 渲染目标随尺寸重建，旧纹理会失效成白图，必须重抓（同 halo_glow 的掩码视口）
+	stream_display.texture = stream_viewport.get_texture()
+	if dialog_bubble != null:
+		dialog_bubble.set_ui_scale(_stream_ui_scale())
+
+
+# 串流画布相对设计画布的缩放：覆盖层的像素指标（气泡字号/边距等）按此缩放，
+# 画面内相对大小与设计分辨率一致
+func _stream_ui_scale() -> float:
+	var design := get_window().content_scale_size
+	if design.x <= 0 or stream_viewport == null or stream_viewport.size.x <= 0:
+		return 1.0
+	return float(stream_viewport.size.x) / float(design.x)
 
 
 # 从摄像头画面估计环境色温：小图平均色 -> 亮度归一（只取色相，不改变模型亮度）
@@ -667,6 +738,8 @@ func _apply_pan_motion(relative: Vector2) -> void:
 
 func _on_stream_settings(message: Dictionary) -> void:
 	frame_publisher.apply_stream_settings(message)
+	# 回传长边可能变化：串流视口随之重建（模型视口在 _process 里跟随串流画布）
+	_resize_stream_viewport()
 
 
 # ---------- 模型位置上报：/control -> Python -> 手机 /audio，空间音频声源坐标 ----------
@@ -778,6 +851,15 @@ func _on_control_command(message: Dictionary) -> void:
 					"node": mesh_name,
 					"found": mesh != null,
 				})
+		"show_dialog":
+			# AI 说话冒泡（ai_main._speak_text）：模型头顶显示台词气泡。
+			# duration<=0 常驻；>0 显示指定秒数后自动淡出（协议见 dialog_bubble.gd 头）
+			if dialog_bubble != null:
+				dialog_bubble.show_dialog(
+					str(message.get("text", "")), float(message.get("duration", 0.0)))
+		"hide_dialog":
+			if dialog_bubble != null:
+				dialog_bubble.hide_dialog()
 		"list_shapes":
 			# 调试（send_expression.py --list）：收集模型实际加载的形态键
 			#（跨网格去重 + 命中网格数），附 expression_catalog.gd 的目录信息
@@ -792,10 +874,10 @@ func _on_control_command(message: Dictionary) -> void:
 					"shapes": _collect_shape_info(shape_root),
 				})
 		"screenshot":
-			# 调试（send_expression.py --snap 路径）：当前视口存 PNG（存 Godot 本机）。
-			# 与手机端看到的 AR 合成画面同源（同一主视口）。
+			# 调试（send_expression.py --snap 路径）：当前串流合成画面存 PNG（存 Godot 本机）。
+			# 与手机端看到的 AR 合成画面同源（同一串流合成视口）。
 			var snap_path := str(message.get("path", "user://debug_snap.png"))
-			var snap_img := get_viewport().get_texture().get_image()
+			var snap_img := stream_viewport.get_texture().get_image()
 			var snap_err := snap_img.save_png(snap_path)
 			print("receiver: screenshot -> %s (err=%d)" % [snap_path, snap_err])
 		"control_presence":

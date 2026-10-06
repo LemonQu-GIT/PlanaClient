@@ -8,7 +8,7 @@ extends RefCounted
 #   掩码视口  低分辨率透明 SubViewport，相机只渲染第 2 层，输出干净的 Halo 剪影。
 #   叠加层    掩码做盘形模糊后以加法混合叠在摄像头背景之上、模型层之下——模型
 #           不透明像素把光晕盖住（模型遮挡辉光），模型透明处光晕漫到背景上；
-#           串流画面（根视口合成）同样可见。
+#           串流画面（合成视口）同样可见。
 # 为什么不用 Environment 辉光见 ar_shaders.HALO_GLOW_SHADER_SRC 注释。
 # 真身光环另经 occlusion.boost_mesh_materials 做 albedo_boost 自发光提亮。
 
@@ -31,8 +31,10 @@ var _source_camera: Camera3D
 
 
 # 须在 occlusion.prepare 之后调用（材质工厂与深度纹理依赖它）。
+# overlay_parent 是串流合成视口（receiver 的 stream_viewport）：叠加层插在
+# camera_view 之上、模型层之下；掩码视口也挂在其下（只负责渲染，不占 2D 绘制序）。
 # halo 不存在（如换了没有 Halo 网格的模型）时返回 false，本模块保持空转。
-func build(receiver: Control, model_stage, occlusion, camera: Camera3D) -> bool:
+func build(overlay_parent: Node, camera_view: Control, model_stage, occlusion, camera: Camera3D) -> bool:
 	_halo = model_stage.get_halo()
 	if _halo == null:
 		return false
@@ -57,7 +59,7 @@ func build(receiver: Control, model_stage, occlusion, camera: Camera3D) -> bool:
 	mask_viewport = SubViewport.new()
 	mask_viewport.transparent_bg = true
 	mask_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
-	receiver.add_child(mask_viewport)
+	overlay_parent.add_child(mask_viewport)
 	_mask_camera = Camera3D.new()
 	_mask_camera.cull_mask = 2
 	mask_viewport.add_child(_mask_camera)
@@ -79,10 +81,10 @@ func build(receiver: Control, model_stage, occlusion, camera: Camera3D) -> bool:
 	mat.set_shader_parameter("intensity", HALO_GLOW_INTENSITY)
 	mat.set_shader_parameter("radius", HALO_GLOW_RADIUS)
 	_overlay.material = mat
-	receiver.add_child(_overlay)
+	overlay_parent.add_child(_overlay)
 	# 紧贴摄像头背景之上、模型层之下：模型不透明像素直接盖住光晕 → 模型遮挡辉光；
 	# 模型透明处光晕照常漫到背景上
-	receiver.move_child(_overlay, receiver.camera_view.get_index() + 1)
+	overlay_parent.move_child(_overlay, camera_view.get_index() + 1)
 
 	occlusion.boost_mesh_materials(_halo, HALO_ALBEDO_BOOST)
 	return true
