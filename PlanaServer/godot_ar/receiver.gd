@@ -59,6 +59,8 @@ const DRAG_FORWARD_SPEED := 0.003    # 前后方向（主要）
 const DRAG_LATERAL_SPEED := 0.0025   # 左右方向（辅助）
 
 # 每个目标网格都是一个独立的布料任务，可单独调整物理参数。
+# surface（默认 0）：被模拟的表面索引，其余表面全部变跟随面。acc shirt 必须为 1——
+# 其 surf0 是 18 顶点的制服结下衬补丁，领结+飘带整体在 surf1（2026-10-05 重导出后如此）。
 # sample_cell（米）：>0 = 抽稀模拟——只模拟按空间网格采样的质点子集，渲染网格保留
 # 全部原始顶点（UV/顶点色/索引原样，材质不会错），每个顶点绑到最近粗三角形跟随变形。
 # 大网格（头发/外套）必开，否则 CPU 逐顶点模拟会卡；0 = 全量模拟。
@@ -72,17 +74,17 @@ const CLOTH_TASKS := [
 	# 不穿模由 spring_bones.gd 的脊柱碰撞球负责（後ろ髪 11 链 × 8 骨）。
 	#{"mesh": "Jacket", "damping": 0.86, "constraint_iterations": 1, "structural_stiffness": 0.8, "bending_stiffness": 0.55, "gravity": 7.0, "pin_edge": "top", "pin_y_margin": 0.4, "rest_position_strength": 0.8, "rest_position_damping": 0.35, "simulation_interval": 0.033},
 	{"mesh": "acc hair", "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "pin_region": {"min": Vector3(-0.13, 1.25, -0.10), "max": Vector3(-0.025, 1.38, 0.10)}, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033},
-	# acc shirt（胸口蝴蝶结+双飘带）：网格是 16 个不连通岛，两条飘带（各 ~600 顶点）
-	# 与结在拓扑上不相连，pin_y_margin=0.10 让钉扎带（y>=0.948）覆盖飘带顶端，
-	# 否则飘带无钉扎直接掉出屏幕。structural_stiffness=1.0 走不可伸长解算，
-	# 软约束（0.9）收敛慢会让领结/飘带被重力纵向拉长。静止姿态下整体位于髋部
-	# 碰撞球内部（球 r=0.16，顶点最远 0.150），身体碰撞必须关掉；胸部本来也没有碰撞体可用。
-	# gravity=2.0（不是 9.8）：缎带是轻质配饰，全重力下每帧注入的拉伸连不可伸长
-	# 解算也压不平，长边稳态伸长 13%（局部 3 倍）＝肉眼可见的"拉长"；2.0 下配合
-	# 12 轮解算伸长降到 0.1%。也不能为 0——模型里没有围巾网格，acc shirt 蒙皮挂在
-	# スカーフ 骨上，gravity=0 时飘带悬浮、没有回复锚，被任何残余激励（动作流/
-	# 手碰撞）拽动后只靠弱 rest 弹簧回位，欠阻尼持续上下振荡（曾"启动后一直跳动"）。
-	{"mesh": "acc shirt", "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "nonstretch_iterations": 12, "pin_edge": "top", "pin_y_margin": 0.10, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033, "body_collide_enabled": false},
+	# acc shirt（胸口蝴蝶结+双飘带）：领结+飘带整体在 surf1（surface=1，见上），
+	# 16 个不连通岛，两条飘带（各 ~600 顶点）与结在拓扑上不相连。
+	# pin_y_margin=0.10 让钉扎带（y>=0.948）覆盖结与飘带顶端，否则飘带无钉扎直接掉出屏幕。
+	# structural_stiffness=1.0 走不可伸长解算，软约束（0.9）收敛慢会让领结/飘带被
+	# 重力纵向拉长。静止姿态下整体位于髋部碰撞球内部（球 r=0.16，顶点最远 0.150），
+	# 身体碰撞必须关掉；胸部本来也没有碰撞体可用。
+	# gravity=0.0：rest_position_strength=0.5 的回位弹簧就是飘带的回复锚，
+	# headless 回归（_test_cloth_harness 静止收敛 < 0.0005）在 0.0 下恰好静止；
+	# 2.0（旧模型 surf0 时代的结论）在重导出后的 surf1 上会让飘带末端持续摆动不收敛。
+	# 全重力 9.8 不可用：缎带是轻质配饰，每帧注入的拉伸连不可伸长解算也压不平。
+	{"mesh": "acc shirt", "surface": 1, "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "nonstretch_iterations": 12, "pin_edge": "top", "pin_y_margin": 0.10, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033, "body_collide_enabled": false},
 ]
 
 # 模块实例
@@ -349,7 +351,7 @@ func _setup_cloth() -> void:
 		if not cloth.setup(model_stage.skeleton, mesh_instance):
 			cloth.queue_free()
 			continue
-		var base_mat := mesh_instance.mesh.surface_get_material(0)
+		var base_mat := mesh_instance.mesh.surface_get_material(maxi(0, int(task.get("surface", 0))))
 		if base_mat is StandardMaterial3D:
 			cloth.set_material(occlusion.make_material(base_mat as StandardMaterial3D))
 		cloth_simulators.append(cloth)

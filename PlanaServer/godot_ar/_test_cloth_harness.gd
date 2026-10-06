@@ -194,8 +194,12 @@ func _run() -> void:
 	# 9) 弹簧骨长发穿模回归：後ろ髪 恢复弹簧驱动，抬头 50° 跑 90 帧后，
 	#    每根发骨到各躯干碰撞球的距离不得小于 min(半径, 静止距离)（软推允许小容差）。
 	#    此前只有 4 个上身后碰撞球，长发会从肚子里穿出来。
+	#    排除表与生产一致（receiver._setup_spring_bones）：本步只测後ろ髪，
+	#    若让默认链表把 スカーフ1/2 甩离 rest，第 10 步布料钉扎带与 rest 弹簧
+	#    会形成永久争持的极限环（RMS ~4mm/tick 不衰减），静止收敛必挂。
 	var spring_sim = (spring as GDScript).new()
 	get_root().add_child(spring_sim)
+	spring_sim.configure({"excluded_chain_bases": ["スカート", "ロングコート", "スカーフ"]})
 	spring_sim.setup(skel)
 	var hair_entries := []
 	for e in spring_sim._entries:
@@ -265,7 +269,9 @@ func _run() -> void:
 	# 10) acc shirt 抖动回归：生产配置下弹簧骨与布料同跑。模型没有围巾网格，
 	#     acc shirt 蒙皮全挂在 スカーフ 骨上——若弹簧空摆这些骨（未排除），钉扎点
 	#     每帧被拽，gravity 不足以锚定时布料持续上下振荡不衰减。
-	#     排除生效 + gravity=9.8 锚定后，静止布料的质点速度必须衰减到近零。
+	#     排除生效后钉扎骨骼静止，静止布料的质点速度必须衰减到近零
+	#     （生产配置 gravity=0.0：rest_position_strength=0.5 的回位弹簧即回复锚；
+	#     若换 2.0，重导出后的 surf1 上飘带末端会持续摆动不收敛，实测 RMS 0.022）。
 	var spring_prod = (spring as GDScript).new()
 	get_root().add_child(spring_prod)
 	spring_prod.configure({
@@ -295,6 +301,9 @@ func _run() -> void:
 		print("  SKIP acc shirt 抖动回归（任务已在 CLOTH_TASKS 停用）")
 	if shirt_idx >= 0:
 		var shirt = cloths[shirt_idx]
+		# 防重导出 glb 再把面序翻回去：被模拟的必须是领结+飘带（千级质点），
+		# 而不是 18 顶点的制服结下衬补丁（翻回去 = 领结整体塌缩消失）
+		_check(shirt._n >= 1000, "acc shirt 模拟的是领结表面（%d 质点 >= 1000）" % shirt._n)
 		var free_n := 0
 		for i in shirt._n:
 			if shirt._inv_mass[i] > 0.0:
@@ -325,7 +334,8 @@ func _run() -> void:
 
 
 func _verify_setup(cloth, mi: MeshInstance3D, task: Dictionary) -> void:
-	var arr := mi.mesh.surface_get_arrays(0)
+	var sim_surf := maxi(0, int(task.get("surface", 0)))
+	var arr := mi.mesh.surface_get_arrays(sim_surf)
 	var full_n: int = (arr[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
 	var decimated: bool = cloth._decimated
 	# 渲染网格顶点数/索引/UV 必须与原网格一致（材质不变的关键）

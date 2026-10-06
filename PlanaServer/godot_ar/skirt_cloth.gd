@@ -1,7 +1,7 @@
 extends Node3D
 ## 通用衣物布料模拟（CPU 版：PBD / Verlet 位置动力学）。
 ##
-## 思路：把目标网格的第一个表面（surf0）的每个顶点当成一个布料质点，
+## 思路：把目标网格的被模拟表面（surface_index，默认 surf0）的每个顶点当成一个布料质点，
 ## 用「结构约束（三角形边）+ 弯曲约束（相邻三角形对顶点）」做位置投影，模拟布的
 ## 拉伸与弯曲；顶部一圈（腰）钉在身体骨骼上跟随身体，手部碰撞球直接推质点，
 ## 从而产生布料才有的褶皱、局部凹陷与相邻裙摆联动。
@@ -45,6 +45,11 @@ class Follower:
 var skeleton: Skeleton3D
 var cloth_mesh_instance: MeshInstance3D
 var array_mesh: ArrayMesh
+
+# 被模拟的表面索引（默认 0）。同网格其余表面全部变成跟随面。
+# 用途：acc shirt 的 surf0 是 18 顶点的制服结下衬补丁（2026-10-05 重导出后排在
+# surf0），真正的领结+飘带在 surf1，必须指定 surface=1 才能模拟对对象。
+var surface_index := 0
 
 # ---- 布料物理参数（可在检查器/运行时调）----
 var gravity := 9.8              # 重力加速度（米/秒²）
@@ -120,7 +125,7 @@ var _pin_idx := PackedInt32Array()
 var _pin_bone := PackedInt32Array()
 var _pin_bind := PackedVector3Array()  # bind_pose(bone) * rest（骨骼局部静止坐标）
 
-# 原始网格数据（surf0 全量，渲染用）
+# 原始网格数据（被模拟表面全量，渲染用）
 var _decimated := false
 var _full_n := 0
 var _full_rest := PackedVector3Array()
@@ -220,6 +225,7 @@ func configure(params: Dictionary) -> void:
 	_nonstretch_iterations = maxi(1, int(params.get("nonstretch_iterations", 4)))
 	_structural_hard = structural_stiffness >= 0.999
 	_use_cpp = bool(params.get("use_cpp", _use_cpp))
+	surface_index = maxi(0, int(params.get("surface", surface_index)))
 
 
 var _pin_edge := "top"
@@ -231,6 +237,9 @@ var _rest_position_damping := 0.0
 
 func setup(sk: Skeleton3D, source_mesh: MeshInstance3D) -> bool:
 	skeleton = sk
+	if surface_index >= source_mesh.mesh.get_surface_count():
+		push_warning("Cloth: %s 只有 %d 个表面，surface=%d 越界" % [source_mesh.name, source_mesh.mesh.get_surface_count(), surface_index])
+		return false
 	_extract(source_mesh)
 	if _n > MAX_SIMULATION_VERTICES:
 		push_warning("Cloth: %s 有 %d 个质点，超出预算 %d，保留原始蒙皮" % [source_mesh.name, _n, MAX_SIMULATION_VERTICES])
@@ -243,7 +252,9 @@ func setup(sk: Skeleton3D, source_mesh: MeshInstance3D) -> bool:
 	_build_pins(source_mesh)
 	_build_mesh(source_mesh)
 	var follower_budget := 0
-	for surf_idx in range(1, source_mesh.mesh.get_surface_count()):
+	for surf_idx in source_mesh.mesh.get_surface_count():
+		if surf_idx == surface_index:
+			continue
 		var follower_arrays := source_mesh.mesh.surface_get_arrays(surf_idx)
 		if follower_arrays.size() > Mesh.ARRAY_VERTEX and follower_arrays[Mesh.ARRAY_VERTEX] != null:
 			follower_budget += (follower_arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
@@ -257,8 +268,8 @@ func setup(sk: Skeleton3D, source_mesh: MeshInstance3D) -> bool:
 	if body_collide_enabled:
 		_build_collider_defs()
 	_init_solver()
-	print("Cloth: %s / %s%d 个质点 / 结构边 %d / 弯曲约束 %d / 钉扎 %d / 跟随面 %d / 身体碰撞体 %d / 步长 %.0fms / 求解器 %s" % [
-		source_mesh.name, "采样自 %d 顶点, " % _full_n if _decimated else "", _n,
+	print("Cloth: %s / surf%d / %s%d 个质点 / 结构边 %d / 弯曲约束 %d / 钉扎 %d / 跟随面 %d / 身体碰撞体 %d / 步长 %.0fms / 求解器 %s" % [
+		source_mesh.name, surface_index, "采样自 %d 顶点, " % _full_n if _decimated else "", _n,
 		_sa.size(), _ba.size(), _pin_idx.size(), _followers.size(),
 		_collider_defs.size(), _simulation_interval_actual * 1000.0,
 		"C++" if _solver != null else "GDScript"])
@@ -281,9 +292,9 @@ func _init_solver() -> void:
 		_solver.add_collider(c["capsule"], c["radius"], c["verts"])
 
 
-# 提取 surf0：全量模式直接用原顶点；抽稀模式按空间网格采样质点子集
+# 提取被模拟表面：全量模式直接用原顶点；抽稀模式按空间网格采样质点子集
 func _extract(source_mesh: MeshInstance3D) -> void:
-	var arr := source_mesh.mesh.surface_get_arrays(0)
+	var arr := source_mesh.mesh.surface_get_arrays(surface_index)
 	var verts: PackedVector3Array = arr[Mesh.ARRAY_VERTEX]
 	var indices: PackedInt32Array = arr[Mesh.ARRAY_INDEX]
 	_full_n = verts.size()
@@ -637,7 +648,7 @@ func _compute_rest_particle_normals() -> void:
 		_rest_particle_normals[i] = nn.normalized() * _normal_sign if nn.length_squared() > 0.000001 else Vector3.UP
 
 
-# 抽稀模式：把 surf0 每个原始顶点绑定到粗布料（最近质点的邻接粗三角形）
+# 抽稀模式：把被模拟表面每个原始顶点绑定到粗布料（最近质点的邻接粗三角形）
 func _build_bindings(source_mesh: MeshInstance3D) -> void:
 	_bind_tri.resize(_full_n)
 	_bind_u.resize(_full_n)
@@ -696,12 +707,12 @@ func _bind_point(p: Vector3) -> Dictionary:
 	return {"tri": best_tri, "u": best_u, "v": best_v2, "w": best_w, "noff": noff}
 
 
-	# 为外层以外的所有表面各建一个跟随面，绑定到布料表面
+# 为被模拟表面以外的所有表面各建一个跟随面，绑定到布料表面
 func _build_followers(source_mesh: MeshInstance3D) -> void:
 	_followers.clear()
 	var parent := source_mesh.get_parent()
-	for surf_idx in range(1, source_mesh.mesh.get_surface_count()):
-		if surf_idx >= source_mesh.mesh.get_surface_count():
+	for surf_idx in source_mesh.mesh.get_surface_count():
+		if surf_idx == surface_index:
 			continue
 		var mat: Material = source_mesh.get_surface_override_material(surf_idx)
 		if mat == null:
