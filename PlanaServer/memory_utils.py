@@ -1,231 +1,137 @@
-"""长期记忆（复刻自桌宠项目 Azalea/pet/memory_utils.py）。
+"""长期记忆（memory.md 全量注入版，替代原 FAISS 向量检索方案）。
 
-FAISS 向量检索：对话后由 LLM 抽取值得长期保存的信息（generate_memories），
-embedding 走 OpenAI 兼容 /v1/embeddings 服务（config.json 的 llm.embedding_*），
-索引与条目持久化在 memory_dir（memory.json / index.faiss / id_map.json）。
+记忆以 Markdown 纯文本存储（memory_dir/memory.md），一行一条：
+    - [重要度1-10][类型][日期] 内容
+每轮对话把全部记忆整块注入对话模型的 system prompt（全量在场，
+无检索环节、零召回失败），对话后由 LLM 抽取值得长期保存的新条目
+（generate_memories，prompt 里带现有记忆防重复）。
+量级到几百条之前不需要向量检索；届时再考虑按重要度淘汰垫底条目，
+或对超长记忆块重新引入检索。
 """
 import json
 import os
-import uuid
+import re
 from datetime import datetime
-
-import faiss
-import numpy as np
-import requests
-from openai.types.chat import ChatCompletionMessageParam
 
 import ai_utils
 
 config = ai_utils.config
 
+# 标准条目行：- [重要度][类型][日期] 内容
+_ENTRY_RE = re.compile(r"^- \[(\d+)\]\[(\w+)\]\[(\d{4}-\d{2}-\d{2})\] (.+)$")
+# 手写的裸条目行：- 内容（按默认元数据收编，保证手动增删改不丢）
+_PLAIN_RE = re.compile(r"^- (.+)$")
+
+_MD_HEADER = """\
+# 普拉娜的长期记忆
+
+<!-- 每行一条，格式：- [重要度1-10][类型][日期] 内容；可直接手动增删改，重启后生效 -->
+"""
+
 
 class MemoryManager:
     def __init__(self, path: str | None = None):
         self.path = path or config["llm"].get("memory_dir", "./memory")
-        self.embedding_endpoint = config["llm"].get("embedding_endpoint")
-        self.embedding_model = config["llm"].get(
-            "embedding_model", "bge-small-zh-v1.5")
-        self.embedding_api_key = config["llm"].get("embedding_api_key", "")
-
-        self.memory_file = os.path.join(self.path, "memory.json")
-        self.index_file = os.path.join(self.path, "index.faiss")
-        self.id_map_file = os.path.join(self.path, "id_map.json")
-
-        self.memories = {}
-        self.id_map = []
-        self.index = None
-
-        self.llmMaxLen = 15
-        self.chat_messages: list[ChatCompletionMessageParam] = []
+        self.memory_file = os.path.join(self.path, "memory.md")
+        self.entries: list[dict] = []
 
         os.makedirs(self.path, exist_ok=True)
         self.load()
 
-    def get_embedding(self, text):
-        headers = {"Content-Type": "application/json"}
-        if self.embedding_api_key:
-            headers["Authorization"] = f"Bearer {self.embedding_api_key}"
-
-        payload = {
-            "input": text,
-            "model": self.embedding_model,
-        }
-
-        try:
-            response = requests.post(  # type: ignore
-                self.embedding_endpoint,
-                headers=headers,
-                json=payload,
-                timeout=60,
-            )
-            response.raise_for_status()
-            result = response.json()
-            if "data" in result and len(result["data"]) > 0:
-                return np.array(result["data"][0]["embedding"], dtype="float32")
-            raise ValueError("Empty embedding response")
-        except Exception as e:
-            ai_utils.log(
-                f"Embedding API call failed: {e}", "ERROR", save=False)
-            raise
+    # ---------- 存取 ----------
 
     def load(self):
-        if os.path.exists(self.memory_file):
-            with open(self.memory_file, "r", encoding="utf8") as f:
-                self.memories = json.load(f)
-        else:
-            self.memories = {}
-
-        if os.path.exists(self.id_map_file):
-            with open(self.id_map_file, "r", encoding="utf8") as f:
-                self.id_map = json.load(f)
-        else:
-            self.id_map = []
-
-        if os.path.exists(self.index_file):
-            self.index = faiss.read_index(self.index_file)
-            if self.index.ntotal != len(self.id_map):
-                ai_utils.log("FAISS index mismatch, rebuilding...",
-                             "INFO", save=False)
-                self.rebuild_index()
-        elif self.memories:
-            self.rebuild_index()
-
-    def get_embedding_text(self, memory):
-        return f"""
-类型：{memory['type']}
-重要程度：{memory.get('importance', 5)}
-
-用户长期信息：
-{memory['content']}
-"""
-
-    def rebuild_index(self):
-        self.id_map = []
-        vectors = []
-
-        for memory_id, memory in self.memories.items():
-            vector = self.get_embedding(self.get_embedding_text(memory))
-            vectors.append(vector)
-            self.id_map.append(memory_id)
-
-        if not vectors:
-            self.index = None
+        if not os.path.exists(self.memory_file):
+            self._migrate_legacy_json()
             return
 
-        vectors = np.array(vectors, dtype="float32")
+        with open(self.memory_file, "r", encoding="utf8") as f:
+            text = f.read()
 
-        self.index = faiss.IndexFlatIP(vectors.shape[1])
-        self.index.add(vectors)
-
-        self.save()
-
-    def add_memory(self, content, type="fact", importance=5):
-        memory_id = str(uuid.uuid4())
-
-        memory = {
-            "id": memory_id,
-            "type": type,
-            "content": content,
-            "importance": importance,
-            "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "last_used": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "times_used": 0,
-        }
-
-        vector = self.get_embedding(self.get_embedding_text(memory))
-        vector = np.array([vector], dtype="float32")
-
-        if self.index is None:
-            self.index = faiss.IndexFlatIP(vector.shape[1])
-
-        self.index.add(vector)
-
-        self.id_map.append(memory_id)
-        self.memories[memory_id] = memory
-
-        self.save()
-
-        return memory_id
-
-    def search(self, query, top_k=5, threshold=0.45):
-        if self.index is None:
-            return []
-
-        query = f"""
-你是AI伙伴的长期记忆检索模块。
-请寻找能够帮助回答用户（先生）的问题的长期记忆。
-
-用户问题：
-{query}
-"""
-
-        vector = self.get_embedding(query)
-        vector = np.array([vector], dtype="float32")
-
-        scores, ids = self.index.search(vector, top_k)
-
-        result = []
-
-        for score, index_id in zip(scores[0], ids[0]):
-            if index_id == -1 or score < threshold:
+        self.entries = []
+        for line in text.splitlines():
+            line = line.strip()
+            m = _ENTRY_RE.match(line)
+            if m:
+                self.entries.append({
+                    "importance": int(m.group(1)),
+                    "type": m.group(2),
+                    "created": m.group(3),
+                    "content": m.group(4).strip(),
+                })
                 continue
+            m = _PLAIN_RE.match(line)
+            if m:
+                self.entries.append({
+                    "importance": 5,
+                    "type": "fact",
+                    "created": datetime.now().strftime("%Y-%m-%d"),
+                    "content": m.group(1).strip(),
+                })
 
-            memory_uuid = self.id_map[index_id]
+    def _migrate_legacy_json(self):
+        """旧版 FAISS 方案的 memory.json 迁移成 memory.md（一次性）。"""
+        legacy = os.path.join(self.path, "memory.json")
+        old = {}
+        if os.path.exists(legacy):
+            try:
+                with open(legacy, "r", encoding="utf8") as f:
+                    old = json.load(f)
+            except Exception as e:
+                ai_utils.log(f"旧 memory.json 读取失败，跳过迁移: {e}",
+                             "ERROR", save=False)
 
-            if memory_uuid not in self.memories:
-                continue
-
-            memory = self.memories[memory_uuid]
-
-            memory["last_used"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            memory["times_used"] += 1
-
-            result.append((float(score), memory))
+        for m in old.values():
+            created = str(m.get("created", ""))[:10]
+            self.entries.append({
+                "importance": int(m.get("importance", 5)),
+                "type": str(m.get("type", "fact")),
+                "created": created or datetime.now().strftime("%Y-%m-%d"),
+                "content": str(m.get("content", "")).strip(),
+            })
 
         self.save()
-
-        return result
-
-    def delete_memory(self, memory_id):
-        if memory_id in self.memories:
-            del self.memories[memory_id]
-            self.rebuild_index()
+        if old:
+            ai_utils.log(f"已从旧版 memory.json 迁移 {len(old)} 条记忆到 "
+                         f"memory.md", "INFO", save=False)
 
     def save(self):
+        lines = [_MD_HEADER, ""]
+        for m in sorted(self.entries,
+                        key=lambda x: (-x["importance"], x["created"])):
+            lines.append(
+                f"- [{m['importance']}][{m['type']}][{m['created']}] "
+                f"{m['content']}")
+
         with open(self.memory_file, "w", encoding="utf8") as f:
-            json.dump(self.memories, f, ensure_ascii=False, indent=2)
+            f.write("\n".join(lines) + "\n")
 
-        with open(self.id_map_file, "w", encoding="utf8") as f:
-            json.dump(self.id_map, f, ensure_ascii=False, indent=2)
+    # ---------- 注入 ----------
 
-        if self.index:
-            faiss.write_index(self.index, self.index_file)
+    def get_memory_prompt(self) -> str:
+        """全部记忆整块注入用文本（按重要度降序）。"""
+        if not self.entries:
+            return ""
+        lines = [f"- {m['content']}"
+                 for m in sorted(self.entries,
+                                 key=lambda x: (-x["importance"],
+                                                x["created"]))]
+        return ("[长期记忆]\n"
+                "以下是你真实记得的关于先生（用户）的事，"
+                "对话时可以自然引用，但不要逐条复述：\n" + "\n".join(lines))
 
-    def retrieve_for_chat(self, queries: list[str]):
-        """按 info 检索词取相关记忆，按相关度去重排序。"""
-        if not isinstance(queries, list):
-            return []
-        result = []
-        all_memories = {}
-        for q in queries:
-            for score, memory in self.search(q):
-                memory_id = memory["id"]
-
-                if memory_id not in all_memories:
-                    all_memories[memory_id] = (score, memory)
-                else:
-                    old_score, old_memory = all_memories[memory_id]
-                    all_memories[memory_id] = (
-                        max(old_score, score), old_memory)
-
-        result = list(all_memories.values())
-        result.sort(key=lambda x: x[0], reverse=True)
-
-        return [memory for score, memory in result]
+    # ---------- 抽取 ----------
 
     def generate_memories(self, userInput: str, llmInput: str | None):
-        """从一轮对话里抽取值得长期保存的信息，返回记忆条目列表。"""
-        mem_sys_prompt = """你是一个AI伙伴的长期记忆管理器。
+        """从一轮对话里抽取值得长期保存的新信息，返回记忆条目列表。
+
+        抽取 prompt 里带现有全部记忆做查重，避免同一条信息反复入库。
+        """
+        existing = "\n".join(f"- {m['content']}" for m in self.entries)
+        if not existing:
+            existing = "（还没有任何记忆）"
+
+        mem_sys_prompt = f"""你是一个AI伙伴的长期记忆管理器。
 你的任务是从用户和AI的对话中提取值得长期保存的信息。
 注意：AI伙伴是《蔚蓝档案》中的普拉娜，会把用户称作"先生"。因此"先生"实际是指用户本人。你可能需要把所有的"先生"换成"用户"以便长期记忆的保存。
 应该保存：
@@ -241,25 +147,26 @@ class MemoryManager:
 - 普通聊天
 - 当前正在做的小事情
 
+你已经知道的长期记忆（禁止输出与下面任何一条重复、或只是换种说法的内容；某条已经涵盖的信息也不要再输出）：
+{existing}
+
 输出JSON列表：
 
 [
- {
+ {{
    "type":"fact|preference|identity|experience",
    "content":"一句完整描述",
    "importance":1-10
- }
+ }}
 ]
 
-如果没有值得保存的信息，返回[]。"""
-        if len(self.chat_messages) > self.llmMaxLen:
-            self.chat_messages = self.chat_messages[-self.llmMaxLen:]
-        if not self.chat_messages or self.chat_messages[0]["role"] != "system":
-            self.chat_messages.insert(
-                0, {"role": "system", "content": mem_sys_prompt})
-        self.chat_messages.append(
-            {"role": "user", "content": f"用户输入：{userInput}\nAI回复：{llmInput}"})
-        reply = ai_utils.generate_response(self.chat_messages)
+如果没有值得保存的新信息，返回[]。"""
+
+        reply = ai_utils.generate_response([
+            {"role": "system", "content": mem_sys_prompt},
+            {"role": "user",
+             "content": f"用户输入：{userInput}\nAI回复：{llmInput}"},
+        ])
 
         if not reply:
             return []
@@ -267,15 +174,36 @@ class MemoryManager:
         result = ai_utils.format_response(reply)
 
         if isinstance(result, list):
-            self.chat_messages.append({"role": "assistant", "content": reply})
             return result
 
         return []
 
+    def add_memory(self, content, type="fact", importance=5):
+        if content is None:
+            return None
+        content = str(content).strip()
+        if not content:
+            return None
+        if any(m["content"] == content for m in self.entries):
+            return None
+
+        try:
+            imp = max(1, min(10, int(importance)))
+        except (TypeError, ValueError):
+            imp = 5
+
+        self.entries.append({
+            "importance": imp,
+            "type": str(type),
+            "created": datetime.now().strftime("%Y-%m-%d"),
+            "content": content,
+        })
+        self.save()
+
+        return content
+
 
 if __name__ == "__main__":
     manager = MemoryManager()
-
-    result = manager.retrieve_for_chat("用户在开发什么项目")
-
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    print(f"共 {len(manager.entries)} 条记忆")
+    print(manager.get_memory_prompt())
