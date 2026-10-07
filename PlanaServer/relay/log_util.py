@@ -33,12 +33,14 @@ _PRE_LOG_HOOKS: list = []
 
 # 控制台输出 sink：注册后（tty 模式下 brain_console 的渲染线程注册）log() 的
 # 上屏改经它异步落终端，调用线程（含 relay 事件循环）不再同步写终端——Windows
-# 终端写慢，曾把转发循环一起拖卡。未注册（重定向/管道）时保持 rich 直写。
+# 终端写慢，曾把转发循环一起拖卡。sink 收 (line, style)，style 是 rich 样式串，
+# 渲染线程用同款 rich 渲染（配色/数字高亮与直写一致）。未注册（重定向/管道）
+# 时保持 rich 直写。
 _CONSOLE_SINK = None
 
 
 def set_console_sink(fn) -> None:
-    """注册/替换控制台 sink：fn(line, event_type)，由 brain_console 调用。"""
+    """注册/替换控制台 sink：fn(line, style)，由 brain_console 调用。"""
     global _CONSOLE_SINK
     _CONSOLE_SINK = fn
 
@@ -82,7 +84,7 @@ def log(content: str, eventType: str, show: bool = True, save: bool = True):
                 pass
         if _CONSOLE_SINK is not None:
             # tty 模式：交给渲染线程异步上屏（调用线程零终端写）
-            _CONSOLE_SINK(logger, eventType)
+            _CONSOLE_SINK(logger, style)
         else:
             with console_lock:
                 # markup=False：ASR/工具输出里可能带 [xxx]/[/] 文本，会被 rich 当标记

@@ -36,6 +36,9 @@ import threading
 import time
 import unicodedata
 from datetime import datetime
+from io import StringIO
+
+from rich.console import Console
 
 from .log_util import console_lock, set_console_sink
 
@@ -51,9 +54,10 @@ _DIM = "\x1b[90m"        # 思维链
 
 _MARK_COLOR = {"✓": _GREEN, "→": _RED, "!": _YELLOW, "✗": _RED}
 
-# log_util 日志级别 -> ANSI（渲染线程写滚动日志区用；与 log_util 里 rich 的配色一致）
-_LOG_COLOR = {"INFO": _GREEN, "WARNING": _YELLOW, "EVENT": "\x1b[38;5;215m",
-              "ERROR": _RED, "CRITICAL": "\x1b[1;31m"}
+# 渲染线程把日志行渲染成 ANSI 的 rich 控制台：file 指向内存 buffer 并
+# force_terminal，rich 才不会因探测到非 tty 而降级成纯文本；配色/数字高亮
+# 与 log_util 直写终端时完全同款（sink 收到的就是同一 style 串）
+_ANSI_CONSOLE = Console(file=StringIO(), force_terminal=True)
 
 # 超长段落（流式 THINK/REPLY）重排时只取尾部：_wrap 是逐字符 O(n)，流式期间
 # 每次重排都对全量文本跑一遍会随段落增长变成 O(n²)。截尾后行数必然超出内容区
@@ -162,20 +166,25 @@ class BrainConsole:
         self._dirty = True
         self._wake.set()
 
-    def _enqueue_log(self, line: str, event_type: str) -> None:
+    def _enqueue_log(self, line: str, style: str) -> None:
         """log_util 的控制台 sink：入队后唤醒渲染线程，本线程绝不写终端。"""
-        self._log_queue.put((line, event_type))
+        self._log_queue.put((line, style))
         self._kick()
 
     def _flush_log_queue(self) -> None:
-        """把攒下的日志行写进滚动区（须持 console_lock，且先于框渲染）。"""
+        """把攒下的日志行经 rich 渲染成 ANSI 写进滚动区（须持 console_lock，
+        且先于框渲染）。宽度跟终端走，长行 rich 软换行，与旧直写一致。"""
         while True:
             try:
-                line, event_type = self._log_queue.get_nowait()
+                line, style = self._log_queue.get_nowait()
             except queue.Empty:
                 break
-            color = _LOG_COLOR.get(event_type.upper(), "")
-            sys.stdout.write(f"{color}{line}{_RESET}\n")
+            buf = _ANSI_CONSOLE.file
+            buf.seek(0)
+            buf.truncate()
+            _ANSI_CONSOLE.width = self._cols or shutil.get_terminal_size().columns
+            _ANSI_CONSOLE.print(line, style=style, markup=False)
+            sys.stdout.write(buf.getvalue())
         sys.stdout.flush()
 
     def _render_loop(self) -> None:

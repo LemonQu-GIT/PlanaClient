@@ -11,6 +11,7 @@ from relay.audio_relay import (
     broadcast_model_position,
 )
 from relay.sensor_relay import _handle_sensor_producer, _handle_sensor_subscriber
+from relay.loop_watchdog import loop_watchdog
 from relay.stats import _stats_task
 from relay.stream_relay import _handle_stream_producer, _handle_stream_subscriber
 
@@ -89,7 +90,7 @@ async def main() -> None:
     # CPU 开销大而 JPEG 几乎压不动；深度压缩改在转发时显式完成。
     control_channel.set_main_loop(asyncio.get_running_loop())
     async with websockets.serve(handle, host, port, max_size=64 * 1024 * 1024, compression=None):
-        await asyncio.gather(asyncio.Future(), _stats_task(), ai_main())
+        await asyncio.gather(asyncio.Future(), _stats_task(), loop_watchdog(), ai_main())
 
 
 if __name__ == "__main__":

@@ -49,7 +49,7 @@ DEFAULTS = {
         "bgm_sample_rate": 48000,
         "bgm_path": r"C:\Users\lemon\Desktop\BGM\優しさの記憶.m4a",
     },
-    # GPT-SoVITS api_v2（服务器由用户自行启动，见 怎么跑代码？.md）
+    # GPT-SoVITS api_v2（服务器由用户自行启动，启动命令见仓库根 README.md）
     "tts": {
         "api": "http://127.0.0.1:9880",
         "ref_audio": r"F:\planatts\参考音频\NP0035_Work_Talk_5.ogg.wav",
