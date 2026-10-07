@@ -27,5 +27,26 @@
         "required": ["command"]
       }
     }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "recall_scenes",
+      "description": "检索你（普拉娜）的情景视觉记忆：过去的日子里你亲眼看到的画面（时间+描述）。近两天的情景你已经直接记得，老师问起更早的（'你记得我昨天/上周在干什么吗'）时用本工具按日期或关键词查找。day 填 'YYYY-MM-DD' 或其子串（如 '10-05'），keyword 填画面描述里的关键词（如 '书桌'、'键盘'），都可以留空。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "day": {
+            "type": "string",
+            "description": "日期过滤，YYYY-MM-DD 或其子串，可留空"
+          },
+          "keyword": {
+            "type": "string",
+            "description": "关键词过滤（匹配画面描述），可留空"
+          }
+        },
+        "required": []
+      }
+    }
   }
 ]

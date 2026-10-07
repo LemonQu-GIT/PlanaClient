@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from openai import OpenAI
 from openai.types.chat import ChatCompletionMessageParam
 
+from relay import llm_stats
 from relay.config_util import load_config
 from relay.log_util import log  # noqa: F401  re-export：ai_main/memory_utils 沿用 ai_utils.log
 
@@ -56,9 +57,12 @@ def generate_response(messages: list[ChatCompletionMessageParam],
     """不带工具的一次补全，返回文本（无候选时 None）。"""
     response = client.chat.completions.create(
         model=MODEL, messages=messages, **_llm_kwargs(reasoning_effort))
-    if response.choices:
-        return response.choices[0].message.content
-    return None
+    text = response.choices[0].message.content if response.choices else None
+    # token 记账：端点带 usage 记真实值，否则按文本粗估（memory_utils/反思走这里）
+    llm_stats.record_response_usage(
+        response, prompt_est=llm_stats.estimate_messages_tokens(messages),
+        completion_est=llm_stats.estimate_text_tokens(text or ""))
+    return text
 
 
 def format_response(resp: str) -> list | dict | None:
@@ -127,9 +131,27 @@ def run_command(command: str) -> str:
     return f"Error (Code {result.returncode}): {stderr.strip()}"
 
 
+def recall_scenes(day: str = "", keyword: str = "") -> str:
+    """检索普拉娜的情景视觉记忆（inner_world.py 的 VisualMemory）。
+
+    近两天的情景已全量注入 system prompt，本工具用于翻更早的记忆：
+    老师问"你记得我昨天/上周在干什么吗"时按日期/关键词查。
+    延迟导入 inner_world（它 import 本模块，反向只能迟到取）。
+    """
+    try:
+        import inner_world
+        world = inner_world.get_world()
+    except Exception as e:
+        return f"[Exception] 视觉记忆系统不可用: {e}"
+    if world is None:
+        return "（视觉记忆系统尚未初始化）"
+    return world.visual.search_text(day=str(day or ""), keyword=str(keyword or ""))
+
+
 AVAILABLE_FUNCTIONS = {
     "get_current_time": get_current_time,
     "run_command": run_command,
+    "recall_scenes": recall_scenes,
 }
 
 
@@ -159,11 +181,17 @@ def _stream_and_collect(messages: list[ChatCompletionMessageParam], model: str,
     """
     on_delta("iter", str(iteration))
     content_parts: list[str] = []
+    reasoning_parts: list[str] = []
     tool_slots: dict[int, dict] = {}
     extra: dict = {"tools": tools, "tool_choice": "auto"} if tools else {}
+    prompt_est = llm_stats.estimate_messages_tokens(messages)
+    usage = None
     stream = client.chat.completions.create(
         model=model, messages=messages, stream=True, **extra, **kwargs)
     for chunk in stream:
+        # 部分兼容端点在最后一个 chunk（choices 为空）附带 usage，先记账
+        if llm_stats.record_chunk_usage(chunk) is not None:
+            usage = True
         choices = getattr(chunk, "choices", None)
         if not choices:
             continue
@@ -172,6 +200,7 @@ def _stream_and_collect(messages: list[ChatCompletionMessageParam], model: str,
             continue
         reasoning = _delta_reasoning(delta)
         if reasoning:
+            reasoning_parts.append(reasoning)
             on_delta("reasoning", reasoning)
         if delta.content:
             content_parts.append(delta.content)
@@ -190,6 +219,13 @@ def _stream_and_collect(messages: list[ChatCompletionMessageParam], model: str,
         SimpleNamespace(id=slot["id"], function=SimpleNamespace(
             name=slot["name"], arguments=slot["arguments"]))
         for _, slot in sorted(tool_slots.items())]
+    if usage is None:
+        # 端点没回传 usage（多数流式如此）：正文+思维链+工具参数按文本粗估
+        completion_est = sum(
+            llm_stats.estimate_text_tokens(text) for text in (
+                "".join(content_parts), "".join(reasoning_parts),
+                *(slot["arguments"] for slot in tool_slots.values())))
+        llm_stats.record_llm_usage(prompt_est, completion_est)
     return "".join(content_parts), tool_calls
 
 
@@ -217,6 +253,8 @@ def run_llm_with_tools(messages: list[ChatCompletionMessageParam],
             response = client.chat.completions.create(
                 model=model, messages=messages, tools=enabled_tools,
                 tool_choice="auto", **kwargs)
+            llm_stats.record_response_usage(
+                response, prompt_est=llm_stats.estimate_messages_tokens(messages))
             msg = response.choices[0].message
             content = msg.content
             tool_calls = list(msg.tool_calls or [])

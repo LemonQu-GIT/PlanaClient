@@ -49,6 +49,7 @@ from relay import (
 )
 from relay.config_util import load_config
 import ai_utils
+import inner_world
 import memory_utils
 
 config = load_config()
@@ -141,9 +142,13 @@ async def _motion_choreography() -> None:
                 random.uniform(MOTION_SWITCH_SEC_MIN, MOTION_SWITCH_SEC_MAX))
             if _npz_playing or _speak_lock.locked():
                 continue   # npz 播放中/说话中：动作由对应流程控制，编排让位
+            # 内心世界的活力低时不去蹦跳跳舞（犯懒），其余照常随机轮换
+            world = inner_world.get_world()
+            pool = world.motion_filter(MOTION_REPERTOIRE) if world \
+                else MOTION_REPERTOIRE
             choice = last
             while choice == last:
-                choice = random.choice(MOTION_REPERTOIRE)
+                choice = random.choice(pool)
             last = choice
             await ardy_motion.set_prompt(choice)
             ai_utils.log(
@@ -345,9 +350,26 @@ async def ai_brain_core() -> None:
     control_sys_prompt = ai_utils.control_sys_prompt
     chat_sys_prompt = ai_utils.chat_sys_prompt
 
+    # 内心世界：情绪/关系/时间感/好奇/视觉记忆/反思（跨轮持续、落盘持久，
+    # 见 inner_world.py）。MemoryManager 随后注入（反思解答好奇时写记忆）。
+    async with _brain.thinking("INNER 内心世界加载"):
+        world = await asyncio.to_thread(inner_world.InnerWorld)
+        await asyncio.to_thread(world.tick)
+    _brain.stage("✓", "INNER",
+                 f"{world.relationship.stage()[0]} · {world.emotions.summary()}")
+    _brain.set_mood(world.console_note())
+
+    # 内心状态块并入大脑 system prompt（须在 control_context 首次落盘前就位）
+    inner_block = world.control_context_block()
+    if inner_block:
+        control_sys_prompt += f"\n\n{inner_block}"
+
     fcm = await asyncio.to_thread(ai_utils.load_context, "control_context")
     if fcm:
         control_messages: list[ChatCompletionMessageParam] = fcm
+        # 上次保存的 system 消息里是旧的内心状态快照，刷成当前内容
+        if control_messages and control_messages[0].get("role") == "system":
+            control_messages[0]["content"] = control_sys_prompt
     else:
         control_messages: list[ChatCompletionMessageParam] = [
             {"role": "system", "content": control_sys_prompt}]
@@ -358,13 +380,17 @@ async def ai_brain_core() -> None:
     async with _brain.thinking("MEMORY 记忆库加载"):
         manager = await asyncio.to_thread(memory_utils.MemoryManager)
         mem_prompt = manager.get_memory_prompt()
+    world.manager = manager
     if mem_prompt:
         _brain.stage("✓", "MEMORY",
                      f"记忆库 {len(manager.entries)} 条，全量注入")
     else:
         _brain.stage("✓", "MEMORY", "记忆库为空")
+    # 对话模型与大脑共用同一份内心认知（记忆 + 内心状态块）
     chat_sys_prompt = ai_utils.chat_sys_prompt + \
         (f"\n\n{mem_prompt}" if mem_prompt else "")
+    if inner_block:
+        chat_sys_prompt += f"\n\n{inner_block}"
 
     fcm_chat = await asyncio.to_thread(ai_utils.load_context, "chat_context")
     if fcm_chat:
@@ -434,6 +460,32 @@ async def ai_brain_core() -> None:
             else:
                 _brain.stage("!", "VISION", "无画面（Godot 未回传），仅凭文本决策")
 
+            # 触发类型（内心世界的事件入账与观察调度用）
+            if user_triggered and this_round_user_msg:
+                trigger_kind = "user_message"
+            elif head_pat_triggered:
+                trigger_kind = "head_pat"
+            elif poke_triggered:
+                trigger_kind = "poke"
+            elif schedule_run:
+                trigger_kind = "schedule"
+            else:
+                trigger_kind = "idle"
+
+            # 空闲轮到点的"观察"：情景视觉记忆 + 好奇扫描（合并一次视觉 LLM 调用）。
+            # 用户触发轮不做——用户在等回复，观察留到安静时。
+            if (trigger_kind == "idle" and frame is not None
+                    and world.observe_due(now_time)):
+                async with _brain.thinking("OBSERVE 观察画面"):
+                    obs = await asyncio.to_thread(world.observe, frame)
+                scene = obs.get("scene")
+                if scene:
+                    _brain.stage("✓", "OBSERVE",
+                                 f"{scene['hm']} {scene['desc']}"
+                                 + ("（📷存入相册）" if scene.get("img") else ""))
+                for nq in obs.get("new_questions", []):
+                    _brain.stage("✓", "CURIOSITY", f"新的好奇：{_short(nq, 60)}")
+
             # ========= 优先级：用户聊天 > 摸头 > 戳一戳 > 计划触发 > 常规 idle =========
             # 全部统一进入 control_reply 大脑决策，不再绕过大脑
             if user_triggered and this_round_user_msg:
@@ -487,6 +539,27 @@ async def ai_brain_core() -> None:
                     f"现在是 {now}，距离你上一次做出行为过去了"
                     f"{now_time - last_activity_time:.2f}秒。请根据画面判断你的行为。"
                     + _frame_or_none_text(frame))
+
+            # 内心世界：备注先取（重逢/偏离判断依赖上一次互动的旧时间戳），
+            # 再入账（情绪冲量/关系增量/习惯记录）。计划完成算帮老师办成了事。
+            round_notes = world.round_notes(trigger_kind == "user_message")
+            if trigger_kind == "schedule":
+                world.on_schedule_done()
+            else:
+                world.on_trigger(trigger_kind, now_time)
+            pending_ask = None
+            if trigger_kind == "idle":
+                pending_ask = world.curiosity.take_question_to_ask(now_time)
+                if pending_ask is not None:
+                    round_notes.append(
+                        f"你心里一直好奇一个问题（已经看到过"
+                        f"{pending_ask.get('seen_count', 0)}次）："
+                        f"「{pending_ask['question']}」。"
+                        f"如果画面里老师在场且不忙，可以主动问问TA。")
+            if round_notes:
+                assembled_content += "\n\n[内心动态]\n" + "\n".join(
+                    f"- {n}" for n in round_notes)
+            chat_executed = False
 
             if config["llm"]["talk_frequency"] == "low":
                 assembled_content = "用户希望普拉娜尽量少说话。" + assembled_content
@@ -585,7 +658,7 @@ async def ai_brain_core() -> None:
                             async with _brain.thinking("LEARN 整理长期记忆"):
                                 new_memories = await asyncio.to_thread(
                                     manager.generate_memories, mem_for, chat_reply)
-                            added = 0
+                            added_texts: list[str] = []
                             for mem in new_memories:
                                 if not isinstance(mem, dict):
                                     continue
@@ -597,21 +670,44 @@ async def ai_brain_core() -> None:
                                 )
                                 if not mem_content:  # 空内容或与现有记忆重复
                                     continue
-                                added += 1
+                                added_texts.append(mem_content)
                                 ai_utils.log(
                                     f"新记忆已添加: {mem_content}", "INFO", show=False)
                                 _brain.stage("✓", "LEARN",
                                              f"新记忆：{_short(mem_content, 80)}")
-                            if added:
+                            if added_texts:
                                 # 新记忆并入对话 system prompt，本轮即生效
                                 chat_sys_prompt = ai_utils.chat_sys_prompt + \
-                                    f"\n\n{manager.get_memory_prompt()}"
+                                    f"\n\n{manager.get_memory_prompt()}" + \
+                                    (f"\n\n{inner_block}" if inner_block else "")
                                 if chat_messages and \
                                         chat_messages[0].get("role") == "system":
                                     chat_messages[0] = {
                                         "role": "system",
                                         "content": chat_sys_prompt,
                                     }
+
+                            # 自我反思：以第一人称回想这一轮——情绪/关系增量、
+                            # 行为准则沉淀、解答心里没解开的问号（inner_world.py）
+                            trigger_desc = {
+                                "user_message": "用户主动找你说话",
+                                "head_pat": "用户伸手摸了摸你的头",
+                                "poke": "用户戳了戳你的脸",
+                            }.get(trigger_kind, "你主动找老师说话（或到点的计划）")
+                            async with _brain.thinking("REFLECT 自我反思"):
+                                refl = await asyncio.to_thread(
+                                    world.reflect_round, trigger_desc,
+                                    this_round_user_msg or reason,
+                                    reply_text, added_texts)
+                            if refl.get("what"):
+                                _brain.stage("✓", "REFLECT",
+                                             _short(refl["what"], 80))
+                            if refl.get("policy"):
+                                _brain.stage("✓", "REFLECT",
+                                             f"准则：{_short(refl['policy'], 80)}")
+                            for r in refl.get("resolved", []):
+                                _brain.stage("✓", "CURIOSITY",
+                                             f"解开了：{_short(r['question'], 60)}")
 
                     # 第二遍：按顺序执行行为（说话/排计划/切动作）
                     for task in control_reply_json:
@@ -626,6 +722,7 @@ async def ai_brain_core() -> None:
                             _brain.stage("→", "ACTION",
                                          f"speak（{len(reply_text)} 字）")
                             await _speak_text(reply_text)
+                            chat_executed = True
                         elif action == "schedule":
                             time_str = task.get("time")
                             content = task.get("content")
@@ -663,9 +760,20 @@ async def ai_brain_core() -> None:
             else:
                 _brain.stage("✗", "CONTROL", "无有效回复（工具迭代耗尽？）")
 
+            # 好奇提问收尾：大脑真的开口问了才落成"已问"，按兵不动则恢复 open
+            if pending_ask is not None:
+                if chat_executed:
+                    world.curiosity.confirm_asked()
+                    ai_utils.log(f"好奇提问已发出: {pending_ask['question']}",
+                                 "EVENT", show=False)
+                else:
+                    world.curiosity.cancel_pending()
+
             await asyncio.to_thread(
                 ai_utils.save_context, control_messages, "control_context")
             await asyncio.to_thread(ai_utils.save_context, chat_messages, "chat_context")
+            await asyncio.to_thread(world.save)
+            _brain.set_mood(world.console_note())
 
             consecutive_failures = 0
 
@@ -685,7 +793,9 @@ async def ai_brain_core() -> None:
         # 最后一次触发（用户开口/成句/摸头/戳一戳）后安静 quiet_sec 秒且语音
         # 管线空闲（话没说完/转写没出文本就继续等），AI 才开始处理；期间任何
         # 新触发都会刷新窗口。每 0.2s 轮询一次，空闲计时到点同样要避开说话间隙。
+        # 时长受内心世界调制：倦怠睡更久，孤独/好奇时更想找老师（sleep_factor）。
         sleep_secs = base_sleep + (no_respond_loops // 4) * 5
+        sleep_secs *= world.sleep_factor()
         sleep_secs = min(sleep_secs, SLEEP_TIME_MAX)
         sleep_started = time.monotonic()
         deadline = sleep_started + sleep_secs

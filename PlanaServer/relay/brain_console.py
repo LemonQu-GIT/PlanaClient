@@ -3,8 +3,9 @@
 布局（仅在 stdout 是 tty 时启用；重定向时整层静默，log() 不受影响）：
 
   ┌──────────────────────────────────────────────────────┐
-  │ 10/02 6:27:14 PM     Stream 27.0fps … | Sensor …     │ 头部：时间 + relay 备注（set_note）
-  ├──────────────────────────────────────────────────────┤
+  │ 10/02 6:27:14 PM  Stream 27fps | Sensor …   Token 1.2M│ 头部1：时间+备注（左），
+  │ 内心 平静 · 关系[初识 0.35]                           │   累计token（右）；头部2：
+  ├──────────────────────────────────────────────────────┤ 内心状态（set_mood）
   │ 触发: 用户消息                                        │
   │ ✓ VISION    拿到画面（JPEG 87KB，0.2s 前）             │ 内容区：行数随终端高度固定，
   │ | CONTROL   大脑决策 ... 8.1s                        │ 放不下丢最旧；REASON/REPLY
@@ -41,6 +42,7 @@ from io import StringIO
 from rich.console import Console
 
 from .log_util import console_lock, set_console_sink
+from .llm_stats import format_total as _token_total
 
 _SPINNER_CHARS = "|/-\\"
 
@@ -128,7 +130,8 @@ class BrainConsole:
       thinking() 转圈行（|/-\\ + 已耗时秒数），stream=True 时 yield 流式打印机，
                  LLM 思维链/正文增量以 → THINK / → REPLY 段落实时续进框内
       status()  待机/休眠等长期状态（💤 进度），原地更新不叠加
-    框头右侧常驻备注走 set_note（relay 带宽统计等，无流量自动消失）。
+    框头两行：第 1 行左侧时间 + relay 备注走 set_note（带宽统计等，无流量自动
+    消失），右侧常驻累计 token（llm_stats 记账）；第 2 行内心状态走 set_mood。
     """
 
     def __init__(self) -> None:
@@ -136,6 +139,7 @@ class BrainConsole:
         self._seq = 0
         self._status_id = None           # status() 原地更新用的条目 id
         self._notes: dict[str, str] = {}  # 框头备注（key 稳定，按插入序拼接）
+        self._mood = ""                  # 框头第 2 行：内心状态（set_mood）
         self._tick = 0                   # 渲染次数（转圈字符动画用）
         self._inited = False             # 滚动区域/首帧是否已建
         self._cols = 0
@@ -228,9 +232,9 @@ class BrainConsole:
         if self._inited and size.columns == self._cols and size.lines == self._rows:
             return
         self._cols, self._rows = size.columns, size.lines
-        self._content_rows = max(6, min(16, self._rows - 14))
+        self._content_rows = max(6, min(16, self._rows - 15))
         self._inited = True
-        box_rows = self._content_rows + 4
+        box_rows = self._content_rows + 5   # 上下边框 + 头部两行 + 分隔线
         sys.stdout.write(
             "\x1b[2J\x1b[H"                          # 清屏、光标回位
             f"\x1b[{box_rows + 1};{self._rows}r"     # 滚动区域 = 框以下
@@ -257,14 +261,24 @@ class BrainConsole:
         cols = self._cols
         inner = max(10, cols - 4)                    # 框内文本宽度
 
-        # 头部：时间（左）+ relay 备注（右）；放不下时丢最旧的备注
+        # 头部第 1 行：时间 + relay 备注（左）+ 累计 token（右，常驻）；
+        # 放不下时先丢最旧的备注，再截左边（token 总量保证可见）
         stamp = datetime.now().strftime("%m/%d %I:%M:%S %p")
+        tok = f"{_CYAN}Token {_WHITE}{_token_total()}{_RESET}"
         keys = list(self._notes)
         notes = " | ".join(self._notes[k] for k in keys)
-        while notes and _cells(f"{stamp}  {notes}") > inner:
+        head = f"{stamp}  {notes}" if notes else stamp
+        while notes and _cells(head) + 2 + _cells(tok) > inner:
             keys.pop(0)
             notes = " | ".join(self._notes[k] for k in keys)
-        head = f"{stamp}  {notes}" if notes else stamp
+            head = f"{stamp}  {notes}" if notes else stamp
+        if _cells(head) + 2 + _cells(tok) > inner:
+            head = _trunc(head, inner - 2 - _cells(tok))
+        gap = " " * max(0, inner - _cells(head) - _cells(tok))
+
+        # 头部第 2 行：内心世界状态（set_mood，常驻；前缀"内心 "占 5 格）
+        mood = f"{_CYAN}内心 {_WHITE}{_trunc(self._mood, inner - 5)}{_RESET}" \
+            if self._mood else ""
 
         # 内容逻辑行
         content: list[str] = []
@@ -311,7 +325,9 @@ class BrainConsole:
             return f"{_WHITE}│ {_RESET}{styled}{pad}{_WHITE} │{_RESET}"
 
         bar = "─" * (cols - 2)
-        rows = [f"{_WHITE}┌{bar}┐{_RESET}", box_row(f"{_WHITE}{head}{_RESET}"),
+        rows = [f"{_WHITE}┌{bar}┐{_RESET}",
+                box_row(f"{_WHITE}{head}{_RESET}{gap}{tok}"),
+                box_row(mood),
                 f"{_WHITE}├{bar}┤{_RESET}"]
         rows += [box_row(c) for c in content]
         rows.append(f"{_WHITE}└{bar}┘{_RESET}")
@@ -355,6 +371,13 @@ class BrainConsole:
                 self._entries.append(entry)
             else:
                 entry["mark"], entry["text"] = mark, str(text)
+            self._kick()
+
+    def set_mood(self, text: str) -> None:
+        """更新框头第 2 行的内心状态（ai_main 的 world.console_note()）；空串清空。"""
+        text = " ".join(str(text).split())
+        with console_lock:
+            self._mood = text
             self._kick()
 
     def set_note(self, key: str, text: str) -> None:
