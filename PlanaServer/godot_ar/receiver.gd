@@ -263,8 +263,8 @@ func _build_preview() -> void:
 	virtual_camera.fov = DEFAULT_FOV_DEGREES
 	virtual_camera.near = 0.01
 	virtual_camera.far = 50.0
-	# 关键光由摄像头亮斑检测得到（见 key_light_detector.gd），仅用于模型投影阴影；
-	# 模型材质本身是 unshaded 平光（自定义着色器不读任何灯光，也不用场景 DirectionalLight3D）
+	# 模型材质用自定义着色器计算柔和卡通明暗，不走 Godot/PBR 灯光；
+	# 摄像头亮斑检测的关键光仍只用于背景投影阴影（见 cast_shadow_controller.gd）。
 	model_stage.setup(world_root)
 	model_stage.load_scene()
 	if model_stage.last_error != "":
@@ -273,7 +273,7 @@ func _build_preview() -> void:
 	occlusion.setup(depth_data, DepthDataScript.DEPTH_UV_ROTATION, DepthDataScript.DEPTH_UV_SCALE)
 	occlusion.prepare(model_stage.imported_scene)
 
-	# 无阴影环境光影响（纯着色器近似 GI：无投影、无明暗阴影，只改变颜色）
+	# 环境色温和局部溢色给卡通明暗叠加柔和补光，不驱动实时投影；
 	# 全局色温：默认从摄像头画面自动估计（见 _update_ambient_tint）；
 	# 需要固定色温时把 AMBIENT_AUTO_ENABLED 设为 false，用 AMBIENT_TINT_FALLBACK 手动指定。
 	if not AMBIENT_AUTO_ENABLED:
@@ -393,7 +393,7 @@ func _setup_cloth() -> void:
 			continue
 		var base_mat := mesh_instance.mesh.surface_get_material(maxi(0, int(task.get("surface", 0))))
 		if base_mat is StandardMaterial3D:
-			cloth.set_material(occlusion.make_material(base_mat as StandardMaterial3D))
+			cloth.set_material(occlusion.make_material(base_mat as StandardMaterial3D, false, mesh_name))
 		cloth_simulators.append(cloth)
 
 

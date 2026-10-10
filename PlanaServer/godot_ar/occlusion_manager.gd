@@ -8,6 +8,19 @@ const OCCLUSION_BIAS := 0.05           # 遮挡判定深度容差（米），模
 const OCCLUSION_FEATHER := 0.01        # 遮挡羽化带宽度（米），0 为硬边；>0 边界用 ALPHA 真透明度平滑过渡
 const DEPTH_SMOOTH_RADIUS := 1         # 遮挡深度平滑半径（0=关闭；1=3x3；2=5x5），在 GPU 着色器内做邻域均值，无 CPU 开销
 const MODEL_BRIGHTNESS := 0.9          # 模型亮度系数（<1 变暗，1 为原始亮度）
+# 三渲二主光由着色器直接计算，不依赖 Godot/PBR 灯光；方向为世界空间中的「指向光源」。
+const TOON_LIGHT_DIRECTION := Vector3(-0.45, 0.72, 0.52)
+const TOON_SHADOW_LEVEL := 0.72        # 背光环境亮度，给阴影保留柔和细节
+const TOON_WRAP := 0.40                # 包裹光比例，拓宽明暗过渡并减弱硬分界
+const TOON_RAMP_STRENGTH := 0.70       # MMD toon 贴图对阴影颜色的影响比例
+const TOON_RIM_STRENGTH := 0.10        # 轮廓提亮强度；设为 0 可关闭
+const TOON_RIM_POWER := 3.0
+
+const TOON_RAMP_HAIR: Texture2D = preload("res://textures/Toon_Hair.bmp")
+const TOON_RAMP_SCARF: Texture2D = preload("res://textures/Toon_Ribbon_Scarf.bmp")
+const TOON_RAMP_SKIN: Texture2D = preload("res://textures/Toon_Skin.bmp")
+const TOON_RAMP_TOOTH: Texture2D = preload("res://textures/Toon_Tooth.bmp")
+const TOON_RAMP_UNIFORM: Texture2D = preload("res://textures/Toon_Uniform.bmp")
 
 const ARShadersLib := preload("res://ar_shaders.gd")
 const DepthDataScript := preload("res://depth_data.gd")
@@ -21,8 +34,8 @@ const MAX_ENV_LIGHTS := 8
 var ambient_tint := Color(1.0, 1.0, 1.0)
 var env_lights: Array = []   # 每项 {"pos": Vector3, "color": Color, "energy": float, "range": float}
 
-# 关键光数据（key_light_detector.gd 从摄像头亮斑 + 深度反投影得到）：模型材质
-# 已不响应光（unshaded 平光），仅供 cast_shadow_controller 投影阴影选择光源。
+# 关键光数据（key_light_detector.gd 从摄像头亮斑 + 深度反投影得到）：仅供
+# cast_shadow_controller 投影阴影选择光源；角色明暗由 toon ramp 自定义着色器计算。
 const MAX_KEY_LIGHTS := 8
 var key_lights: Array = []   # 每项 {"pos": Vector3, "color": Color, "energy": float, "range": float}
 
@@ -70,12 +83,12 @@ func patch_materials(node: Node) -> void:
 				if src == null:
 					src = mesh.surface_get_material(i)
 				if src is StandardMaterial3D:
-					mi.set_surface_override_material(i, make_material(src as StandardMaterial3D))
+					mi.set_surface_override_material(i, make_material(src as StandardMaterial3D, false, str(mi.name)))
 	for c in node.get_children():
 		patch_materials(c)
 
 
-func make_material(src: StandardMaterial3D, force_double_sided := false) -> ShaderMaterial:
+func make_material(src: StandardMaterial3D, force_double_sided := false, material_hint := "") -> ShaderMaterial:
 	var double_sided: bool = force_double_sided or src.cull_mode == BaseMaterial3D.CULL_DISABLED
 	var mat := ShaderMaterial.new()
 	mat.shader = _shader_double if double_sided else _shader_back
@@ -90,6 +103,15 @@ func make_material(src: StandardMaterial3D, force_double_sided := false) -> Shad
 	mat.set_shader_parameter("emission_color", src.emission)
 	mat.set_shader_parameter("emission_energy", src.emission_energy_multiplier)
 	mat.set_shader_parameter("brightness", MODEL_BRIGHTNESS)
+	mat.set_shader_parameter("toon_light_direction", TOON_LIGHT_DIRECTION)
+	mat.set_shader_parameter("toon_shadow_level", TOON_SHADOW_LEVEL)
+	mat.set_shader_parameter("toon_wrap", TOON_WRAP)
+	var toon_ramp := _toon_ramp_for_material(src, material_hint)
+	mat.set_shader_parameter("toon_ramp", toon_ramp if toon_ramp != null else _white_texture)
+	mat.set_shader_parameter("has_toon_ramp", toon_ramp != null)
+	mat.set_shader_parameter("toon_ramp_strength", TOON_RAMP_STRENGTH)
+	mat.set_shader_parameter("toon_rim_strength", TOON_RIM_STRENGTH)
+	mat.set_shader_parameter("toon_rim_power", TOON_RIM_POWER)
 	mat.set_shader_parameter("depth_tex", depth_texture)
 	mat.set_shader_parameter("depth_uv_rotation", _uv_rotation & 3)
 	mat.set_shader_parameter("depth_uv_scale", _uv_scale)
@@ -104,6 +126,29 @@ func make_material(src: StandardMaterial3D, force_double_sided := false) -> Shad
 	_apply_env_lights_to(mat)
 	occlusion_materials.append(mat)
 	return mat
+
+
+func _toon_ramp_for_material(src: StandardMaterial3D, material_hint: String) -> Texture2D:
+	# GLB 保留了材质名，但 KHR_materials_unlit 没把 MMD 的 toon 贴图接进 Godot；
+	# 按源材质名恢复项目中随模型保留的对应 ramp。
+	var material_name := (str(src.resource_name) + " " + material_hint).to_lower()
+	if "metal" in material_name or "金属" in material_name:
+		return null
+	if "hair" in material_name or "髪" in material_name:
+		return TOON_RAMP_HAIR
+	var is_skin := "skin" in material_name or "body" in material_name or "head" in material_name
+	is_skin = is_skin or "hada" in material_name or "neck" in material_name or "face" in material_name or "肌" in material_name
+	if is_skin:
+		return TOON_RAMP_SKIN
+	if "tooth" in material_name or "teeth" in material_name or "歯" in material_name:
+		return TOON_RAMP_TOOTH
+	if "scarf" in material_name or "ribbon" in material_name or "スカーフ" in material_name:
+		return TOON_RAMP_SCARF
+	var is_uniform := "cloth" in material_name or "uniform" in material_name or "skirt" in material_name
+	is_uniform = is_uniform or "制服" in material_name or "ローファー" in material_name
+	if is_uniform:
+		return TOON_RAMP_UNIFORM
+	return null
 
 
 # 材质自发光增益：只调 ALBEDO 的乘法系数（如 Halo 真身提亮），不改动遮挡/环境光参数

@@ -20,9 +20,20 @@ uniform bool use_emission = false;
 uniform float brightness = 1.0;
 uniform float albedo_boost = 1.0; // 自发光增益：>1 等比提亮该材质（Halo 辉光的真身提亮），色相不变
 
-// 无阴影环境光影响：保持 unshaded 观感（无投影、无明暗阴影、无轮廓光边），只叠加
-// 环境对颜色的间接影响。关键光不进入本着色器——它只驱动背景上的投影阴影
-// （见 cast_shadow_controller.gd）。
+// 手工三渲二：不使用 Godot/PBR 光照模型，而是以宽范围包裹漫反射做连续柔和过渡，
+// 再采样角色原有的 MMD toon ramp 给阴影染色。NORMAL 与 VIEW 在片元阶段均为视空间。
+uniform vec3 toon_light_direction = vec3(-0.45, 0.72, 0.52); // 世界空间：朝向光源
+uniform float toon_shadow_level = 0.72;
+uniform float toon_wrap = 0.40;
+uniform sampler2D toon_ramp : source_color, filter_linear, repeat_disable;
+uniform bool has_toon_ramp = false;
+uniform float toon_ramp_strength = 0.70;
+uniform float toon_rim_strength = 0.10;
+uniform float toon_rim_power = 3.0;
+uniform vec3 toon_rim_color : source_color = vec3(0.72, 0.80, 1.0);
+
+// 无实时投影的环境影响：环境色温和局部溢色继续作为柔和补光，
+// 关键光源仍由 cast_shadow_controller 投到摄像头背景上。
 // ambient_tint：全局色温染色（暖灯/冷灯），整体乘到 albedo 上；
 // env_light_*：局部溢色点光源（如被灯光照亮的绿植向模型靠近一侧漫射绿色），
 //   按世界法线做软包裹漫射 + 距离衰减，乘 albedo 叠加，模拟 GI 弹色。
@@ -119,6 +130,21 @@ void fragment() {
 		}
 		lit += base * bounce;
 	}
+	vec3 view_normal = normalize(NORMAL);
+	vec3 view_light = normalize((VIEW_MATRIX * vec4(normalize(toon_light_direction), 0.0)).xyz);
+	float ndl = dot(view_normal, view_light);
+	float wrapped_diffuse = clamp((ndl + toon_wrap) / (1.0 + toon_wrap), 0.0, 1.0);
+	float soft_diffuse = smoothstep(0.0, 1.0, wrapped_diffuse);
+	float toon_level = mix(toon_shadow_level, 1.0, soft_diffuse);
+	lit *= toon_level;
+	if (has_toon_ramp) {
+		// 项目里的 MMD Toon_* 贴图在下方保存了各材质的柔和阴影色，上方为受光色。
+		vec3 ramp_color = texture(toon_ramp, vec2(0.5, 1.0 - soft_diffuse)).rgb;
+		lit *= mix(vec3(1.0), ramp_color, toon_ramp_strength);
+	}
+	vec3 view_dir = normalize(VIEW);
+	float rim = pow(clamp(1.0 - dot(view_normal, view_dir), 0.0, 1.0), toon_rim_power);
+	lit += base * toon_rim_color * rim * toon_rim_strength;
 	if (use_emission) {
 		lit += emission_color.rgb * emission_energy;
 	}
