@@ -172,6 +172,19 @@ var _collider_pa := PackedVector3Array()
 var _collider_pb := PackedVector3Array()
 var _collider_r := PackedFloat32Array()
 
+# ---- 回位弹簧目标蒙皮 ----
+# rest_position_strength 的回位目标默认是 setup 时刻的静态模型空间位置：头部转动时
+# 自由质点会被弹簧拉向「头没转」的旧姿态（头巾被拉回正面而不是跟着头走）。
+# 把目标改为按每个质点自身蒙皮权重对当前骨架姿态做 LBS 的位置：模型 bind 矩阵在
+# rest 态恒等（见文件头关键前提），所以 rest 姿态下目标与静态 _rest 逐位一致，
+# 不改变现有收敛行为；骨骼转动时目标跟着骨骼走，弹簧变成「跟随所附骨骼的形状记忆」。
+var _rest_target := PackedVector3Array()    # 回位弹簧目标（GDScript 路径；C++ 路径在求解器内算）
+var _rest_skin_bones := PackedInt32Array()  # 每质点 4 个骨骼引用（指向 _rest_bones）
+var _rest_skin_weights := PackedFloat32Array()
+var _rest_bones := PackedInt32Array()       # 被引用的骨架骨骼（去重）
+var _rest_bone_bind: Array = []             # 对应的 bind 位姿（蒙皮逆绑定）
+var _rest_delta_buf := PackedFloat32Array() # C++ 路径：每骨骼 12 floats 增量矩阵缓存
+
 # 渲染顶点展开（抽稀模式）：位置偏移沿「插值质点法线」而非粗三角形面法线，
 # 跨粗三角形边界 C0 连续，消除量化硬边；大网格用 WorkerThreadPool 分块并行展开。
 var _rest_particle_normals := PackedVector3Array()  # 静止姿态质点法线（带符号），绑定偏移的基准
@@ -244,6 +257,7 @@ func setup(sk: Skeleton3D, source_mesh: MeshInstance3D) -> bool:
 	if _n > MAX_SIMULATION_VERTICES:
 		push_warning("Cloth: %s 有 %d 个质点，超出预算 %d，保留原始蒙皮" % [source_mesh.name, _n, MAX_SIMULATION_VERTICES])
 		return false
+	_build_rest_skin()
 	_build_constraints()
 	_build_vertex_triangles()
 	_compute_rest_particle_normals()
@@ -288,6 +302,8 @@ func _init_solver() -> void:
 	_solver.set_constraints(_sa, _sb, _slen, _ba, _bb, _blen)
 	_pin_targets.resize(_pin_idx.size())
 	_solver.set_pins(_pin_idx)
+	if not _rest_bones.is_empty():
+		_solver.set_rest_skin(_rest_skin_bones, _rest_skin_weights)
 	for c in _collider_defs:
 		_solver.add_collider(c["capsule"], c["radius"], c["verts"])
 
@@ -399,6 +415,84 @@ func _build_sampled_set(verts: PackedVector3Array, indices: PackedInt32Array) ->
 
 func _cell_key(p: Vector3) -> Vector3i:
 	return Vector3i(floori(p.x / _grid_cell), floori(p.y / _grid_cell), floori(p.z / _grid_cell))
+
+
+# 从质点对应原始顶点的蒙皮数据建回位目标的蒙皮表（无蒙皮数据时目标保持静态 rest）。
+# 骨骼引用重映射到去重的 _rest_bones 列表：每帧只需为这些骨骼算增量矩阵。
+func _build_rest_skin() -> void:
+	_rest_target = _rest.duplicate()
+	_rest_bones = PackedInt32Array()
+	_rest_bone_bind = []
+	_rest_skin_bones = PackedInt32Array()
+	_rest_skin_weights = PackedFloat32Array()
+	if _skin_bones.size() < _full_n * 4 or _skin_weights.size() < _full_n * 4:
+		return
+	var bone_count := skeleton.get_bone_count()
+	var bone_map := {}
+	_rest_skin_bones.resize(_n * 4)
+	_rest_skin_weights.resize(_n * 4)
+	for i in _n:
+		var orig := _src[i]
+		var wsum := 0.0
+		for k in 4:
+			var w := _skin_weights[orig * 4 + k]
+			var b := _skin_bones[orig * 4 + k]
+			if w <= 0.0 or b < 0 or b >= bone_count:
+				_rest_skin_weights[i * 4 + k] = 0.0
+				_rest_skin_bones[i * 4 + k] = 0
+				continue
+			if not bone_map.has(b):
+				bone_map[b] = _rest_bones.size()
+				_rest_bones.append(b)
+				_rest_bone_bind.append(_skin.get_bind_pose(b) if _skin != null else skeleton.get_bone_global_pose(b).affine_inverse())
+			_rest_skin_bones[i * 4 + k] = bone_map[b]
+			_rest_skin_weights[i * 4 + k] = w
+			wsum += w
+		if wsum > 0.0 and absf(wsum - 1.0) > 0.001:
+			for k in 4:
+				_rest_skin_weights[i * 4 + k] /= wsum
+
+
+# 每帧刷新回位弹簧目标：C++ 路径只推骨骼增量矩阵（蒙皮在求解器内算，每骨骼
+# 12 floats = basis 三列 + origin）；GDScript 路径逐质点算 LBS 目标。
+# 无蒙皮数据时目标恒为静态 rest，此处直接跳过（_rest_target 已复制自 _rest）。
+func _update_rest_targets() -> void:
+	if _rest_bones.is_empty():
+		return
+	var nb := _rest_bones.size()
+	if _solver != null:
+		if _rest_delta_buf.size() != nb * 12:
+			_rest_delta_buf.resize(nb * 12)
+		for k in nb:
+			var m: Transform3D = skeleton.get_bone_global_pose(_rest_bones[k]) * _rest_bone_bind[k]
+			var b: Basis = m.basis
+			var o := k * 12
+			_rest_delta_buf[o + 0] = b.x.x; _rest_delta_buf[o + 1] = b.x.y; _rest_delta_buf[o + 2] = b.x.z
+			_rest_delta_buf[o + 3] = b.y.x; _rest_delta_buf[o + 4] = b.y.y; _rest_delta_buf[o + 5] = b.y.z
+			_rest_delta_buf[o + 6] = b.z.x; _rest_delta_buf[o + 7] = b.z.y; _rest_delta_buf[o + 8] = b.z.z
+			_rest_delta_buf[o + 9] = m.origin.x; _rest_delta_buf[o + 10] = m.origin.y; _rest_delta_buf[o + 11] = m.origin.z
+		_solver.update_rest_deltas(_rest_delta_buf)
+		return
+	var deltas: Array = []
+	deltas.resize(nb)
+	for k in nb:
+		deltas[k] = skeleton.get_bone_global_pose(_rest_bones[k]) * _rest_bone_bind[k]
+	for i in _n:
+		if _inv_mass[i] <= 0.0:
+			continue
+		var t := Vector3.ZERO
+		var wsum := 0.0
+		var base := i * 4
+		for k in 4:
+			var w := _rest_skin_weights[base + k]
+			if w <= 0.0:
+				continue
+			t += (deltas[_rest_skin_bones[base + k]] as Transform3D) * _rest[i] * w
+			wsum += w
+		var target := t / wsum if wsum > 0.001 else _rest[i]
+		if _rest_target[i].distance_squared_to(target) > _DIRTY_EPS2:
+			_dirty = true
+		_rest_target[i] = target
 
 
 # 绑定查找用空间哈希：cell -> 质点索引列表（采样后调用；每格可有多个质点）。
@@ -1075,9 +1169,10 @@ func process_cloth(delta: float) -> void:
 	if _solver != null:
 		_process_cloth_cpp(delta, down)
 		return
-	_update_pins()
-	_update_grabs()
-	_integrate(delta, down)
+		_update_pins()
+		_update_grabs()
+		_update_rest_targets()
+		_integrate(delta, down)
 	_refresh_collider_cache()
 	for _it in constraint_iterations:
 		_solve_structural()
@@ -1102,6 +1197,7 @@ func process_cloth(delta: float) -> void:
 func _process_cloth_cpp(delta: float, down: Vector3) -> void:
 	_update_pins()
 	_update_grabs()
+	_update_rest_targets()
 	var rps := _rest_position_strength
 	if rps > 0.0 and not _grabs.is_empty():
 		rps *= grab_rest_strength_scale
@@ -1278,7 +1374,7 @@ func _integrate(delta: float, down: Vector3) -> void:
 			continue
 		var vel := (_pos[i] - _prev[i]) * damping
 		if rps > 0.0:
-			var to_rest := _rest[i] - _pos[i]
+			var to_rest := _rest_target[i] - _pos[i]
 			vel += to_rest * (rps * delta)
 			if _rest_position_damping > 0.0:
 				vel = vel.lerp(vel * (1.0 - _rest_position_damping), _rest_position_damping)

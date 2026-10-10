@@ -191,6 +191,70 @@ func _run() -> void:
 			bad3 += 1
 	_check(bad3 == 0, "抓取释放后质点位置全部有限")
 
+	# 8b) 回位目标蒙皮：转头 50° 后 acc hair（头巾）自由质点应跟着头走——
+	#     收敛后贴近「蒙皮 rest 目标」（按质点蒙皮权重 LBS），而不是被弹簧拉回
+	#     头没转时的静态姿态。gravity=0 + rps=0.5：收敛位置即回位目标本身，
+	#     头巾区域也没有身体碰撞体干扰。
+	var head_idx := skel.find_bone("head")
+	_check(head_idx >= 0, "head 骨存在")
+	# 模型导入姿态自带旋转（head 非 identity），复位必须还原原姿态而不是 identity
+	var head_rot0: Quaternion = skel.get_bone_pose_rotation(head_idx)
+	var acc_hair := -1
+	for ci in cloths.size():
+		if cloths[ci].name.begins_with("acc hair"):
+			acc_hair = ci
+			break
+	if acc_hair < 0:
+		print("  SKIP 回位目标蒙皮（acc hair 任务已停用）")
+	else:
+		var hair = cloths[acc_hair]
+		_check(hair._rest_bones.size() > 0, "acc hair 回位目标已建蒙皮表（%d 骨）" % hair._rest_bones.size())
+		var static_off := 0.0
+		var free_cnt := 0
+		for i in hair._n:
+			if hair._inv_mass[i] <= 0.0:
+				continue
+			free_cnt += 1
+			static_off = maxf(static_off, hair._pos[i].distance_to(hair._rest[i]))
+		_check(static_off < 0.01, "转头前头巾贴静态 rest（最大偏离 %.4f）" % static_off)
+		skel.set_bone_pose_rotation(head_idx, Quaternion(Vector3.RIGHT, deg_to_rad(-50.0)))
+		for f in 300:
+			hair.process_cloth(1.0 / 60.0)
+		# 手算 LBS 目标与收敛位置比对；同时确认整体确实离开了静态姿态
+		var worst_t := 0.0
+		var moved_sum := 0.0
+		for i in hair._n:
+			if hair._inv_mass[i] <= 0.0:
+				continue
+			var t := Vector3.ZERO
+			var wsum := 0.0
+			for k in 4:
+				var w: float = hair._rest_skin_weights[i * 4 + k]
+				if w <= 0.0:
+					continue
+				var ref: int = hair._rest_skin_bones[i * 4 + k]
+				var bm: Transform3D = skel.get_bone_global_pose(hair._rest_bones[ref]) * hair._rest_bone_bind[ref]
+				t += bm * hair._rest[i] * w
+				wsum += w
+			if wsum > 0.001:
+				t /= wsum
+			else:
+				t = hair._rest[i]
+			worst_t = maxf(worst_t, hair._pos[i].distance_to(t))
+			moved_sum += hair._pos[i].distance_to(hair._rest[i])
+		var moved_avg := moved_sum / maxf(1.0, float(free_cnt))
+		_check(worst_t < 0.03, "转头 50° 收敛：头巾跟随蒙皮 rest 目标（最大偏差 %.3f < 0.03）" % worst_t)
+		_check(moved_avg > 0.02, "头巾整体随头离开静态姿态（平均位移 %.3f）" % moved_avg)
+		skel.set_bone_pose_rotation(head_idx, head_rot0)
+		for f in 300:
+			hair.process_cloth(1.0 / 60.0)
+		var back := 0.0
+		for i in hair._n:
+			if hair._inv_mass[i] <= 0.0:
+				continue
+			back = maxf(back, hair._pos[i].distance_to(hair._rest[i]))
+		_check(back < 0.02, "头回正后头巾回到静态 rest（最大偏离 %.4f < 0.02）" % back)
+
 	# 9) 弹簧骨长发穿模回归：後ろ髪 恢复弹簧驱动，抬头 50° 跑 90 帧后，
 	#    每根发骨到各躯干碰撞球的距离不得小于 min(半径, 静止距离)（软推允许小容差）。
 	#    此前只有 4 个上身后碰撞球，长发会从肚子里穿出来。
@@ -207,8 +271,6 @@ func _run() -> void:
 			hair_entries.append(e)
 	_check(hair_entries.size() >= 88, "後ろ髪弹簧骨 %d 根（11 链 × 8）" % hair_entries.size())
 	_check(spring_sim._body_colliders.size() >= 9, "身体碰撞球 %d 个（含脊柱 5 球）" % spring_sim._body_colliders.size())
-	var head_idx := skel.find_bone("head")
-	_check(head_idx >= 0, "head 骨存在")
 	# 後ろ髪7 白名单：该发包在限位角度内绕不开 head 球，满力推会打转，已豁免
 	var scarf7_flag := -1
 	for e in spring_sim._entries:
@@ -263,7 +325,7 @@ func _run() -> void:
 			worst_spin = avg_spin
 			worst_spin_name = skel.get_bone_name(b)
 	_check(worst_spin < 0.01, "抬头保持：发骨无持续打转（最大平均 %.4f rad/帧 %s < 0.01）" % [worst_spin, worst_spin_name])
-	skel.set_bone_pose_rotation(head_idx, Quaternion.IDENTITY)
+	skel.set_bone_pose_rotation(head_idx, head_rot0)
 	spring_sim.free()
 
 	# 10) acc shirt 抖动回归：生产配置下弹簧骨与布料同跑。模型没有围巾网格，

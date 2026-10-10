@@ -15,6 +15,8 @@ void ClothSolver::_bind_methods() {
 			&ClothSolver::set_constraints);
 	ClassDB::bind_method(D_METHOD("set_pins", "indices"), &ClothSolver::set_pins);
 	ClassDB::bind_method(D_METHOD("update_pin_positions", "targets"), &ClothSolver::update_pin_positions);
+	ClassDB::bind_method(D_METHOD("set_rest_skin", "bones", "weights"), &ClothSolver::set_rest_skin);
+	ClassDB::bind_method(D_METHOD("update_rest_deltas", "deltas"), &ClothSolver::update_rest_deltas);
 	ClassDB::bind_method(D_METHOD("clear_colliders"), &ClothSolver::clear_colliders);
 	ClassDB::bind_method(D_METHOD("add_collider", "capsule", "radius", "verts"), &ClothSolver::add_collider);
 	ClassDB::bind_method(D_METHOD("update_colliders", "pa", "pb", "radii"), &ClothSolver::update_colliders);
@@ -288,6 +290,83 @@ void ClothSolver::force_set_point(int32_t index, const Vector3 &position) {
 	dirty_ = true;
 }
 
+void ClothSolver::set_rest_skin(const PackedInt32Array &bones, const PackedFloat32Array &weights) {
+	const int n = std::min(bones.size(), weights.size());
+	skin_bones_.clear();
+	skin_weights_.clear();
+	rest_deltas_.clear();
+	if (n <= 0) {
+		skin_active_ = false;
+		return;
+	}
+	const int32_t *bp = bones.ptr();
+	const float *wp = weights.ptr();
+	skin_bones_.assign(bp, bp + n);
+	skin_weights_.assign(wp, wp + n);
+	skin_active_ = true;
+}
+
+void ClothSolver::update_rest_deltas(const PackedFloat32Array &deltas) {
+	// 布局：每骨骼 12 floats = basis 三列(x,y,z) + origin，与 GDScript 侧
+	// Transform3D * Vector3 展开一致。与上轮逐分量比较，目标动了就并入 dirty——
+	// 极慢转头时弹簧注入的每帧速度可能低于 DIRTY_EPS，单靠速度检查会漏上传。
+	const int n = deltas.size() - deltas.size() % 12;
+	if (n <= 0 || !skin_active_) {
+		return;
+	}
+	const float *dp = deltas.ptr();
+	bool moved = rest_deltas_.size() != (size_t)n;
+	if (!moved) {
+		for (int k = 0; k < n; k++) {
+			if (std::abs(dp[k] - rest_deltas_[k]) > 1e-6f) {
+				moved = true;
+				break;
+			}
+		}
+	}
+	if (rest_deltas_.size() != (size_t)n) {
+		rest_deltas_.resize(n);
+	}
+	std::memcpy(rest_deltas_.data(), dp, sizeof(float) * (size_t)n);
+	deltas_moved_ = moved;
+}
+
+Vector3 ClothSolver::rest_target(int32_t i) const {
+	// 未喂蒙皮数据时退回静态 rest（与旧行为逐位一致）
+	if (!skin_active_) {
+		return rest_[i];
+	}
+	const int base = i * 4;
+	if ((size_t)(base + 4) > skin_bones_.size() || (size_t)(base + 4) > skin_weights_.size()) {
+		return rest_[i];
+	}
+	const Vector3 &r = rest_[i];
+	Vector3 out(0.0, 0.0, 0.0);
+	real_t wsum = 0.0;
+	for (int k = 0; k < 4; k++) {
+		const real_t w = (real_t)skin_weights_[base + k];
+		const int32_t b = skin_bones_[base + k];
+		if (w <= 0.0 || b < 0) {
+			continue;
+		}
+		const size_t off = (size_t)b * 12;
+		if (off + 12 > rest_deltas_.size()) {
+			continue;
+		}
+		const float *d = &rest_deltas_[off];
+		out += Vector3(
+					   (real_t)d[0] * r.x + (real_t)d[3] * r.y + (real_t)d[6] * r.z + (real_t)d[9],
+					   (real_t)d[1] * r.x + (real_t)d[4] * r.y + (real_t)d[7] * r.z + (real_t)d[10],
+					   (real_t)d[2] * r.x + (real_t)d[5] * r.y + (real_t)d[8] * r.z + (real_t)d[11]) *
+				w;
+		wsum += w;
+	}
+	if (wsum <= (real_t)1e-6) {
+		return rest_[i]; // 无有效权重（无蒙皮数据顶点）：保持静态 rest
+	}
+	return out / wsum;
+}
+
 void ClothSolver::integrate(double delta, const Vector3 &down, double rest_strength, double rest_damping, double gravity, double damping) {
 	// 复刻 skirt_cloth.gd::_integrate：重力 → 回位弹簧 → 阻尼 → Verlet
 	const Vector3 acceleration = down * (real_t)gravity;
@@ -295,7 +374,8 @@ void ClothSolver::integrate(double delta, const Vector3 &down, double rest_stren
 	const real_t rps = (real_t)rest_strength;
 	const real_t rpd = (real_t)rest_damping;
 	const real_t damp = (real_t)damping;
-	bool moved = false;
+	bool moved = deltas_moved_; // 回位目标随骨骼移动也算可见变化（低速转头兜底）
+	deltas_moved_ = false;
 	const int n = (int)pos_.size();
 	for (int i = 0; i < n; i++) {
 		if (inv_mass_[i] <= 0.0f) {
@@ -303,7 +383,7 @@ void ClothSolver::integrate(double delta, const Vector3 &down, double rest_stren
 		}
 		Vector3 vel = (pos_[i] - prev_[i]) * damp;
 		if (rps > 0.0) {
-			const Vector3 to_rest = rest_[i] - pos_[i];
+			const Vector3 to_rest = rest_target(i) - pos_[i];
 			vel += to_rest * (rps * (real_t)delta);
 			if (rpd > 0.0) {
 				const Vector3 scaled = vel * (1.0 - rpd);

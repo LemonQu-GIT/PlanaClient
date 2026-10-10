@@ -70,22 +70,12 @@ const DRAG_LATERAL_SPEED := 0.0025   # 左右方向（辅助）
 # 缓解 toon 明暗分界随粗三角形呈锯齿（头发建议 0.5 左右）；0 = 完全跟随模拟法线。
 const CLOTH_TASKS := [
 	{"mesh": "skirt", "damping": 0.8, "constraint_iterations": 5, "structural_stiffness": 0.9, "bending_stiffness": 0.7, "gravity": 9.8, "rest_position_strength": 0.08, "rest_position_damping": 0.35},
-	#{"mesh": "Hair", "damping": 0.7, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 0.1, "gravity": 0.0, "pin_edge": "top", "pin_y_margin": 0.2, "rest_position_strength": 1.0, "rest_position_damping": 0.35, "simulation_interval": 0.033, "rest_normal_blend": 0.5},
+	#{"mesh": "Hair", "damping": 0.7, "constraint_iterations": 5, "structural_stiffness": 1.0, "bending_stiffness": 0.1, "gravity": 0.0, "pin_edge": "top", "pin_y_margin": 0.2, "rest_position_strength": 1.0, "rest_position_damping": 0.35, "simulation_interval": 0.033, "rest_normal_blend": 0.5},
 	# ↑ 长发（Hair）已退回弹簧骨模拟：布料版抽稀后乱糟糟且 CPU 开销大；
 	# 不穿模由 spring_bones.gd 的脊柱碰撞球负责（後ろ髪 11 链 × 8 骨）。
-	#{"mesh": "Jacket", "damping": 0.86, "constraint_iterations": 1, "structural_stiffness": 0.8, "bending_stiffness": 0.55, "gravity": 7.0, "pin_edge": "top", "pin_y_margin": 0.4, "rest_position_strength": 0.8, "rest_position_damping": 0.35, "simulation_interval": 0.033},
-	{"mesh": "acc hair", "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "pin_region": {"min": Vector3(-0.13, 1.25, -0.10), "max": Vector3(-0.025, 1.38, 0.10)}, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033},
-	# acc shirt（胸口蝴蝶结+双飘带）：领结+飘带整体在 surf1（surface=1，见上），
-	# 16 个不连通岛，两条飘带（各 ~600 顶点）与结在拓扑上不相连。
-	# pin_y_margin=0.10 让钉扎带（y>=0.948）覆盖结与飘带顶端，否则飘带无钉扎直接掉出屏幕。
-	# structural_stiffness=1.0 走不可伸长解算，软约束（0.9）收敛慢会让领结/飘带被
-	# 重力纵向拉长。静止姿态下整体位于髋部碰撞球内部（球 r=0.16，顶点最远 0.150），
-	# 身体碰撞必须关掉；胸部本来也没有碰撞体可用。
-	# gravity=0.0：rest_position_strength=0.5 的回位弹簧就是飘带的回复锚，
-	# headless 回归（_test_cloth_harness 静止收敛 < 0.0005）在 0.0 下恰好静止；
-	# 2.0（旧模型 surf0 时代的结论）在重导出后的 surf1 上会让飘带末端持续摆动不收敛。
-	# 全重力 9.8 不可用：缎带是轻质配饰，每帧注入的拉伸连不可伸长解算也压不平。
-	{"mesh": "acc shirt", "surface": 1, "damping": 0.9, "constraint_iterations": 1, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "nonstretch_iterations": 12, "pin_edge": "top", "pin_y_margin": 0.10, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033, "body_collide_enabled": false},
+	{"mesh": "Jacket", "damping": 0.86, "constraint_iterations": 5, "structural_stiffness": 0.8, "bending_stiffness": 0.7, "gravity": 3.0, "pin_edge": "top", "pin_y_margin": 0.4, "rest_position_strength": 0.8, "rest_position_damping": 0.35, "simulation_interval": 0.033},
+	{"mesh": "acc hair", "damping": 0.9, "constraint_iterations": 5, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "pin_region": {"min": Vector3(-0.13, 1.25, -0.10), "max": Vector3(-0.025, 1.38, 0.10)}, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033},
+	{"mesh": "acc shirt", "surface": 1, "damping": 0.9, "constraint_iterations": 5, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "nonstretch_iterations": 12, "pin_edge": "top", "pin_y_margin": 0.10, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033, "body_collide_enabled": false},
 ]
 
 # 模块实例

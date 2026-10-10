@@ -32,6 +32,15 @@ private:
 
 	std::vector<int32_t> pin_idx_;  // 钉扎质点（每帧贴骨骼）
 
+	// 回位弹簧目标的蒙皮数据：目标 = Σ w·(骨骼当帧全局位姿×bind 位姿)·rest，
+	// rest 姿态下增量为单位阵（与静态 rest 恒等），骨骼转动时目标跟随骨骼——
+	// 否则头巾类配饰会被弹簧拉回「头没转」的静态姿态。
+	std::vector<int32_t> skin_bones_;   // 每质点 4 个骨骼引用（指向 rest_deltas_ 列表）
+	std::vector<float> skin_weights_;   // 每质点 4 个权重（GDScript 侧已归一化）
+	std::vector<float> rest_deltas_;    // 每个被引用骨骼 12 floats：basis 三列 + origin
+	bool skin_active_ = false;
+	bool deltas_moved_ = false;         // 本轮增量相对上轮变化（integrate 时并入 dirty）
+
 	struct Collider {
 		bool capsule = false;
 		Vector3 pa, pb;             // 球：pa 生效；胶囊：pa-pb 线段
@@ -49,6 +58,7 @@ private:
 	void project_edges(const std::vector<int32_t> &ea, const std::vector<int32_t> &eb, const std::vector<float> &elen, double stiffness);
 	void push_out_sphere(const Collider &c, double strength, bool &touched);
 	void push_out_capsule(const Collider &c, double strength, bool &touched);
+	Vector3 rest_target(int32_t i) const;
 
 protected:
 	static void _bind_methods();
@@ -62,6 +72,8 @@ public:
 			const PackedInt32Array &ba, const PackedInt32Array &bb, const PackedFloat32Array &blen);
 	void set_pins(const PackedInt32Array &indices);
 	void update_pin_positions(const PackedVector3Array &targets);
+	void set_rest_skin(const PackedInt32Array &bones, const PackedFloat32Array &weights);
+	void update_rest_deltas(const PackedFloat32Array &deltas);
 
 	void clear_colliders();
 	void add_collider(bool capsule, double radius, const PackedInt32Array &verts);
