@@ -31,6 +31,9 @@ uniform float toon_ramp_strength = 0.70;
 uniform float toon_rim_strength = 0.10;
 uniform float toon_rim_power = 3.0;
 uniform vec3 toon_rim_color : source_color = vec3(0.72, 0.80, 1.0);
+// 三渲二总开关：false = 回到纯 unshaded 平光（明暗只由 ambient_tint / env_light
+// 染色，无包裹漫反射 / toon ramp / 轮廓光），与 2026-09-26 定档的旧观感一致。
+uniform bool toon_enabled = true;
 
 // 无实时投影的环境影响：环境色温和局部溢色继续作为柔和补光，
 // 关键光源仍由 cast_shadow_controller 投到摄像头背景上。
@@ -130,21 +133,23 @@ void fragment() {
 		}
 		lit += base * bounce;
 	}
-	vec3 view_normal = normalize(NORMAL);
-	vec3 view_light = normalize((VIEW_MATRIX * vec4(normalize(toon_light_direction), 0.0)).xyz);
-	float ndl = dot(view_normal, view_light);
-	float wrapped_diffuse = clamp((ndl + toon_wrap) / (1.0 + toon_wrap), 0.0, 1.0);
-	float soft_diffuse = smoothstep(0.0, 1.0, wrapped_diffuse);
-	float toon_level = mix(toon_shadow_level, 1.0, soft_diffuse);
-	lit *= toon_level;
-	if (has_toon_ramp) {
-		// 项目里的 MMD Toon_* 贴图在下方保存了各材质的柔和阴影色，上方为受光色。
-		vec3 ramp_color = texture(toon_ramp, vec2(0.5, 1.0 - soft_diffuse)).rgb;
-		lit *= mix(vec3(1.0), ramp_color, toon_ramp_strength);
+	if (toon_enabled) {
+		vec3 view_normal = normalize(NORMAL);
+		vec3 view_light = normalize((VIEW_MATRIX * vec4(normalize(toon_light_direction), 0.0)).xyz);
+		float ndl = dot(view_normal, view_light);
+		float wrapped_diffuse = clamp((ndl + toon_wrap) / (1.0 + toon_wrap), 0.0, 1.0);
+		float soft_diffuse = smoothstep(0.0, 1.0, wrapped_diffuse);
+		float toon_level = mix(toon_shadow_level, 1.0, soft_diffuse);
+		lit *= toon_level;
+		if (has_toon_ramp) {
+			// 项目里的 MMD Toon_* 贴图在下方保存了各材质的柔和阴影色，上方为受光色。
+			vec3 ramp_color = texture(toon_ramp, vec2(0.5, 1.0 - soft_diffuse)).rgb;
+			lit *= mix(vec3(1.0), ramp_color, toon_ramp_strength);
+		}
+		vec3 view_dir = normalize(VIEW);
+		float rim = pow(clamp(1.0 - dot(view_normal, view_dir), 0.0, 1.0), toon_rim_power);
+		lit += base * toon_rim_color * rim * toon_rim_strength;
 	}
-	vec3 view_dir = normalize(VIEW);
-	float rim = pow(clamp(1.0 - dot(view_normal, view_dir), 0.0, 1.0), toon_rim_power);
-	lit += base * toon_rim_color * rim * toon_rim_strength;
 	if (use_emission) {
 		lit += emission_color.rgb * emission_energy;
 	}

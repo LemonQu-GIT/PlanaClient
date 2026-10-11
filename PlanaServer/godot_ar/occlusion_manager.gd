@@ -8,6 +8,10 @@ const OCCLUSION_BIAS := 0.05           # 遮挡判定深度容差（米），模
 const OCCLUSION_FEATHER := 0.01        # 遮挡羽化带宽度（米），0 为硬边；>0 边界用 ALPHA 真透明度平滑过渡
 const DEPTH_SMOOTH_RADIUS := 1         # 遮挡深度平滑半径（0=关闭；1=3x3；2=5x5），在 GPU 着色器内做邻域均值，无 CPU 开销
 const MODEL_BRIGHTNESS := 0.9          # 模型亮度系数（<1 变暗，1 为原始亮度）
+# 三渲二总开关（启动默认值）：true = 手工三渲二（包裹漫反射 + MMD toon ramp + 轮廓光）；
+# false = 纯 unshaded 平光（2026-09-26 定档的旧观感）。运行时可经 /control 的
+# set_render_style 命令即时切换（receiver.gd 分发 / send_render_style.py 手动脚本）。
+const TOON_SHADING := false
 # 三渲二主光由着色器直接计算，不依赖 Godot/PBR 灯光；方向为世界空间中的「指向光源」。
 const TOON_LIGHT_DIRECTION := Vector3(-0.45, 0.72, 0.52)
 const TOON_SHADOW_LEVEL := 0.72        # 背光环境亮度，给阴影保留柔和细节
@@ -28,6 +32,7 @@ const DepthDataScript := preload("res://depth_data.gd")
 var depth_texture: ImageTexture
 var occlusion_materials: Array = []
 var materials_patched := false
+var toon_shading := TOON_SHADING   # 当前渲染风格（make_material 取此值，后建材质也跟随）
 
 # 无阴影环境光配置：全局色温染色 + 局部溢色点光源（见 ar_shaders.gd 注释）
 const MAX_ENV_LIGHTS := 8
@@ -103,6 +108,7 @@ func make_material(src: StandardMaterial3D, force_double_sided := false, materia
 	mat.set_shader_parameter("emission_color", src.emission)
 	mat.set_shader_parameter("emission_energy", src.emission_energy_multiplier)
 	mat.set_shader_parameter("brightness", MODEL_BRIGHTNESS)
+	mat.set_shader_parameter("toon_enabled", toon_shading)
 	mat.set_shader_parameter("toon_light_direction", TOON_LIGHT_DIRECTION)
 	mat.set_shader_parameter("toon_shadow_level", TOON_SHADOW_LEVEL)
 	mat.set_shader_parameter("toon_wrap", TOON_WRAP)
@@ -178,6 +184,14 @@ func set_env_lights(lights: Array) -> void:
 # 设置关键光源，覆盖式更新（传空数组即无投影光源）。只存数据供 cast_shadow_controller 读取。
 func set_key_lights(lights: Array) -> void:
 	key_lights = lights.slice(0, MAX_KEY_LIGHTS)
+
+
+# 渲染风格切换（toon=true 三渲二 / false 纯 unshaded）：改写所有已建遮挡材质的
+# toon_enabled，之后经 make_material 新建的材质（布料跟随面/Halo 幽灵副本）取新值。
+func set_toon_shading(enabled: bool) -> void:
+	toon_shading = enabled
+	for m in occlusion_materials:
+		(m as ShaderMaterial).set_shader_parameter("toon_enabled", enabled)
 
 
 func _apply_ambient(mat: ShaderMaterial) -> void:

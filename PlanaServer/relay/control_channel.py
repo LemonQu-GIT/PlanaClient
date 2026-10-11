@@ -121,6 +121,22 @@ def show_dialog_threadsafe(text: str, duration: float = 0.0):
         show_dialog(text, duration), _MAIN_LOOP)
 
 
+async def set_render_style(style: str) -> int:
+    """切换模型渲染风格（send_render_style.py / AI 指令）：style 为
+    "toon"（手工三渲二）或 "unshaded"（纯 unshaded 平光）。
+    Godot 端即时改写全部模型材质的 toon_enabled，无需重启，并回报
+    set_render_style_result。返回送达数量，0 表示 Godot 未接入。"""
+    return await send_command({"type": "set_render_style", "style": str(style)})
+
+
+def set_render_style_threadsafe(style: str):
+    """线程侧入口：把 set_render_style 提交到服务器事件循环。
+    返回 concurrent.futures.Future，不关心结果可以不等待。"""
+    if _MAIN_LOOP is None:
+        raise RuntimeError("control channel not started (server not running)")
+    return asyncio.run_coroutine_threadsafe(set_render_style(style), _MAIN_LOOP)
+
+
 async def hide_dialog() -> int:
     """立即隐藏头顶台词气泡。返回送达数量，0 表示 Godot 未接入。"""
     return await send_command({"type": "hide_dialog"})

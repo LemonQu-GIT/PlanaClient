@@ -870,6 +870,16 @@ func _on_control_command(message: Dictionary) -> void:
 			var snap_img := stream_viewport.get_texture().get_image()
 			var snap_err := snap_img.save_png(snap_path)
 			print("receiver: screenshot -> %s (err=%d)" % [snap_path, snap_err])
+		"set_render_style":
+			# 渲染风格切换（send_render_style.py 手动 / AI 指令）："unshaded" =
+			# 纯 unshaded 平光，其余值一律视为 "toon"（手工三渲二）。即时生效无需重启。
+			var style := str(message.get("style", "toon"))
+			if occlusion != null:
+				occlusion.set_toon_shading(style != "unshaded")
+			control_client.send_message({
+				"type": "set_render_style_result",
+				"style": "unshaded" if style == "unshaded" else "toon",
+			})
 		"control_presence":
 			pass   # 中继广播的 /control 在线数量（ardy 动作服务用来判断 Godot 是否在线），无需处理
 		_:
