@@ -80,7 +80,7 @@ var hand_push_strength := 0.85           # 手指推动强度 0~1，越大顶得
 # - 抓取期间 rest_position_strength 按比例削弱，否则头发类强回位布料拉不动。
 var hand_grabs: Array = []               # [{id, pos}]：捏合中手的锚点
 var grab_enabled := true
-var grab_search_radius := 0.25           # 捏合点吸附布料的最大距离（米），捏合点离布超过此值抓不到
+var grab_search_radius := 0.15           # 捏合点吸附布料的最大距离（米），捏合点离布超过此值抓不到
 var grab_patch_radius := 0.05            # 捏住时带动的邻域半径（米），捏出一小片「捏住」的布面
 var grab_release_frames := 10            # 捏合信号丢失后仍保持抓取的模拟帧数（防抖脱手）
 var grab_rest_strength_scale := 0.3      # 抓取期间 rest_position_strength 的削弱比例
@@ -1359,6 +1359,26 @@ func _release_grab(id: int) -> void:
 func _release_all_grabs() -> void:
 	for id in _grabs.keys():
 		_release_grab(id)
+
+
+## 当前抓取中的手 id 列表。供 hand_client 多布料仲裁：已被本布抓着的手
+## 优先续抓（中途换布会让布片在两块布之间瞬移）。
+func get_active_grab_ids() -> Array:
+	return _grabs.keys()
+
+
+## 捏合点（世界坐标）到本布最近「自由」质点的距离（米），无自由质点返回 INF。
+## 供 hand_client 多布料仲裁：一次捏合只归最近的一块布；已抓中的质点
+## inv_mass=0 不参与，避免「已经捏在手里的布反而抢不到新捏合」。
+func nearest_grab_distance(world_pos: Vector3) -> float:
+	var center := skeleton.to_local(world_pos)
+	var best := INF
+	for i in _n:
+		if _inv_mass[i] > 0.0:
+			var d := _pos[i].distance_to(center)
+			if d < best:
+				best = d
+	return best
 
 
 # Verlet 积分：位置 + 隐式速度，施加重力与空气阻力

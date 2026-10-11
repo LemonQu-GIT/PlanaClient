@@ -3,6 +3,7 @@ extends SceneTree
 ## 跑帧验证正确性（顶点数/UV/钉扎/胶囊碰撞/有限性）并测每帧耗时。
 
 const SKIRT_CLOTH_SCRIPT := preload("res://skirt_cloth.gd")
+const HAND_CLIENT_SCRIPT := preload("res://hand_client.gd")
 
 var _fail := 0
 
@@ -164,11 +165,16 @@ func _run() -> void:
 			break
 	_check(free_i >= 0, "裙子存在自由质点")
 	var g0: Vector3 = skirt.skeleton.to_global(skirt._pos[free_i])
+	_check(skirt.nearest_grab_distance(g0) < 0.001,
+		"nearest_grab_distance 抓前≈0（%.4f m）" % skirt.nearest_grab_distance(g0))
 	skirt.hand_grabs = [{"id": 99, "pos": g0}]
 	for f in 3:
 		skirt.process_cloth(1.0 / 60.0)
 	var n_grabbed: int = (skirt._grabs.get(99, {"verts": PackedInt32Array()}) as Dictionary)["verts"].size()
 	_check(skirt._grabs.has(99) and n_grabbed > 0, "捏合吸附裙摆（抓住 %d 质点）" % n_grabbed)
+	_check(skirt.get_active_grab_ids().has(99), "get_active_grab_ids 报告抓取中的手")
+	_check(skirt.nearest_grab_distance(g0) > 0.01,
+		"nearest_grab_distance 排除已抓质点（%.3f m > 0.01）" % skirt.nearest_grab_distance(g0))
 	var g1: Vector3 = g0 + Vector3(0.2, 0.1, 0.0)
 	skirt.hand_grabs = [{"id": 99, "pos": g1}]
 	skirt.process_cloth(1.0 / 60.0)
@@ -190,6 +196,26 @@ func _run() -> void:
 		if not (is_finite(p.x) and is_finite(p.y) and is_finite(p.z)):
 			bad3 += 1
 	_check(bad3 == 0, "抓取释放后质点位置全部有限")
+
+	# 8c) hand_client 多布料仲裁：一次捏合只归最近的一块布；已抓中的手优先续抓
+	var hc = HAND_CLIENT_SCRIPT.new()
+	var cloth_a := MockCloth.new()
+	var cloth_b := MockCloth.new()
+	cloth_a.nearest = 0.10
+	cloth_b.nearest = 0.05
+	var asg: Dictionary = hc._arbitrate_grabs([cloth_a, cloth_b], [{"id": 1, "pos": Vector3.ZERO}])
+	_check(asg.get(cloth_a, []).size() == 0 and asg.get(cloth_b, []).size() == 1,
+		"仲裁：捏合点归更近的布料（A=%d B=%d）" % [asg.get(cloth_a, []).size(), asg.get(cloth_b, []).size()])
+	cloth_a.held = [1]
+	asg = hc._arbitrate_grabs([cloth_a, cloth_b], [{"id": 1, "pos": Vector3.ZERO}])
+	_check(asg.get(cloth_a, []).size() == 1 and asg.get(cloth_b, []).size() == 0,
+		"仲裁：已抓中的手优先续抓原布料（B 更近也不换）")
+	cloth_a.held = []
+	cloth_a.nearest = 0.01
+	var asg2: Dictionary = hc._arbitrate_grabs([cloth_a, cloth_b],
+		[{"id": 1, "pos": Vector3.ZERO}, {"id": 2, "pos": Vector3.ONE}])
+	_check(asg2.get(cloth_a, []).size() == 2 and asg2.get(cloth_b, []).size() == 0,
+		"仲裁：两手可同时归同一块布（A=%d B=%d）" % [asg2.get(cloth_a, []).size(), asg2.get(cloth_b, []).size()])
 
 	# 8b) 回位目标蒙皮：转头 50° 后 acc hair（头巾）自由质点应跟着头走——
 	#     收敛后贴近「蒙皮 rest 目标」（按质点蒙皮权重 LBS），而不是被弹簧拉回
@@ -456,3 +482,13 @@ func _dist_point_segment(p: Vector3, a: Vector3, b: Vector3) -> float:
 	var ab := b - a
 	var t := clampf((p - a).dot(ab) / maxf(ab.length_squared(), 0.000001), 0.0, 1.0)
 	return p.distance_to(a + ab * t)
+
+
+# 仲裁测试用布料桩：只实现 hand_client._arbitrate_grabs 需要的两个接口
+class MockCloth extends RefCounted:
+	var nearest := INF
+	var held: Array = []
+	func get_active_grab_ids() -> Array:
+		return held
+	func nearest_grab_distance(_world_pos) -> float:
+		return nearest

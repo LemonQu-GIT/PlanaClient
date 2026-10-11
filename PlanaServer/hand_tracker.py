@@ -103,6 +103,12 @@ def build_payload(result, width: int, height: int, timestamp: float) -> dict:
         for idx, landmarks in enumerate(result.hand_landmarks):
             hand = {"landmarks": [
                 [float(lm.x), float(lm.y), float(lm.z)] for lm in landmarks]}
+            # 米制世界关键点（原点在手部几何中心）：图像坐标在手指向相机时会透视
+            # 缩短，捏合判定改用它才能区分「真捏合」和「手竖着朝屏幕的假性接近」
+            if result.hand_world_landmarks and idx < len(result.hand_world_landmarks):
+                hand["world_landmarks"] = [
+                    [float(lm.x), float(lm.y), float(lm.z)]
+                    for lm in result.hand_world_landmarks[idx]]
             if result.handedness and idx < len(result.handedness) and len(result.handedness[idx]) > 0:
                 cat = result.handedness[idx][0]
                 hand["handedness"] = cat.category_name
