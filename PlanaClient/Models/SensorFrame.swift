@@ -7,7 +7,23 @@ struct SensorFrame {
     let trackingState: String
     let jpegData: Data
     let depth: DepthPayload?
+    /// 房间标记（方案 B 的物理锚点）在本会话里的位姿。
+    /// 没检测到过标记时为 nil；检测到后即使暂时离开视野，也继续带着最后一次有效变换。
+    let marker: MarkerInfo?
     var motion: MotionSample?
+}
+
+struct MarkerInfo: Codable {
+    /// ARReferenceImage.name，用于区分房间/更换标记
+    let id: String
+    /// ARKit 世界坐标（列主序，与 CameraInfo.transform 相同）
+    let transform: Matrix4x4
+    /// 此刻标记是否仍在画面里被跟踪
+    let visible: Bool
+    /// 打印出来的物理宽度（米）
+    let physicalWidth: Float
+    /// 距最后一次真正看到标记的秒数
+    let age: TimeInterval
 }
 
 struct CameraInfo: Codable {

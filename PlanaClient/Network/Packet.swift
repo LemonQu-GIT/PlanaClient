@@ -12,6 +12,7 @@ enum PacketBuilder {
             imageEncoding: "jpeg",
             depth: frame.depth.map { DepthMetadata(width: $0.width, height: $0.height, encoding: $0.encoding) },
             depthByteCount: frame.depth?.encoded.count ?? 0,
+            marker: frame.marker,
             motion: frame.motion
         )
 
@@ -39,6 +40,8 @@ struct FrameMetadata: Codable {
     let imageEncoding: String
     let depth: DepthMetadata?
     let depthByteCount: Int
+    /// 房间标记位姿（方案 B）；没检测到过标记时为 nil
+    let marker: MarkerInfo?
     let motion: MotionSample?
 }
 

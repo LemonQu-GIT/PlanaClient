@@ -1,5 +1,6 @@
 import ARKit
 import CoreImage
+import ImageIO
 import UIKit
 
 final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
@@ -8,6 +9,9 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published var trackingStateText = "Starting"
     @Published var hasDepth = false
     @Published var framesPerSecond = 0
+    /// 房间标记（桌面黑白卡片）是否已在本会话里检测到；YOLO 空间记忆依赖它
+    @Published var markerDetected = false
+    @Published var markerStateText = "Marker: searching"
 
     var isStreaming = true
     var onFrame: ((SensorFrame) -> Void)?
@@ -28,17 +32,39 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     private var frameCount = 0
     private var sentFrameCount = 0
 
+    // 房间标记锚点：ARImageAnchor 的 transform 在本会话里持续有效，
+    // 短暂移出视野时保留最后一次位姿（age 递增），供 YOLO 把 ARKit 坐标
+    // 换算到“标记坐标系”。
+    private var markerAnchor: ARImageAnchor?
+    private var markerTransform: simd_float4x4?
+    private var markerLastSeen = 0.0
+
     override init() {
         super.init()
         session.delegate = self
     }
 
     func start() {
+        // 每次连接都会重新 run（resetTracking）：旧会话的标记位姿作废，
+        // 必须重新在画面里看到标记，YOLO 才能继续用房间坐标。
+        markerAnchor = nil
+        markerTransform = nil
+        markerLastSeen = 0
+        updateMarkerUI(detected: false)
+
         let configuration = ARWorldTrackingConfiguration()
         configuration.worldAlignment = .gravity
 
         if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
             configuration.frameSemantics.insert(.sceneDepth)
+        }
+        // 方案 B：桌面标记（ARReferenceImage）定义房间坐标系。
+        // 不依赖 ARWorldMap 的重定位，每次启动只要看一眼标记即可。
+        if let marker = Self.makeMarkerReference() {
+            configuration.detectionImages = [marker]
+            configuration.maximumNumberOfTrackedImages = 1
+        } else {
+            print("ARSessionManager: marker image not found in asset catalog")
         }
 
         session.run(configuration, options: [.resetTracking, .removeExistingAnchors])
@@ -76,10 +102,79 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
             trackingState: trackingStateText,
             jpegData: jpeg,
             depth: depthPayload,
+            marker: currentMarkerInfo(),
             motion: nil
         )
 
         onFrame?(sensorFrame)
+    }
+
+    // MARK: - 房间标记（ARImageAnchor）
+
+    func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
+        for anchor in anchors {
+            guard let imageAnchor = anchor as? ARImageAnchor else { continue }
+            markerAnchor = imageAnchor
+            markerTransform = imageAnchor.transform
+            markerLastSeen = Date().timeIntervalSinceReferenceDate
+            updateMarkerUI(detected: true)
+        }
+    }
+
+    func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
+        for anchor in anchors {
+            guard let imageAnchor = anchor as? ARImageAnchor else { continue }
+            markerAnchor = imageAnchor
+            if imageAnchor.isTracked {
+                markerTransform = imageAnchor.transform
+                markerLastSeen = Date().timeIntervalSinceReferenceDate
+            }
+            updateMarkerUI(detected: imageAnchor.isTracked)
+        }
+    }
+
+    func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
+        for anchor in anchors {
+            guard anchor is ARImageAnchor else { continue }
+            updateMarkerUI(detected: false)
+        }
+    }
+
+    /// 标记在本会话的 ARKit 世界位姿；没检测到过则为 nil。
+    /// 离开视野后仍返回最后一次位姿（AR 世界在本会话内连续），age 用于判断新鲜度。
+    private func currentMarkerInfo() -> MarkerInfo? {
+        guard let anchor = markerAnchor, let transform = markerTransform else {
+            return nil
+        }
+        let age = Date().timeIntervalSinceReferenceDate - markerLastSeen
+        return MarkerInfo(
+            id: anchor.referenceImage.name ?? "plana-room-marker-v1",
+            transform: Matrix4x4(transform),
+            visible: anchor.isTracked,
+            physicalWidth: Float(anchor.referenceImage.physicalWidth),
+            age: max(0, age)
+        )
+    }
+
+    private func updateMarkerUI(detected: Bool) {
+        DispatchQueue.main.async {
+            self.markerDetected = detected
+            self.markerStateText = detected ? "Marker: OK" : "Marker: searching"
+        }
+    }
+
+    /// 从 Assets.xcassets 加载打印用的黑白标记。
+    /// physicalWidth = 0.18m：打印时按 A4 100% 输出，标记外沿正好 180mm
+    ///（PDF 里留了 15mm 页边距，避开普通打印机不可打印区域）。
+    private static func makeMarkerReference() -> ARReferenceImage? {
+        guard let image = UIImage(named: "PlanaRoomMarker"),
+              let cgImage = image.cgImage else {
+            return nil
+        }
+        let reference = ARReferenceImage(
+            cgImage, orientation: .up, physicalWidth: 0.18)
+        reference.name = "plana-room-marker-v1"
+        return reference
     }
 
     private func updateStats(_ frame: ARFrame) {

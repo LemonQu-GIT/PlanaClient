@@ -202,6 +202,20 @@ struct ContentView: View {
                 .disabled(!appState.webSocket.isConnected)
             }
 
+            HStack(spacing: 8) {
+                Image(systemName: appState.arSession.markerDetected
+                      ? "checkmark.seal.fill" : "viewfinder")
+                    .foregroundStyle(appState.arSession.markerDetected
+                                     ? Color.green : Color.orange)
+                Text(appState.arSession.markerStateText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("房间锚点")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+
             streamSettingsSection
 
             aboutSection
