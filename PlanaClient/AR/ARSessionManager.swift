@@ -151,7 +151,7 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
             id: anchor.referenceImage.name ?? "plana-room-marker-v1",
             transform: Matrix4x4(transform),
             visible: anchor.isTracked,
-            physicalWidth: Float(anchor.referenceImage.physicalWidth),
+            physicalWidth: Float(anchor.referenceImage.physicalSize.width),
             age: max(0, age)
         )
     }
