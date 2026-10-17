@@ -51,6 +51,7 @@ import time
 from datetime import datetime
 
 import ai_utils
+from world_memory import WorldMemory
 
 config = ai_utils.config
 
@@ -794,6 +795,8 @@ class InnerWorld:
         self.visual.load()
 
         self.manager = None   # ai_main 注入 MemoryManager，解答好奇问题时写记忆
+        # 世界记忆：房间实体 + 空间坐标（world.json，与 memory.md 分开）
+        self.world = WorldMemory()
         global _WORLD
         _WORLD = self
 
@@ -830,6 +833,7 @@ class InnerWorld:
         with open(os.path.join(base, _CURIOSITY_FILE), "w", encoding="utf-8") as f:
             json.dump(self.curiosity.to_dict(), f, ensure_ascii=False, indent=1)
         self.visual.save()
+        self.world.save()
 
     # ---------- 事件入口（ai_main 在触发时调用，纯内存，随轮末 save 落盘）----
 
@@ -870,6 +874,13 @@ class InnerWorld:
         policies = self.reflections.describe()
         if policies:
             parts.append(policies)
+        room = ""
+        try:
+            room = self.world.describe()
+        except Exception as error:
+            ai_utils.log(f"world: 启动房间块失败（已忽略）: {error}", "WARNING")
+        if room:
+            parts.append(room)
         return "\n\n".join(parts)
 
     def control_context_block(self) -> str:
@@ -902,7 +913,36 @@ class InnerWorld:
             notes.append(f"你已经 {mins} 没和老师说过话了，心里有点想TA。"
                          f"如果画面里老师在场且不忙，可以主动找TA说句话；"
                          f"TA在忙就安静陪着。")
+        try:
+            room_note = self.world.round_note()
+        except Exception as error:
+            ai_utils.log(f"world: 房间备注失败（已忽略）: {error}", "WARNING")
+            room_note = ""
+        if room_note:
+            notes.append(room_note)
         return [n for n in notes if n]
+
+    # ---------- 世界记忆（房间实体/空间坐标，见 world_memory.py）----------
+
+    def world_scan_due(self, now: float | None = None) -> bool:
+        return self.world.scan_due(now)
+
+    def scan_world(self) -> dict:
+        """空闲轮扫描：YOLO 检测 + Gemma 语义 + 实体合并（同步，to_thread 调用）。"""
+        try:
+            return self.world.scan()
+        except Exception as error:
+            ai_utils.log(f"world: 扫描异常（已忽略，不影响对话）: {error}",
+                         "ERROR")
+            return {"ok": False, "reason": "error"}
+
+    def world_chat_block(self) -> str:
+        """对话/大脑动态注入的完整房间块（每轮刷新，避免 system prompt 快照过期）。"""
+        try:
+            return self.world.describe()
+        except Exception as error:
+            ai_utils.log(f"world: 生成房间块失败（已忽略）: {error}", "WARNING")
+            return ""
 
     # ---------- 空闲轮：观察（情景记忆 + 好奇扫描，一次 LLM 调用）----------
 

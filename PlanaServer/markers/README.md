@@ -1,0 +1,78 @@
+# 房间标记 + YOLO 空间记忆
+
+## 1. 打印标记
+
+打印 `plana_room_marker_a4.pdf`：
+
+- A4、缩放 **100% / 实际大小**（不要选“适合页面”）。
+- 打印后量一下页面下方校验尺：应为 **100 mm**；标记黑框外沿应为 **180 mm**。
+- 标记平贴在桌面（或固定在墙上），**TOP 朝上**，贴好后不要再移动。
+  它的中心就是房间坐标原点；移动标记等于换了一套房间坐标。
+- 普通 A4 纸即可；哑光纸比光面纸更容易被 ARKit 稳定识别。
+
+iOS 端 `ARReferenceImage` 的 `physicalWidth` 固定为 **0.18 m**，与 PDF 的
+180 mm 对应；如果打印缩放不是 100%，位置会按比例整体缩放。
+
+## 2. 启动 YOLO 服务
+
+```bat
+conda activate pro
+cd E:\PlanaClient\PlanaServer
+pip install -r requirements-yolo.txt   :: 首次（本机已装 ultralytics 可跳过）
+python yolo_api.py
+```
+
+- 默认加载 `models/yolo/yolo26l.pt`（可把其他权重放这里，改
+  `configs/config.json` 的 `yolo.model`）。
+- 端口/置信度/帧率/模型都在 `configs/config.json` 的 `yolo` 段：
+  `api_port` 默认 `8769`，`api_url` 是给 `server.py` 用的地址。
+- 3D 采样点默认取检测框中心（物体可见表面）；把 `yolo.point_mode` 改成
+  `bottom_center` 则取框底边中心（物体与桌面的接触点，更适合判断“放在哪”）。
+- 它自己订阅 `ws://127.0.0.1:8765/sensor`，所以先启动 `server.py` 或同时启动
+  都可以（会自动重连）。
+- 服务进程与 `server.py` 完全分离：`server.py` 只通过 HTTP 取结果，
+  **不 import ultralytics / torch**。
+
+`server.py` 仍按仓库根目录启动（`config.json` 的 `memory_dir` 是
+`./PlanaServer/memory`）：
+
+```bat
+cd E:\PlanaClient
+python PlanaServer\server.py
+```
+
+健康检查：
+
+```bat
+curl http://127.0.0.1:8769/health
+curl http://127.0.0.1:8769/status
+```
+
+## 3. 手机端
+
+- 连接后看控制面板里的 **Marker: OK / searching**。
+- 把标记放进取景框，看到 `Marker: OK` 后就可以了；之后标记离开画面，
+  本会话内仍沿用最后一次位姿。
+- 重连会重新启动 ARSession，需要重新看一眼标记。
+
+## 4. 记忆文件
+
+`PlanaServer/memory/world.json`：
+
+- 按 `marker.id` 分房间；实体包含 `pos`（米，房间坐标）、`desc`、`support`、
+  `first_seen` / `last_seen`、`changes`。
+- 移除文件 = 清空房间记忆（不影响 `memory.md`）。
+- 标记没被看到时，AI 只会使用上次的位置并附带“可能不准”的警告，不会假装
+  自己记得当前画面里的具体位置。
+
+## 5. 联调脚本
+
+```bat
+cd E:\PlanaClient\PlanaServer
+python _test_world_memory.py     # 纯几何 + 实体合并单测，不需要手机/模型
+python yolo_api.py               # 终端 2
+
+cd E:\PlanaClient
+python PlanaServer\server.py     # 终端 1
+python PlanaServer\_test_yolo_pipeline.py  # 伪造一帧 /phone
+```

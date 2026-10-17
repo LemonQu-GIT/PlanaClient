@@ -474,8 +474,10 @@ async def ai_brain_core() -> None:
 
             # 空闲轮到点的"观察"：情景视觉记忆 + 好奇扫描（合并一次视觉 LLM 调用）。
             # 用户触发轮不做——用户在等回复，观察留到安静时。
+            observed = False
             if (trigger_kind == "idle" and frame is not None
                     and world.observe_due(now_time)):
+                observed = True
                 async with _brain.thinking("OBSERVE 观察画面"):
                     obs = await asyncio.to_thread(world.observe, frame)
                 scene = obs.get("scene")
@@ -485,6 +487,20 @@ async def ai_brain_core() -> None:
                                  + ("（📷存入相册）" if scene.get("img") else ""))
                 for nq in obs.get("new_questions", []):
                     _brain.stage("✓", "CURIOSITY", f"新的好奇：{_short(nq, 60)}")
+
+            # 空闲轮的房间扫描：YOLO 框 + 深度 -> 房间坐标，Gemma 补语义。
+            # 与 OBSERVE 同一轮只跑一个视觉调用（用户不在等，下一轮再补）。
+            if (trigger_kind == "idle" and not observed
+                    and world.world_scan_due(now_time)):
+                async with _brain.thinking("WORLD 更新房间记忆"):
+                    wres = await asyncio.to_thread(world.scan_world)
+                if wres.get("ok"):
+                    for name in wres.get("new", []):
+                        _brain.stage("✓", "WORLD", f"新看到：{name}")
+                    for name in wres.get("moved", []):
+                        _brain.stage("✓", "WORLD", f"移动：{name}")
+                elif wres.get("reason") == "no_marker":
+                    _brain.stage("!", "WORLD", "没看到房间标记")
 
             # ========= 优先级：用户聊天 > 摸头 > 戳一戳 > 计划触发 > 常规 idle =========
             # 全部统一进入 control_reply 大脑决策，不再绕过大脑
@@ -630,6 +646,12 @@ async def ai_brain_core() -> None:
                             chat_user_prompt_text = (
                                 f"现在是:{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}。"
                                 f"大脑指令对话原因：{reason}" + _frame_or_none_text(chat_frame))
+
+                        # 房间记忆动态块（每轮刷新；system prompt 里的
+                        # inner_block 是启动快照，房间变化不能只靠它）
+                        room_block = world.world_chat_block()
+                        if room_block:
+                            chat_user_prompt_text += "\n\n" + room_block
 
                         chat_parts: list[dict] = [
                             {"type": "text", "text": chat_user_prompt_text}]

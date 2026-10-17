@@ -183,6 +183,10 @@ async def _handle_sensor_subscriber(websocket) -> None:
                 if message.strip().lower() == "hand-tracker":
                     SENSOR_KINDS[websocket] = "hand-tracker"
                     log("sensor subscriber identified as hand-tracker (depth stripped)", "INFO")
+                elif message.strip().lower() == "yolo":
+                    # YOLO 服务需要深度做反投影：保持与 Godot 相同的完整载荷
+                    SENSOR_KINDS[websocket] = "yolo"
+                    log("sensor subscriber identified as yolo (depth kept)", "INFO")
                 else:
                     log(f"text: {message}", "WARNING", save=False)
     except ConnectionClosed:

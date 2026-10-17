@@ -52,7 +52,7 @@ DEFAULTS = {
     # GPT-SoVITS api_v2（服务器由用户自行启动，启动命令见仓库根 README.md）
     "tts": {
         "api": "http://127.0.0.1:9880",
-        "ref_audio": r"F:\planatts\参考音频\NP0035_Work_Talk_5.ogg.wav",
+        "ref_audio": r"E:\planatts\参考音频\NP0035_Work_Talk_5.ogg.wav",
         "ref_text": "理解しました。 先生は今、 特にやるべきことがないのですね。 暇なのですね。",
         # text_lang：合成语言，同时决定对话模型的回复语言（日语参考音频能跨语言
         # 合成中文，不需要翻译步骤）
@@ -75,6 +75,45 @@ DEFAULTS = {
                         "friendly and expressive body language"),
         # AI 主循环是否启动随机动作编排（空闲时随机跳跃/走动/跳舞/待机）
         "motion_choreography": True,
+    },
+    # YOLO 检测服务（yolo_api.py 独立进程；server.py 进程不 import ultralytics）
+    "yolo": {
+        "enabled": True,
+        "api_url": "http://127.0.0.1:8769",
+        "api_host": "127.0.0.1",
+        "api_port": 8769,
+        # 模型名或本地路径；优先 models/yolo/<name>，缺失时 ultralytics 自动下载
+        "model": "yolo26l.pt",
+        # "" = 自动（有 CUDA 用 cuda:0，否则 cpu）
+        "device": "",
+        "conf": 0.35,
+        "imgsz": 960,
+        "max_det": 30,
+        # 3D 采样点：center = 框中心（物体可见表面，默认）；
+        # bottom_center = 框底边中心（与桌面/地面的接触点，更适合判断放在哪）
+        "point_mode": "center",
+        # 送 GPU 的最高帧率；传感器 30fps，检测 2fps 足够
+        "max_fps": 2.0,
+        "classes": [],
+        # 标记超过这么久没被真正跟踪到就不再用于房间坐标（秒）
+        "marker_max_age": 21600,
+        "jpeg_quality": 85,
+    },
+    # 世界记忆（房间实体 + 空间坐标 + 移动/变化）
+    "world": {
+        "enabled": True,
+        # 空闲轮最多多久更新一次房间（秒）；YOLO 不在线时自动跳过
+        "scan_sec": 120,
+        # 是否让 Gemma 对编号框写语义（颜色/材质/放在哪）；关闭则只有类别+坐标
+        "semantic_scan": True,
+        "match_radius": 0.55,
+        "move_threshold": 0.30,
+        "min_confidence": 0.35,
+        "max_entities": 80,
+        "max_changes": 80,
+        "entity_retention_days": 60,
+        # 人不算房间物品（在场/离开由 AI 的画面判断，不进世界实体表）
+        "ignore_classes": ["person"],
     },
     # AI 大脑（对话/记忆）与视觉
     "llm": {
