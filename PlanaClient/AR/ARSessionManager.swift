@@ -111,6 +111,11 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
 
     // MARK: - 房间标记（ARImageAnchor）
 
+    // 语义：marker 是“本会话的房间锚点”，不是“此刻在不在画面里”。
+    // 检测到一次后就一直显示 Marker: OK；ARKit 在本会话内继续用最后一次
+    // transform（age 递增），YOLO 也一直拿它换算房间坐标。只有 start()
+    // 重置 ARSession 时才回到 searching，等待下一次检测。
+
     func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
         for anchor in anchors {
             guard let imageAnchor = anchor as? ARImageAnchor else { continue }
@@ -129,14 +134,8 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
                 markerTransform = imageAnchor.transform
                 markerLastSeen = Date().timeIntervalSinceReferenceDate
             }
-            updateMarkerUI(detected: imageAnchor.isTracked)
-        }
-    }
-
-    func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
-        for anchor in anchors {
-            guard anchor is ARImageAnchor else { continue }
-            updateMarkerUI(detected: false)
+            // 掉出画面不把状态改回 searching：本会话已经定位过了，
+            // 缓存的 transform 仍然有效。
         }
     }
 

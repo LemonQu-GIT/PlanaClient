@@ -61,6 +61,8 @@ def test_geo() -> None:
     assert np.allclose(room[0], np.eye(3))
     p_room = yolo_geo.to_room(np.array([1.5, 0.7, -1.5]), room)
     assert np.allclose(p_room, [0.5, 0.2, 0.5], atol=1e-6)
+    assert np.allclose(yolo_geo.from_room(p_room, room),
+                       [1.5, 0.7, -1.5], atol=1e-6)
 
     # 5) 平放标记（Z 轴朝上，Y 轴指向 -Z）：房间仍是世界轴
     flat = np.array([
@@ -135,6 +137,22 @@ def test_world_memory() -> None:
         note = world.round_note()
         assert "换了位置" in note
         assert world.round_note() == ""      # 同一批变化只报一次
+
+        # 视线目标：按名字/类别找实体，room -> ARKit 反算
+        marker = np.eye(4)
+        marker[:3, 3] = [0.0, 0.0, 0.0]
+        world.last_marker_transform = marker.T.reshape(-1).tolist()
+        assert "白色水杯" in world.eyesight_targets()
+        assert world.find_entity("水杯") is not None
+        assert world.find_entity("bottle") is not None
+        assert world.find_entity("不存在的东西") is None
+        target = world.target_arkit("白色水杯")
+        assert target is not None
+        assert np.allclose(target, [0.72, 0.7, 0.0], atol=1e-4)
+        assert world.target_arkit("不存在的东西") is None
+        target_note = world.eyesight_targets_note()
+        assert "可以看向" in target_note and "白色水杯" in target_note
+        assert world.eyesight_targets_note() == ""   # 列表没变不重复报
 
         # 落盘 + 重新加载
         world.save()

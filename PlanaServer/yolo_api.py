@@ -288,9 +288,11 @@ def _process_frame(meta: dict, jpeg: bytes, depth_bytes: bytes) -> None:
         marker_out["id"] = str(marker.get("id", ""))
         marker_out["visible"] = bool(marker.get("visible", False))
         marker_out["age"] = marker.get("age")
-        max_age = float(YCFG.get("marker_max_age", 6 * 3600))
+        # 世界记忆做 room -> ARKit 反算（看向房间里的某个东西）需要完整位姿
+        marker_out["transform"] = marker["transform"]
+        max_age = float(YCFG.get("marker_max_age", 24 * 3600))
         age = float(marker.get("age") or 0.0)
-        if age <= max_age:
+        if max_age <= 0 or age <= max_age:
             try:
                 room = yolo_geo.room_from_marker(
                     marker["transform"]["values"])

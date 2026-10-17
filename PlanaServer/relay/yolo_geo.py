@@ -206,6 +206,12 @@ def to_room(point: np.ndarray, room: tuple[np.ndarray, np.ndarray]) -> np.ndarra
     return r_room.T @ (point - origin)
 
 
+def from_room(point_room, room: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+    """房间坐标 -> ARKit 世界坐标（to_room 的逆）。"""
+    r_room, origin = room
+    return r_room @ np.asarray(point_room, dtype=np.float64) + origin
+
+
 # ------------------------------------------------------------------ 杂项 ----
 
 def box_bottom_center(box: list | tuple) -> tuple[float, float]:

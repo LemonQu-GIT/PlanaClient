@@ -69,7 +69,9 @@ EYESIGHT_MODES = ("gaze", "idle", "up", "down", "left", "right",
 # up/down/left/right=看向用户视角的四个方向；hand/Lhand/Rhand=盯着手看
 # （hand 默认右手，Lhand 左手，Rhand 右手）。手不在画面时 Godot 端每帧自动
 # 回看相机（模式保持不变），手回到画面继续看手，Python 端无需感知手的出没；
-# Godot 端见 receiver 的 set_eyesight。
+# world:<物体名> = 看向世界记忆（world.json）里某个东西记住的位置，
+# 目标名由 WorldMemory.find_entity 解析，坐标由 room -> ARKit 反算后发给 Godot。
+# Godot 端见 receiver 的 set_eyesight / set_eyesight_arkit。
 
 FRAME_MAX_AGE_SEC = 30.0    # 回传帧超过该秒数视为过期（Godot 没在跑），不喂给大脑
 
@@ -306,14 +308,32 @@ async def apply_expression(name: str, value: float = 1.0) -> bool:
 
 
 async def set_eyesight(mode: str) -> bool:
-    """LLM eyesight 行为出口：切换视线模式（EYESIGHT_MODES）。
+    """LLM eyesight 行为出口：切换视线模式（EYESIGHT_MODES / world:<物体名>）。
 
     gaze=注视用户；idle=停止跟踪（Godot 端停写头颈/眼球，视线停在原地，
     动作同步跳过头颈写入防打架）；up/down/left/right=看向用户视角四方向；
-    hand/Lhand/Rhand=盯着手看（手不在画面 Godot 端自动回看相机，模式保持）。
-    返回是否为已知模式。
+    hand/Lhand/Rhand=盯着手看（手不在画面 Godot 端自动回看相机，模式保持）；
+    world:<物体名> = 看向世界记忆里某个东西记住的位置（房间坐标 -> ARKit，
+    Godot 再换算到自己的世界）。找不到目标时返回 False、保持原视线。
     """
-    mode = str(mode)
+    mode = str(mode).strip()
+    if mode.startswith("world:"):
+        target = mode.split(":", 1)[1].strip()
+        inner = inner_world.get_world()
+        world = getattr(inner, "world", None) if inner else None
+        arkit = world.target_arkit(target) if world else None
+        if not arkit:
+            ai_utils.log(f"ai_main: 世界记忆里找不到视线目标 {target}",
+                         "WARNING", save=False)
+            return False
+        await control_channel.send_command({
+            "type": "set_eyesight_arkit",
+            "arkit": arkit,
+            "target": target,
+        })
+        ai_utils.log(f"ai_main: eyesight -> world:{target} {arkit}",
+                     "INFO", save=False)
+        return True
     if mode not in EYESIGHT_MODES:
         ai_utils.log(f"ai_main: 未知视线模式 {mode}", "WARNING", save=False)
         return False

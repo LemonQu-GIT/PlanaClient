@@ -915,11 +915,15 @@ class InnerWorld:
                          f"TA在忙就安静陪着。")
         try:
             room_note = self.world.round_note()
+            target_note = self.world.eyesight_targets_note()
         except Exception as error:
             ai_utils.log(f"world: 房间备注失败（已忽略）: {error}", "WARNING")
             room_note = ""
+            target_note = ""
         if room_note:
             notes.append(room_note)
+        if target_note:
+            notes.append(target_note)
         return [n for n in notes if n]
 
     # ---------- 世界记忆（房间实体/空间坐标，见 world_memory.py）----------

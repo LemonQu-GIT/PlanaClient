@@ -34,7 +34,7 @@ import time
 from datetime import datetime
 
 import ai_utils
-from relay import yolo_client
+from relay import yolo_client, yolo_geo
 from relay.yolo_geo import distance, ema
 
 config = ai_utils.config
@@ -84,8 +84,10 @@ class WorldMemory:
         self.last_reason = ""
         self.last_marker_valid = False
         self.last_marker_id = ""
+        self.last_marker_transform = None
         self._last_note_ts = 0.0
         self._last_status_note_ts = 0.0
+        self._last_eyesight_targets: tuple = ()
         self._yolo_down_logged = 0.0
         with self._lock:
             if room_id:
@@ -205,6 +207,7 @@ class WorldMemory:
         self.last_marker_valid = bool(marker.get("valid"))
         self.last_marker_id = str(marker.get("id") or "")
         if not self.last_marker_valid:
+            self.last_marker_transform = None
             self.last_scan_ok = False
             self.last_reason = "no_marker"
             retry(15)
@@ -216,10 +219,17 @@ class WorldMemory:
         except (TypeError, ValueError):
             frame_age = 999
         if frame_age > 15:
+            self.last_marker_transform = None
             self.last_scan_ok = False
             self.last_reason = "stale"
             retry(30)
             return {"ok": False, "reason": "stale"}
+
+        # 只缓存新鲜帧的 marker 位姿：room -> ARKit 的视线目标依赖它
+        transform = marker.get("transform") if isinstance(
+            marker.get("transform"), dict) else {}
+        values = transform.get("values") if isinstance(transform, dict) else None
+        self.last_marker_transform = values if isinstance(values, list) else None
 
         room_id = self.last_marker_id or "default"
         self.room_id = room_id
@@ -571,6 +581,93 @@ class WorldMemory:
                 best = (other.get("name") or other.get("label")
                         or other.get("cls"), d)
         return best
+
+    # ------------------------------------------------------ 视线目标 ----
+
+    def _lookable_entities(self) -> list[dict]:
+        if not self.room_id:
+            return []
+        room = self.data.get("rooms", {}).get(self.room_id) or {}
+        entities = [e for e in (room.get("entities") or {}).values()
+                    if isinstance(e, dict) and e.get("pos")]
+        entities = [e for e in entities
+                    if int(e.get("seen", 1)) >= 2
+                    or float(e.get("conf", 0)) >= 0.6]
+        return sorted(entities, key=lambda e: e.get("last_seen", 0),
+                      reverse=True)
+
+    def eyesight_targets(self, limit: int = 8) -> list[str]:
+        """房间记忆里可以注视的目标名（给 LLM 选择 world:<名字>）。
+
+        只有本会话已经用标记锚定过房间时才给目标；否则坐标不可信。
+        """
+        if not self.last_marker_valid or not self.last_marker_transform:
+            return []
+        names: list[str] = []
+        for entity in self._lookable_entities():
+            name = (entity.get("name") or entity.get("label")
+                    or entity.get("cls") or entity.get("id"))
+            if not name:
+                continue
+            name = str(name).strip()
+            if name and name not in names:
+                names.append(name)
+        return names[:limit]
+
+    def find_entity(self, target: str) -> dict | None:
+        """按 id/name/label/cls 找实体，支持模糊包含；同名取最近看到的。"""
+        target = str(target or "").strip().strip('"').strip("'")
+        if target.lower().startswith("world:"):
+            target = target.split(":", 1)[1].strip()
+        if not target:
+            return None
+        room = self.data.get("rooms", {}).get(self.room_id or "") or {}
+        entities = [e for e in (room.get("entities") or {}).values()
+                    if isinstance(e, dict) and e.get("pos")]
+        if not entities:
+            return None
+
+        def norm(value) -> str:
+            return str(value or "").strip().casefold()
+
+        key = norm(target)
+        exact = [e for e in entities
+                 if key in (norm(e.get("id")), norm(e.get("name")),
+                            norm(e.get("label")), norm(e.get("cls")))]
+        if not exact:
+            exact = [e for e in entities
+                     if key and (key in norm(e.get("name"))
+                                 or key in norm(e.get("label"))
+                                 or key in norm(e.get("cls")))]
+        if not exact:
+            return None
+        return max(exact, key=lambda e: (float(e.get("last_seen", 0)),
+                                         int(e.get("seen", 0))))
+
+    def target_arkit(self, target: str) -> list[float] | None:
+        """房间目标 -> 当前会话的 ARKit 世界坐标（给 Godot 转头看）。
+
+        需要本会话最近一次 YOLO 扫描缓存下来的 marker 位姿；没有标记/目标
+        时返回 None。room -> ARKit 用的是 from_room（to_room 的逆）。
+        """
+        entity = self.find_entity(target)
+        if not entity or not self.last_marker_transform:
+            return None
+        try:
+            room = yolo_geo.room_from_marker(self.last_marker_transform)
+            point = yolo_geo.from_room(entity["pos"], room)
+        except (ValueError, KeyError, TypeError):
+            return None
+        return [float(point[0]), float(point[1]), float(point[2])]
+
+    def eyesight_targets_note(self) -> str:
+        """目标列表变化时给大脑一条一次性备注（避免每轮重复）。"""
+        targets = self.eyesight_targets()
+        current = tuple(sorted(targets))
+        if not current or current == self._last_eyesight_targets:
+            return ""
+        self._last_eyesight_targets = current
+        return "房间记忆里现在可以看向：" + "、".join(targets) + "。"
 
     def round_note(self) -> str:
         """本轮动态备注：只报“新变化/标记缺失”，避免每轮重复整张地图。"""

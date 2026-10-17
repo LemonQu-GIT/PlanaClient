@@ -51,8 +51,10 @@ var max_pitch_down_deg := 45.0              # 低头最大角度
 # gaze=注视相机（默认）；idle=停止跟踪（process_character 停写头颈/眼球，
 # 视线停在原地，眨眼/表情照常；receiver 会同步让动作跳过头颈写入防打架）；
 # up/down/left/right=看向"用户视角"的四个方向（目标点见 _eyesight_target）；
-# hand/Lhand/Rhand=盯着用户的手（锚点见 _hand_look_target，手不在画面回看相机）
+# hand/Lhand/Rhand=盯着用户的手（锚点见 _hand_look_target，手不在画面回看相机）；
+# world=看向世界记忆里的某个东西（目标点由 receiver 的 set_eyesight_arkit 换算后注入）
 var eyesight_mode := "gaze"
+var eyesight_world_point: Variant = null
 
 # 动作客户端引用（receiver 注入）：呼吸系统读 motion_client.active 判断
 # 动作/npz 播放是否激活（激活时呼吸让位）。
@@ -206,6 +208,12 @@ func process_character(delta: float) -> void:
 			var hand_target = _hand_look_target(eyesight_mode)
 			api.look_at_point(
 				hand_target if hand_target != null else camera.global_position, delta)
+		elif eyesight_mode == "world":
+			# 看世界记忆里的东西：目标点由 receiver 从 ARKit 坐标换算成 Godot 世界点
+			var world_target: Vector3 = camera.global_position
+			if eyesight_world_point is Vector3:
+				world_target = eyesight_world_point
+			api.look_at_point(world_target, delta)
 		else:
 			api.look_at_point(camera.global_position, delta)
 	_process_petting(delta)
@@ -219,10 +227,19 @@ func process_character(delta: float) -> void:
 ## hand/Lhand/Rhand 的看手/回看相机切换在 process_character 每帧完成。
 func set_eyesight(mode: String) -> void:
 	if not mode in ["gaze", "idle", "up", "down", "left", "right",
-			"hand", "Lhand", "Rhand"]:
+			"hand", "Lhand", "Rhand", "world"]:
 		print("character_controller: 未知视线模式 %s，回退 gaze" % mode)
 		mode = "gaze"
 	eyesight_mode = mode
+	if mode != "world":
+		eyesight_world_point = null
+
+
+## 看向世界里的一个点（set_eyesight_arkit 换算后的 Godot 世界坐标）。
+## 与 set_eyesight("world") 的区别：后者只切模式、没有目标时回看相机。
+func set_eyesight_world_point(point: Vector3) -> void:
+	eyesight_world_point = point
+	eyesight_mode = "world"
 
 
 ## 视线模式的目标点（世界坐标）。left/right 以"用户视角"为准（AR 画面左=用户

@@ -821,6 +821,14 @@ func _on_control_command(message: Dictionary) -> void:
 				_npz_look_saved["eyesight"] = str(message.get("mode", "gaze"))
 			else:
 				_handle_set_eyesight(str(message.get("mode", "gaze")))
+		"set_eyesight_arkit":
+			# ai_main.set_eyesight("world:<名字>")：Python 已把 world.json 里的
+			# 房间坐标换成 ARKit 世界坐标；这里再换算到 Godot 世界，交给角色看向该点。
+			if motion_client != null and motion_client.npz_playing():
+				_npz_look_saved["eyesight"] = "world"
+				_npz_look_saved["eyesight_arkit"] = message.get("arkit")
+			else:
+				_handle_set_eyesight_arkit(message)
 		"set_blink":
 			# AI 表情级眨眼开关（ai_main.apply_expression，按 expression_dict 的
 			# blink 字段下发）：闭眼类表情（笑い/> <眼/墨镜等）暂停随机眨眼，
@@ -933,9 +941,13 @@ func _end_npz_visual_gate() -> void:
 		return
 	var look: bool = _npz_look_saved.get("look", true)
 	var eyesight: String = _npz_look_saved.get("eyesight", "gaze")
+	var saved_arkit: Variant = _npz_look_saved.get("eyesight_arkit")
 	_npz_look_saved = {}
 	_handle_set_head_look(look)
-	_handle_set_eyesight(eyesight)
+	if eyesight == "world" and saved_arkit is Array:
+		_handle_set_eyesight_arkit({"arkit": saved_arkit})
+	else:
+		_handle_set_eyesight(eyesight)
 
 
 ## set_head_look 命令的处理体（npz 回放挂起时由 _end_npz_visual_gate 复用）
@@ -959,6 +971,25 @@ func _handle_set_eyesight(mode: String) -> void:
 	character_controller.set_eyesight(mode)
 	if motion_client != null:
 		motion_client.set_head_look(character_controller.eyesight_mode != "idle")
+
+
+## set_eyesight_arkit 命令的处理体：ARKit 世界点 -> Godot 世界点 -> 角色看向它。
+## Python 端用 world.json 的房间坐标 + marker 位姿反算出 ARKit 点；这里用
+## pose_tracker 的 Godot↔ARKit 刚体映射求逆。没有 AR 位姿（编辑器模式）时忽略。
+func _handle_set_eyesight_arkit(message: Dictionary) -> void:
+	if character_controller == null:
+		return
+	var arkit = message.get("arkit")
+	if not (arkit is Array and arkit.size() >= 3):
+		return
+	var map: Variant = pose_tracker.godot_to_arkit_map(virtual_camera)
+	if map == null:
+		return
+	var p_arkit := Vector3(float(arkit[0]), float(arkit[1]), float(arkit[2]))
+	var target: Vector3 = map.affine_inverse() * p_arkit
+	character_controller.set_eyesight_world_point(target)
+	if motion_client != null:
+		motion_client.set_head_look(true)
 
 
 func _update_editor_camera() -> void:
