@@ -34,7 +34,7 @@ import time
 from datetime import datetime
 
 import ai_utils
-from relay import yolo_client, yolo_geo
+from relay import sensor_relay, yolo_client, yolo_geo
 from relay.yolo_geo import distance, ema
 
 config = ai_utils.config
@@ -85,6 +85,7 @@ class WorldMemory:
         self.last_marker_valid = False
         self.last_marker_id = ""
         self.last_marker_transform = None
+        self.last_target_error = ""
         self._last_note_ts = 0.0
         self._last_status_note_ts = 0.0
         self._last_eyesight_targets: tuple = ()
@@ -599,10 +600,10 @@ class WorldMemory:
     def eyesight_targets(self, limit: int = 8) -> list[str]:
         """房间记忆里可以注视的目标名（给 LLM 选择 world:<名字>）。
 
-        只有本会话已经用标记锚定过房间时才给目标；否则坐标不可信。
+        名单只依赖 world.json 的实体，不要求本会话已经扫描过；真正的
+        marker 位姿会在 target_arkit() 里按需补取。这样 server 重启后
+        不需要先等一次 WORLD 扫描才能“看东西”。
         """
-        if not self.last_marker_valid or not self.last_marker_transform:
-            return []
         names: list[str] = []
         for entity in self._lookable_entities():
             name = (entity.get("name") or entity.get("label")
@@ -644,20 +645,139 @@ class WorldMemory:
         return max(exact, key=lambda e: (float(e.get("last_seen", 0)),
                                          int(e.get("seen", 0))))
 
+    def refresh_marker(self) -> bool:
+        """只取最新 marker 位姿，不跑 YOLO/语义（给视线目标做按需刷新）。
+
+        优先读 relay 直接从手机帧里缓存的最新 marker（30fps，最实时，不依赖
+        yolo_api）；没有时再退回 yolo_api 的 snapshot。服务刚重启、还没到
+        第一次 WORLD 扫描时，world.json 里的实体已经在，但内存里还没有本会话
+        的 marker transform；这时看向房间目标需要先补一次。
+        返回是否拿到了新鲜、可用的 marker 位姿。
+        """
+        # 1) 手机帧直连缓存：只要手机还在串流，就不需要 YOLO 扫描
+        try:
+            live = sensor_relay.get_latest_marker()
+        except Exception:
+            live = None
+        if live:
+            transform = live.get("transform") or {}
+            values = transform.get("values") if isinstance(
+                transform, dict) else None
+            if isinstance(values, list):
+                self.last_marker_valid = True
+                self.last_marker_id = (str(live.get("id") or "")
+                                       or self.last_marker_id)
+                self.last_marker_transform = values
+                if self.last_marker_id:
+                    self.room_id = self.last_marker_id
+                return True
+
+        # 2) 退回 yolo_api（手机刚断流/直连缓存过期时可能还有最后一帧）
+        try:
+            snapshot = yolo_client.snapshot(include_image=False)
+        except Exception:
+            return False
+        if not snapshot:
+            return False
+        try:
+            age = time.time() - float(snapshot.get("ts") or 0)
+        except (TypeError, ValueError):
+            age = 999
+        if age > 15:
+            return False
+        marker = snapshot.get("marker") or {}
+        valid = bool(marker.get("valid"))
+        transform = marker.get("transform") if isinstance(
+            marker.get("transform"), dict) else {}
+        values = transform.get("values") if isinstance(transform, dict) else None
+        self.last_marker_valid = valid
+        self.last_marker_id = str(marker.get("id") or "") or self.last_marker_id
+        self.last_marker_transform = (
+            values if valid and isinstance(values, list) else None)
+        if valid and self.last_marker_id:
+            self.room_id = self.last_marker_id
+        return bool(self.last_marker_valid and self.last_marker_transform)
+
+    def _match_current_detection(self, entity: dict,
+                                 snapshot: dict) -> dict | None:
+        """在当前 YOLO 帧里找同类、离记忆位置最近的检测（拿最新位置）。"""
+        cls = entity.get("cls")
+        stored = entity.get("pos")
+        min_conf = float(_cfg("min_confidence"))
+        candidates = [
+            det for det in (snapshot.get("detections") or [])
+            if isinstance(det, dict) and det.get("room")
+            and det.get("cls") == cls
+            and float(det.get("conf", 0) or 0) >= min_conf
+        ]
+        if not candidates:
+            return None
+        if stored:
+            return min(candidates, key=lambda det:
+                       distance(det["room"], stored))
+        return max(candidates, key=lambda det: float(det.get("conf", 0) or 0))
+
     def target_arkit(self, target: str) -> list[float] | None:
         """房间目标 -> 当前会话的 ARKit 世界坐标（给 Godot 转头看）。
 
-        需要本会话最近一次 YOLO 扫描缓存下来的 marker 位姿；没有标记/目标
-        时返回 None。room -> ARKit 用的是 from_room（to_room 的逆）。
+        优先用最新 YOLO 帧里同类、离记忆位置最近的检测，拿它“此刻”的位置
+        （不需要重新跑 WORLD 语义扫描）；当前没检测到就退回 world.json 里
+        记住的位置。两种都需要本会话的 marker 位姿，缺失时按需补取。
         """
         entity = self.find_entity(target)
-        if not entity or not self.last_marker_transform:
+        if not entity:
+            self.last_target_error = "no_entity"
+            return None
+
+        # 1) 当前帧检测：位置最新，且和同一帧的 marker 位姿配套
+        snapshot = None
+        try:
+            if yolo_client.available():
+                snapshot = yolo_client.snapshot(include_image=False)
+        except Exception:
+            snapshot = None
+        if snapshot:
+            try:
+                age = time.time() - float(snapshot.get("ts") or 0)
+            except (TypeError, ValueError):
+                age = 999
+            if age <= 15:
+                marker = snapshot.get("marker") or {}
+                transform = marker.get("transform") if isinstance(
+                    marker.get("transform"), dict) else {}
+                values = transform.get("values") if isinstance(
+                    transform, dict) else None
+                if bool(marker.get("valid")) and isinstance(values, list):
+                    self.last_marker_valid = True
+                    self.last_marker_id = (str(marker.get("id") or "")
+                                           or self.last_marker_id)
+                    self.last_marker_transform = values
+                    if self.last_marker_id:
+                        self.room_id = self.last_marker_id
+                    detection = self._match_current_detection(entity, snapshot)
+                    if detection and detection.get("room"):
+                        try:
+                            room = yolo_geo.room_from_marker(values)
+                            point = yolo_geo.from_room(detection["room"], room)
+                            self.last_target_error = ""
+                            return [float(point[0]), float(point[1]),
+                                    float(point[2])]
+                        except (ValueError, KeyError, TypeError):
+                            pass
+
+        # 2) 当前没看到：用 world.json 记住的位置 + 最新 marker
+        if not self.last_marker_transform:
+            self.refresh_marker()
+        if not self.last_marker_transform:
+            self.last_target_error = "no_marker"
             return None
         try:
             room = yolo_geo.room_from_marker(self.last_marker_transform)
             point = yolo_geo.from_room(entity["pos"], room)
         except (ValueError, KeyError, TypeError):
+            self.last_target_error = "bad_transform"
             return None
+        self.last_target_error = ""
         return [float(point[0]), float(point[1]), float(point[2])]
 
     def eyesight_targets_note(self) -> str:

@@ -984,9 +984,12 @@ func _handle_set_eyesight_arkit(message: Dictionary) -> void:
 		return
 	var map: Variant = pose_tracker.godot_to_arkit_map(virtual_camera)
 	if map == null:
+		print("receiver: set_eyesight_arkit ignored (no ARKit map; editor mode?)")
 		return
 	var p_arkit := Vector3(float(arkit[0]), float(arkit[1]), float(arkit[2]))
 	var target: Vector3 = map.affine_inverse() * p_arkit
+	print("receiver: eyesight world arkit=%s godot=%s cam=%s"
+		% [p_arkit, target, virtual_camera.global_position])
 	character_controller.set_eyesight_world_point(target)
 	if motion_client != null:
 		motion_client.set_head_look(true)

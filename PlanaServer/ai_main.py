@@ -321,10 +321,17 @@ async def set_eyesight(mode: str) -> bool:
         target = mode.split(":", 1)[1].strip()
         inner = inner_world.get_world()
         world = getattr(inner, "world", None) if inner else None
-        arkit = world.target_arkit(target) if world else None
+        arkit = (await asyncio.to_thread(world.target_arkit, target)
+                 if world else None)
         if not arkit:
-            ai_utils.log(f"ai_main: 世界记忆里找不到视线目标 {target}",
-                         "WARNING", save=False)
+            reason = getattr(world, "last_target_error", "") if world else ""
+            detail = {
+                "no_marker": "当前会话没有可用的 marker 位姿（请确认标记在画面里/串流正常）",
+                "no_entity": "world.json 里没有这个实体",
+                "bad_transform": "marker 位姿无法解析",
+            }.get(reason, "")
+            ai_utils.log(f"ai_main: 世界记忆里找不到视线目标 {target}"
+                         + (f"（{detail}）" if detail else ""), "WARNING")
             return False
         await control_channel.send_command({
             "type": "set_eyesight_arkit",
@@ -332,7 +339,7 @@ async def set_eyesight(mode: str) -> bool:
             "target": target,
         })
         ai_utils.log(f"ai_main: eyesight -> world:{target} {arkit}",
-                     "INFO", save=False)
+                     "INFO")
         return True
     if mode not in EYESIGHT_MODES:
         ai_utils.log(f"ai_main: 未知视线模式 {mode}", "WARNING", save=False)

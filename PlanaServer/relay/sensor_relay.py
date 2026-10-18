@@ -1,6 +1,7 @@
 import asyncio
 import json
 import struct
+import threading
 import time
 import zlib
 
@@ -23,6 +24,43 @@ TOUCH_QUEUES = {}
 
 SENSOR_STATS = {"frames": 0, "in_bytes": 0,
                 "out_bytes": 0, "t0": time.monotonic()}
+
+# 最新一帧里的房间标记位姿（手机每帧 metadata.marker 携带）。
+# 世界记忆的“看向某个东西”只需要它 + world.json，不必等 YOLO 扫描：
+#   room 坐标 --(marker 位姿)--> ARKit --(Godot map 求逆)--> 角色世界点
+# 手机重连/ARSession reset 后 marker 会暂时缺席，这里清空，等重新检测。
+_MARKER_LOCK = threading.Lock()
+MARKER_LATEST: dict = {}
+
+
+def _store_marker(metadata: dict) -> None:
+    """从 /phone 帧 metadata 更新最新 marker；没有 marker 就清空（新会话）。"""
+    global MARKER_LATEST
+    marker = metadata.get("marker")
+    with _MARKER_LOCK:
+        if isinstance(marker, dict) and \
+                isinstance(marker.get("transform"), dict) and \
+                marker["transform"].get("values"):
+            MARKER_LATEST = {
+                "id": str(marker.get("id") or ""),
+                "transform": marker["transform"],
+                "visible": bool(marker.get("visible", False)),
+                "age": marker.get("age"),
+                "ts": time.monotonic(),
+            }
+        else:
+            MARKER_LATEST = {}
+
+
+def get_latest_marker(max_age: float = 15.0) -> dict | None:
+    """取最新的 marker 位姿；超过 max_age 秒没有新帧视为不可用。"""
+    with _MARKER_LOCK:
+        if not MARKER_LATEST:
+            return None
+        data = dict(MARKER_LATEST)
+    if time.monotonic() - float(data.get("ts") or 0) > max_age:
+        return None
+    return data
 
 
 async def _sensor_sender(websocket, queue):
@@ -142,6 +180,7 @@ async def _handle_sensor_producer(websocket) -> None:
                 log("invalid metadata length", "WARNING", save=False)
                 continue
             metadata = json.loads(message[metadata_start:metadata_end])
+            _store_marker(metadata)
 
             image_start = metadata_end
             image_end = image_start + metadata["imageByteCount"]

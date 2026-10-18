@@ -59,13 +59,18 @@ curl http://127.0.0.1:8769/status
 
 `PlanaServer/memory/world.json`：
 
-- 按 `marker.id` 分房间；实体包含 `pos`（米，房间坐标）、`desc`、`support`、
-  `first_seen` / `last_seen`、`changes`。
+- 按 `marker.id` 分房间；实体包含 `pos`（米，房间坐标）、`name`/`desc`/`support`
+  这些语义字段，以及 `first_seen` / `last_seen`、`changes`。
+- 语义空间记忆就在这里，不在 `memory.md`；`memory.md` 只存“老师”的长期事实。
+- `PlanaServer/memory/` 被 `.gitignore` 忽略，所以 git 里看不到，但本地文件是
+  真实存在的（可直接打开 world.json 查看/编辑）。
 - 移除文件 = 清空房间记忆（不影响 `memory.md`）。
 - 标记没被看到时，AI 只会使用上次的位置并附带“可能不准”的警告，不会假装
   自己记得当前画面里的具体位置。
 - 大脑可以用 `eyesight` 的 `world:<名字>`（如 `world:水杯`）让她转头看向
   记忆里的物体；名字来自 `world.json` 当前实体，移动后需要重新下发。
+  server 重启后第一次使用会按需向 yolo_api 补取 marker 位姿，不必等下一次
+  房间扫描。
 
 ## 5. 联调脚本
 

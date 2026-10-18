@@ -16,6 +16,8 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from relay import yolo_geo            # noqa: E402
+from relay import sensor_relay        # noqa: E402
+import world_memory as world_memory_module  # noqa: E402
 from world_memory import WorldMemory  # noqa: E402
 
 
@@ -149,10 +151,55 @@ def test_world_memory() -> None:
         target = world.target_arkit("白色水杯")
         assert target is not None
         assert np.allclose(target, [0.72, 0.7, 0.0], atol=1e-4)
+        # 当前帧检测优先：同类、离记忆位置最近的框
+        matched = world._match_current_detection(
+            world.find_entity("白色水杯"),
+            {"detections": [{"cls": "cup", "room": [0.9, 0.7, 0.2],
+                             "conf": 0.9}]})
+        assert matched is not None
+        assert np.allclose(matched["room"], [0.9, 0.7, 0.2])
         assert world.target_arkit("不存在的东西") is None
+        assert world.last_target_error == "no_entity"
         target_note = world.eyesight_targets_note()
         assert "可以看向" in target_note and "白色水杯" in target_note
         assert world.eyesight_targets_note() == ""   # 列表没变不重复报
+
+        # 服务刚重启、还没到第一次 WORLD 扫描：target_arkit 按需刷新 marker
+        # 1) 优先走高帧率的 relay 直连缓存（不依赖 yolo_api）
+        sensor_relay._store_marker({
+            "marker": {
+                "id": "test-room",
+                "visible": True,
+                "age": 0.1,
+                "transform": {"values": marker.T.reshape(-1).tolist()},
+            },
+        })
+        world.last_marker_transform = None
+        refreshed = world.target_arkit("白色水杯")
+        assert refreshed is not None
+        assert np.allclose(refreshed, [0.72, 0.7, 0.0], atol=1e-4)
+        sensor_relay._store_marker({})
+        assert sensor_relay.get_latest_marker() is None
+
+        # 2) relay 没有帧时退回 yolo_api snapshot
+        old_snapshot = world_memory_module.yolo_client.snapshot
+        try:
+            world_memory_module.yolo_client.snapshot = (
+                lambda include_image=True: {
+                    "ts": time.time(),
+                    "marker": {
+                        "valid": True,
+                        "id": "test-room",
+                        "transform": {"values": marker.T.reshape(-1).tolist()},
+                    },
+                })
+            world.last_marker_transform = None
+            refreshed = world.target_arkit("白色水杯")
+            assert refreshed is not None
+            assert np.allclose(refreshed, [0.72, 0.7, 0.0], atol=1e-4)
+            assert world.last_marker_transform is not None
+        finally:
+            world_memory_module.yolo_client.snapshot = old_snapshot
 
         # 落盘 + 重新加载
         world.save()
@@ -170,7 +217,13 @@ def test_world_memory() -> None:
 
 def main() -> None:
     test_geo()
-    test_world_memory()
+    # 单测不访问本机正在运行的 yolo_api，强制走 world.json 记忆位置路径
+    old_available = world_memory_module.yolo_client.available
+    world_memory_module.yolo_client.available = lambda force=False: False
+    try:
+        test_world_memory()
+    finally:
+        world_memory_module.yolo_client.available = old_available
     print("OK: yolo_geo + world_memory tests passed")
 
 
