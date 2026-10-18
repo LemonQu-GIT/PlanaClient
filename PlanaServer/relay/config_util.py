@@ -29,6 +29,7 @@ DEFAULTS = {
     "hand_tracker": {
         "host": "127.0.0.1",
         "port": 8767,
+        "model": "hand_landmarker.task"
     },
     # 音频链路：手机麦克风上行（Qwen3-ASR 转写，独立进程 asr_api.py）与下行播放采样率
     "audio": {

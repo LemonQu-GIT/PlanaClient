@@ -93,9 +93,9 @@ def _load_once() -> None:
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     if ARDY_HOME not in sys.path:
         sys.path.insert(0, ARDY_HOME)
-    from ardy.model import load_model              # noqa: 延迟导入见文件头
-    from ardy.tools import seed_everything         # noqa: 保持与其他入口一致的随机性约定
-    from local_encoder import LocalLLM2VecEncoder
+    from ardy.model import load_model              # type: ignore[import]
+    from ardy.tools import seed_everything         # type: ignore[import]
+    from local_encoder import LocalLLM2VecEncoder  # type: ignore[import]
 
     seed_everything(0)
     encoder = LocalLLM2VecEncoder(device="cuda:0")
@@ -178,7 +178,7 @@ def _frame_payload(motion_id: int, start_idx: int, out: dict) -> dict:
     root = out["root_positions"]    # [T, 3]
     joints = out["posed_joints"]    # [T, 27, 3]
     import torch as _torch
-    from ardy.geometry import matrix_to_quaternion  # 延迟导入（依赖 torch）
+    from ardy.geometry import matrix_to_quaternion  # type: ignore[import]
 
     quats = matrix_to_quaternion(
         _torch.from_numpy(rots)).numpy()  # [T, 27, 4]，wxyz
@@ -279,7 +279,8 @@ async def _service_loop() -> None:
             # 暂停生成省 GPU。丢弃当前会话：恢复后开新 motion_id，
             # Godot 端按 motion_id 变化硬重同步（教程 §6.6 缓冲策略）。
             if motion_tensor is not None:
-                log(f"ardy api: generation paused ({reason})", "INFO", save=False)
+                log(f"ardy api: generation paused ({reason})",
+                    "INFO", save=False)
             motion_tensor = None
             motion_id = None
             next_deadline = None

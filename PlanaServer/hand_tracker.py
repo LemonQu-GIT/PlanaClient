@@ -23,7 +23,8 @@ RELAY_URL = str(_cfg["sensor"]["url"])
 HAND_HOST = str(_cfg["hand_tracker"]["host"])
 HAND_PORT = int(_cfg["hand_tracker"]["port"])
 # MediaPipe HandLandmarker 模型（首次运行前需放到本目录）
-MODEL_PATH = Path(__file__).resolve().parent / "hand_landmarker.task"
+MODEL_PATH = str(Path(__file__).resolve().parent / "models" /
+                 "tensorflow" / _cfg["hand_tracker"]["model"])
 # 丢弃积压帧时，每次探测 socket 是否还有新帧的等待时间（秒）
 DRAIN_TIMEOUT = 0.005
 
@@ -80,7 +81,8 @@ async def broadcast_hands(text: str) -> None:
 
 async def handle_hands_client(websocket):
     HAND_CLIENTS.add(websocket)
-    log(f"godot hand client connected (total={len(HAND_CLIENTS)})", "INFO", save=False)
+    log(
+        f"godot hand client connected (total={len(HAND_CLIENTS)})", "INFO", save=False)
     try:
         async for _ in websocket:
             pass
@@ -88,7 +90,8 @@ async def handle_hands_client(websocket):
         pass
     finally:
         HAND_CLIENTS.discard(websocket)
-        log(f"godot hand client disconnected (total={len(HAND_CLIENTS)})", "INFO", save=False)
+        log(
+            f"godot hand client disconnected (total={len(HAND_CLIENTS)})", "INFO", save=False)
 
 
 async def hand_server() -> None:
@@ -204,7 +207,8 @@ async def run_tracker() -> None:
                         dropped_total = 0
                         last_report = now
         except (ConnectionClosed, OSError) as error:
-            log(f"relay connection lost: {error}; retrying in 2s", "WARNING", save=False)
+            log(f"relay connection lost: {error}; retrying in 2s",
+                "WARNING", save=False)
             await asyncio.sleep(2.0)
 
 
