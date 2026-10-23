@@ -281,7 +281,6 @@ def run_llm_with_tools(messages: list[ChatCompletionMessageParam],
 
         for tool_call in tool_calls:
             func_name = tool_call.function.name
-            log(f"模型正在调用工具: {func_name}")
             try:
                 if not tools_enabled_config.get(func_name, True):
                     func_response = f"[Tool Disabled] 工具 {func_name} 已被禁用，无法调用。"
@@ -290,7 +289,7 @@ def run_llm_with_tools(messages: list[ChatCompletionMessageParam],
                     func_args = json.loads(
                         tool_call.function.arguments)
                     func_response = AVAILABLE_FUNCTIONS[func_name](**func_args)
-                    log(f"工具 {func_name} 执行结果: {func_response}")
+                    log(f"工具 {func_name} 执行结果: {func_response}", "INFO")
             except Exception as e:
                 func_response = json.dumps({"error": str(e)})
                 log(f"工具调用错误: {e}", "ERROR")
@@ -444,9 +443,23 @@ control_sys_prompt = f'''你现在是一个AI伙伴的大脑，你需要根据�
   hand/Lhand/Rhand 适合用户举起手展示东西、做手势时使用。
   world:<物体名> 使用[房间记忆]里显示的名字（如 水杯、键盘、iPad），她会转头看向那个东西被记住的位置；东西移动后需要重新下发，看完切回gaze。找不到该物体时会保持原视线。
   up/down/left/right 适合用户让你看某个方向时使用，你应当在可能时优先使用world:<物体名>而不是up/down/left/right；
+- digital: 把一件事交给你的"数字身体"——电脑里的另一个你，会调用工具真的去做，做完再回来向你汇报。
+  格式为{{"action": "digital", "kind": "observe|code|system", "title": "一句话标题", "prompt": "给执行体的完整任务描述"}}。
+  kind 的含义：
+    observe = 只读：看代码、读文件、查日志、分析仓库、跑只读命令、整理资料。不会改动任何东西。
+    code = 修改：改代码、写文件、跑测试。只在你自己的独立工作副本里做，老师审查后才合并。
+    system = 操作电脑或对外发送（打开软件、改系统设置等），执行前必须老师批准。
+  什么时候用：老师交代的事需要"动手"而不是"聊天"时。比如
+  "看看最近的提交有没有问题" -> observe；"把那个 bug 修了 / 写个脚本" -> code；
+  "帮我打开某个软件" -> system。只是表达情绪、闲聊、回答问题不要用 digital，用 chat。
+  digital 是异步的：派出去后可以先用 chat 回一句"我去看看"，做完会再触发一轮让你汇报结果。
+- mail: 给老师发一封邮件（发到老师的邮箱）。格式为{{"action": "mail", "subject": "主题", "reason": "为什么写这封信"}}。
+  正文由对话模型用你自己的口吻写，你只需要给出主题和原因。
+  适合：老师不在 AR/桌面旁、你想留言、任务汇报、有重要的事想告诉老师。
+  每小时有发送上限，普通闲聊不要用邮件；能当面说的就用 chat。
 如果用户在忙，或是距离上一次做出行为还没过多久，普拉娜应该保持安静，不要打扰用户。
 你可以调用工具（如获取当前时间）来辅助判断。
-注意，行为和调用工具不是同一个东西，你无法通过工具实现chat、schedule，只能通过输出行为JSON来告诉程序。
+注意，行为和调用工具不是同一个东西，你无法通过工具实现chat、schedule、mail、digital，只能通过输出行为JSON来告诉程序。
 你需要根据用户的状态来判断普拉娜的行为，尽量让她的行为看起来像是有生命的，具有一定的情绪和个性。
 你需要返回一个JSON列表，每个元素是一个行为，示例如下：
 [{{"action": "chat", "reason": "用户在休息，可以聊聊天"}}]

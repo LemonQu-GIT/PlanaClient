@@ -140,6 +140,51 @@ DEFAULTS = {
             "run_command": False,
         },
     },
+    # 数字世界身体（digital/）：任务队列 + dsh 子进程 + 独立工作区
+    # 说明见 PlanaServer/DIGITAL_AGENT_DESIGN.md；P0 验证用 digital/run_task.py
+    "digital": {
+        "enabled": True,
+        # dsh CLI：优先用 exe + cli.js 直调（无控制台窗口）；留空则自动探测
+        "dsh_exe": r"D:\Program Files\DeepseekHarness\DeepSeek Harness.exe",
+        "dsh_cli_js": (r"D:\Program Files\DeepseekHarness\resources\app.asar\dsh"
+                       r"\node_modules\@deepseek-ai\dsh-desktop-host\lib\cli.js"),
+        "profile": "headless",
+        "patch": "digital/dsh_profile.yml",
+        # 主仓库与独立工作区（她改代码只在 worktree 里，主仓库不受影响）
+        "repo": r"E:\PlanaClient",
+        "base_branch": "main",
+        "workspace_root": r"C:\Users\lemon\PlanaWork",
+        "max_concurrent": 1,
+        "task_timeout_sec": 900,
+        "idle_timeout_sec": 180,
+        # 今日 harness token 超预算后只接受 observe 任务（0 = 不限制）
+        "daily_token_budget": 400000,
+        # 自发任务（用户已同意允许 observe/code）：每天最多几个
+        "self_initiated": {"enabled": True, "daily_tasks": 2,
+                           "quiet_hours": [1, 7]},
+        "guard": {"max_outbound_per_hour": 6},
+    },
+    # PlanaDesktop 桥（状态快照/命令箱，见 runtime/state.py）
+    "desktop": {"enabled": True, "heartbeat_sec": 30},
+    # 邮箱通道（Plana 的独立数字身份；channels/email.py）
+    "email": {
+        "enabled": True,
+        "plana_email": "",
+        "plana_password": "",
+        "imap_host": "imap.qq.com",
+        "imap_port": 993,
+        "smtp_host": "smtp.qq.com",
+        "smtp_port": 465,
+        # 收件轮询间隔（秒）；imaplib 无 IDLE，30s 对邮件对话足够
+        "poll_sec": 30,
+        # 只接受白名单地址发来的邮件（From 可伪造，任务类邮件还要 task_token）
+        "allowlist": ["lemonqu@outlook.com"],
+        # 任务类邮件口令：主题或正文出现 #plana-<task_token> 才允许创建任务
+        "task_token": "",
+        "display_name": "普拉娜",
+        "max_body_chars": 8000,
+        "max_outbound_per_hour": 6,
+    },
 }
 
 _cache: dict | None = None

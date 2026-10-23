@@ -3,7 +3,7 @@
 用法：
     1. conda pro 环境运行：python generate_motion_offline.py
     2. 模型加载一次后循环询问 prompt：输一行回车即生成，直接回车 / exit 退出
-    3. Godot 侧由 ai_main.play_motion_npz(path) 触发播放（经 /control 下发）
+    3. Godot 侧由 embodiment.actions.play_motion_npz(path) 触发播放（经 /control 下发）
 
 生成栈复用 ardy_api_server.py（同一套模型加载与自回归生成，导入无副作用，
 它的 HTTP 服务只在其 __main__ 里启动），首次运行加载模型约 1 分钟。

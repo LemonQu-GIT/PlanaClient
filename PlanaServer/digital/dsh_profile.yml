@@ -1,0 +1,22 @@
+# 数字身体的 dsh 配置叠加层（相对 headless 官方 profile 打补丁）。
+#
+# 背景：headless profile 默认要 DEEPSEEK_API_KEY，但桌面端已经登录了 DeepSeek
+# 账号，凭证存在 ~/.dsh/.credentials.yaml。把下面三个插件打开、并把默认模型
+# 指向 deepseek-account，headless 子进程就能复用同一份登录，不需要额外 Key。
+# 本机实测通过（dsh 0.2.1-rc.2）；若某天 dsh 改了插件名，这里会明确报错而不是
+# 悄悄用错模型。
+- id: credentials
+  name: "@deepseek-ai/dsh-credentials-local"
+  disabled: false
+- id: authorization
+  name: "@deepseek-ai/dsh-authorization"
+  disabled: false
+- id: deepseek-account
+  name: "@deepseek-ai/dsh-deepseek-account-platform"
+  disabled: false
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: deepseek-account
+    model: deepseek-flash
+    reasoningEffort: high

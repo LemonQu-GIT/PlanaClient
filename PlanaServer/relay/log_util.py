@@ -51,7 +51,7 @@ def register_pre_log_hook(fn) -> None:
         _PRE_LOG_HOOKS.append(fn)
 
 
-def log(content: str, eventType: str, show: bool = True, save: bool = True):
+def log(content: str, eventType: str = "UB", show: bool = True, save: bool = True):
     back_frame = sys._getframe().f_back
     if back_frame is not None:
         back_filename = os.path.basename(back_frame.f_code.co_filename)

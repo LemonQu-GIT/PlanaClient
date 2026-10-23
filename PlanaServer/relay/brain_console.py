@@ -66,6 +66,26 @@ _ANSI_CONSOLE = Console(file=StringIO(), force_terminal=True)
 # （2048 字 > 内容区可容纳的字符数），被截掉的头部反正会被裁掉，显示无差别。
 _PARA_TAIL_CHARS = 2048
 
+# 状态镜像钩子：AgentRuntime 注册后，round_start/stage/status/set_mood 会把
+# 当前进度同步进 state.brain（PlanaDesktop 的"状态总览"）。回调必须轻量。
+_STATE_HOOK = None
+
+
+def set_state_hook(fn) -> None:
+    """注册状态镜像回调 fn(payload: dict)；传 None 取消。"""
+    global _STATE_HOOK
+    _STATE_HOOK = fn
+
+
+def _fire_state(payload: dict) -> None:
+    hook = _STATE_HOOK
+    if hook is None:
+        return
+    try:
+        hook(payload)
+    except Exception:
+        pass
+
 
 def short(text, limit: int = 64) -> str:
     """单行摘要：折叠空白并截断（阶段行用）。"""
@@ -137,6 +157,7 @@ class BrainConsole:
     def __init__(self) -> None:
         self._entries: list[dict] = []   # 当前框内内容（逻辑行）
         self._seq = 0
+        self._round = 0                  # 轮次序号（状态快照镜像用）
         self._status_id = None           # status() 原地更新用的条目 id
         self._notes: dict[str, str] = {}  # 框头备注（key 稳定，按插入序拼接）
         self._mood = ""                  # 框头第 2 行：内心状态（set_mood）
@@ -338,10 +359,14 @@ class BrainConsole:
     def round_start(self, trigger: str) -> None:
         """新一轮开始：清空框内容，只留触发行。"""
         with console_lock:
+            self._round += 1
+            round_no = self._round
             self._entries = [
                 {"kind": "raw", "mark": "", "text": f"触发: {trigger}"}]
             self._status_id = None
             self._kick()
+        _fire_state({"round": round_no, "trigger": str(trigger),
+                     "stage": "开始", "mark": "→", "status": "running"})
 
     def stage(self, mark: str, tag: str, text: str, para: bool = False) -> None:
         """追加一条阶段记录：✓ 完成 / → 准备做 / ! 事件 / ✗ 异常。
@@ -357,6 +382,9 @@ class BrainConsole:
                 self._entries.append({"kind": "line", "mark": mark, "tag": tag,
                                       "text": str(text)})
             self._kick()
+            round_no = self._round
+        _fire_state({"round": round_no, "stage": str(tag), "mark": str(mark),
+                     "detail": str(text)[:240], "status": "running"})
 
     def status(self, mark: str, text: str) -> None:
         """待机/休眠等长期状态行：原地更新不叠加（round_start 后重新开行）。"""
@@ -372,6 +400,10 @@ class BrainConsole:
             else:
                 entry["mark"], entry["text"] = mark, str(text)
             self._kick()
+            round_no = self._round
+        _fire_state({"round": round_no,
+                     "status": "sleep" if mark == "💤" else "idle",
+                     "status_text": str(text)[:160]})
 
     def set_mood(self, text: str) -> None:
         """更新框头第 2 行的内心状态（ai_main 的 world.console_note()）；空串清空。"""
@@ -379,6 +411,7 @@ class BrainConsole:
         with console_lock:
             self._mood = text
             self._kick()
+        _fire_state({"mood": text})
 
     def set_note(self, key: str, text: str) -> None:
         """更新/清除一条框头备注（relay 带宽统计等）；text 为空表示清除。"""

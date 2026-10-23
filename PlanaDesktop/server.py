@@ -1,13 +1,36 @@
-"""Windows desktop shell for Plana Desktop, backed by WebView2 via pywebview."""
+"""Windows desktop shell for Plana Desktop, backed by WebView2 via pywebview.
+
+同时是 PlanaServer 状态快照的只读网关：
+
+    GET  /api/state            PlanaServer/state/state.json（并刷新桌面心跳）
+    GET  /api/journal[?after]  PlanaServer/state/journal.jsonl 的尾部增量
+    GET  /api/memory           PlanaServer/memory/memory.md 解析成条目
+    POST /api/command          往 state/inbox/ 投一个命令文件（聊天/审批/取消）
+
+用文件而不是进程间协议：两个进程不需要共用 Python 环境，PlanaServer 重启
+命令也不会丢。写文件一律原子替换。
+"""
 
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import ctypes
 from ctypes import wintypes
+import json
+import os
+import re
 import threading
+import time
+import urllib.parse
+import uuid
 
 
 ROOT = Path(__file__).resolve().parent
+SERVER_DIR = ROOT.parent / "PlanaServer"
+STATE_DIR = Path(os.environ.get("PLANA_STATE_DIR") or (SERVER_DIR / "state"))
+MEMORY_FILE = SERVER_DIR / "memory" / "memory.md"
+COMMAND_TYPES = {"chat", "approve", "reject", "cancel", "enqueue", "ping",
+                 "super_mode"}
+_MEMORY_RE = re.compile(r"^- \[(\d+)\]\[(\w+)\]\[(\d{4}-\d{2}-\d{2})\] (.+)$")
 _window_procedures = {}
 
 
@@ -137,11 +160,154 @@ def install_window_behavior(window):
 
 
 class DesktopHandler(SimpleHTTPRequestHandler):
+    """静态文件 + 四个 /api 端点（只读状态 / 增量日志 / 记忆 / 命令）。"""
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(ROOT), **kwargs)
 
     def log_message(self, fmt, *args):
         pass
+
+    # ---------------------------------------------------------------- GET ----
+
+    def do_GET(self):
+        route = urllib.parse.urlsplit(self.path)
+        if route.path == "/api/state":
+            return self._handle_state()
+        if route.path == "/api/journal":
+            return self._handle_journal(route.query)
+        if route.path == "/api/memory":
+            return self._handle_memory()
+        if route.path == "/api/health":
+            return self._send_json({"ok": True, "state_dir": str(STATE_DIR)})
+        return super().do_GET()
+
+    def _handle_state(self):
+        # 每次拉状态都刷新心跳文件：PlanaServer 的 presence 由此判断"桌面在不在"
+        self._touch_desktop()
+        payload = self._read_json(STATE_DIR / "state.json", fallback=self._empty_state())
+        return self._send_json(payload)
+
+    def _handle_journal(self, query: str):
+        params = urllib.parse.parse_qs(query)
+        after = (params.get("after") or [""])[0]
+        try:
+            limit = max(1, min(500, int((params.get("limit") or ["80"])[0])))
+        except ValueError:
+            limit = 80
+        entries = self._read_journal()
+        if after:
+            index = next((i for i, item in enumerate(entries)
+                          if item.get("id") == after), None)
+            if index is not None:
+                entries = entries[index + 1:]
+        return self._send_json({"items": entries[-limit:]})
+
+    def _handle_memory(self):
+        items = []
+        text = self._read_text(MEMORY_FILE)
+        for line in text.splitlines():
+            match = _MEMORY_RE.match(line.strip())
+            if match:
+                items.append({"importance": int(match.group(1)),
+                              "type": match.group(2),
+                              "created": match.group(3),
+                              "content": match.group(4).strip()})
+        return self._send_json({"items": items, "path": str(MEMORY_FILE)})
+
+    # ---------------------------------------------------------------- POST ----
+
+    def do_POST(self):
+        route = urllib.parse.urlsplit(self.path)
+        if route.path != "/api/command":
+            return self._send_json({"ok": False, "error": "not found"}, 404)
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        if length <= 0 or length > 64 * 1024:
+            return self._send_json({"ok": False, "error": "bad body"}, 400)
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return self._send_json({"ok": False, "error": "bad json"}, 400)
+        kind = str(payload.get("type", ""))
+        if kind not in COMMAND_TYPES:
+            return self._send_json({"ok": False, "error": "unknown type"}, 400)
+        command_id = f"cmd-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}"
+        inbox = STATE_DIR / "inbox"
+        try:
+            inbox.mkdir(parents=True, exist_ok=True)
+            temp = inbox / f".{command_id}.tmp"
+            temp.write_text(json.dumps(payload, ensure_ascii=False),
+                            encoding="utf-8")
+            os.replace(temp, inbox / f"{command_id}.json")
+        except OSError as error:
+            return self._send_json({"ok": False, "error": str(error)}, 500)
+        if kind == "ping":
+            self._touch_desktop()
+        return self._send_json({"ok": True, "id": command_id})
+
+    # -------------------------------------------------------------- 内部 ----
+
+    @staticmethod
+    def _empty_state() -> dict:
+        return {"presence": {}, "brain": {}, "digital": {}, "workspace": {},
+                "inbox": {}, "services": {}, "approvals": [], "chat": [],
+                "settings": {"super_mode": False},
+                "tasks": [], "tokens": {"ollama": {}, "harness": {}}, "ts": 0}
+
+    @staticmethod
+    def _read_json(path: Path, fallback: dict) -> dict:
+        try:
+            data = json.loads(DesktopHandler._read_text(path) or "")
+            return data if isinstance(data, dict) else fallback
+        except ValueError:
+            return fallback
+
+    @staticmethod
+    def _read_text(path: Path) -> str:
+        """读文本；Windows 上偶发共享冲突（写入方正在 os.replace）就重试。"""
+        for _ in range(5):
+            try:
+                return path.read_text("utf-8")
+            except FileNotFoundError:
+                return ""
+            except OSError:
+                time.sleep(0.02)
+        return ""
+
+    @staticmethod
+    def _read_journal() -> list:
+        lines = DesktopHandler._read_text(
+            STATE_DIR / "journal.jsonl").splitlines()
+        entries = []
+        for line in lines[-600:]:
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                entries.append(item)
+        return entries
+
+    @staticmethod
+    def _touch_desktop() -> None:
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            (STATE_DIR / "desktop.json").write_text(
+                json.dumps({"ts": time.time()}), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _send_json(self, payload, status: int = 200):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 class WindowApi:

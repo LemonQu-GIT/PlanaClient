@@ -12,6 +12,8 @@ dict 读写走锁（量级极小，无争用）。
 import threading
 import unicodedata
 
+from relay import tokens
+
 _stats = {"prompt": 0, "completion": 0, "requests": 0}
 _lock = threading.Lock()
 
@@ -59,6 +61,8 @@ def record_llm_usage(prompt: int, completion: int) -> None:
         _stats["prompt"] += max(0, int(prompt))
         _stats["completion"] += max(0, int(completion))
         _stats["requests"] += 1
+    # 同步进两类 token 账本的 ollama 栏（state/tokens.json，桌面端展示）
+    tokens.add("ollama", prompt=prompt, completion=completion, requests=1)
 
 
 def record_response_usage(response, prompt_est: int = 0,

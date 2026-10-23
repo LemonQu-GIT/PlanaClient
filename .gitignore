@@ -11,6 +11,7 @@ PlanaServer/models/
 PlanaServer/old_model/
 PlanaServer/motions/
 PlanaServer/godot_ar/_*
+PlanaServer/_test*
 !PlanaServer/godot_ar/_test_cloth_harness.gd
 !PlanaServer/godot_ar/_test_cloth_harness.gd.uid
 !PlanaServer/godot_ar/_bench_cloth_ab.gd
@@ -29,3 +30,5 @@ __pycache__/
 PlanaServer/memory/
 PlanaServer/latest.log
 PlanaServer/configs/config.json
+
+PlanaServer/state/

@@ -1,0 +1,225 @@
+"""状态快照（state/state.json）+ 命令箱（state/inbox/）。
+
+两条链路都刻意用"文件"而不是进程间协议：
+
+  PlanaServer  --写-->  state/state.json  --读-->  PlanaDesktop (GET /api/state)
+  PlanaServer  <--读--  state/inbox/*.json <--写--  PlanaDesktop (POST /api/command)
+
+好处：零新依赖、不要求两个进程共用 Python 环境、PlanaServer 重启后命令还在、
+桌面端没开也不影响数字身体干活。写文件一律"临时文件 + os.replace"原子替换，
+读的一方永远看不到半个 JSON。
+
+状态里的 sections（presence/brain/digital/workspace/inbox/services）由各自的
+生产者 update()；tasks 与 tokens 是快照时现取的（task_provider / tokens 模块），
+避免数字身体和 UI 层互相 import。
+"""
+import copy
+import json
+import os
+import threading
+import time
+from pathlib import Path
+
+from relay import tokens as token_ledger
+
+STATE_DIR = Path(__file__).resolve().parent.parent / "state"
+
+CHAT_MAX = 60            # 桌面聊天窗口保留的消息条数
+FLUSH_MIN_INTERVAL = 0.4  # 两次落盘的最小间隔（秒），避免高频更新打盘
+
+
+class CommandInbox:
+    """桌面端 -> PlanaServer 的命令队列（目录里一个命令一个 JSON 文件）。"""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.processed = self.path.parent / "processed"
+
+    def poll(self) -> list[dict]:
+        """取走全部待处理命令（按文件名排序 = 投递顺序），处理过的挪进 processed/。
+
+        读失败（正在写入/坏文件）就跳过，下一轮再试；不会丢别的命令。
+        """
+        commands = []
+        try:
+            files = sorted(self.path.glob("*.json"))
+        except OSError:
+            return commands
+        for file in files:
+            try:
+                payload = json.loads(file.read_text("utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(payload, dict):
+                payload = {"type": "unknown", "raw": payload}
+            payload.setdefault("_file", file.name)
+            commands.append(payload)
+            self._archive(file)
+        return commands
+
+    def _archive(self, file: Path) -> None:
+        try:
+            self.processed.mkdir(parents=True, exist_ok=True)
+            os.replace(file, self.processed / file.name)
+        except OSError:
+            try:
+                file.unlink()
+            except OSError:
+                pass
+
+
+class StateHub:
+    """进程内唯一的状态中心（写盘节流；快照随时可取）。"""
+
+    def __init__(self, state_dir: Path = STATE_DIR):
+        self.dir = Path(state_dir)
+        self.path = self.dir / "state.json"
+        self.commands = CommandInbox(self.dir / "inbox")
+        self._lock = threading.Lock()
+        self._last_flush = 0.0
+        self._dirty = False
+        self.data: dict = {
+            "presence": {},
+            "brain": {},
+            "digital": {},
+            "workspace": {},
+            "inbox": {},
+            "services": {},
+            "approvals": [],
+            "chat": [],
+        }
+        self.task_provider = None   # () -> list[dict]，由 DigitalRuntime 注入
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self._chat_path = self.dir / "chat.jsonl"
+        self._load_chat()
+
+    # ---- 聊天记录持久化 ----
+    #
+    # state.chat 以前只在内存里：PlanaServer 一重启，桌面端聊天页就空了
+    # （上下文还在 chat_context.json，但界面没东西显示）。现在每条消息追加到
+    # state/chat.jsonl，启动时读回最近 CHAT_MAX 条；文件过大时启动顺手裁剪。
+
+    def _load_chat(self) -> None:
+        try:
+            lines = self._chat_path.read_text("utf-8").splitlines()
+        except OSError:
+            return
+        messages = []
+        for line in lines[-(CHAT_MAX * 2):]:
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(item, dict) and item.get("text"):
+                messages.append(item)
+        # 文件太长就顺手裁掉旧的一半（只在启动时做，避免运行时写放大）
+        if len(lines) > CHAT_MAX * 2:
+            try:
+                tmp = self._chat_path.with_suffix(".jsonl.tmp")
+                tmp.write_text("\n".join(
+                    json.dumps(item, ensure_ascii=False)
+                    for item in messages[-CHAT_MAX:]) + "\n", encoding="utf-8")
+                os.replace(tmp, self._chat_path)
+            except OSError:
+                pass
+        self.data["chat"] = messages[-CHAT_MAX:]
+
+    # ---- 写入侧 ----
+
+    def update(self, section: str, **fields) -> None:
+        """合并一个 section 的字段（brain/digital/... 都是扁平 dict）。"""
+        with self._lock:
+            target = self.data.setdefault(section, {})
+            if not isinstance(target, dict):
+                target = {}
+                self.data[section] = target
+            target.update(fields)
+            self.data[section]["updated"] = time.time()
+            self._dirty = True
+
+    def set_approvals(self, items: list[dict]) -> None:
+        with self._lock:
+            self.data["approvals"] = list(items)
+            self._dirty = True
+
+    def push_chat(self, role: str, text: str, source: str = "") -> None:
+        """桌面聊天窗口的一条消息（role: user/assistant），并落盘。"""
+        text = str(text or "").strip()
+        if not text:
+            return
+        entry = {"role": str(role), "text": text,
+                 "source": str(source), "ts": time.time()}
+        with self._lock:
+            chat = self.data.setdefault("chat", [])
+            chat.append(entry)
+            if len(chat) > CHAT_MAX:
+                del chat[:len(chat) - CHAT_MAX]
+            self._dirty = True
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            with open(self._chat_path, "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    # ---- 读取侧 ----
+
+    def snapshot(self) -> dict:
+        """完整快照：各 section + 任务列表 + token 账本 + 时间戳。"""
+        with self._lock:
+            data = copy.deepcopy(self.data)
+            provider = self.task_provider
+        data["tasks"] = []
+        if provider is not None:
+            try:
+                data["tasks"] = provider() or []
+            except Exception:
+                data["tasks"] = []
+        data["tokens"] = token_ledger.snapshot()
+        data["ts"] = time.time()
+        return data
+
+    # ---- 落盘 ----
+
+    def flush(self, force: bool = False) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if not self._dirty and not force:
+                return
+            if not force and now - self._last_flush < FLUSH_MIN_INTERVAL:
+                return
+            self._last_flush = now
+            self._dirty = False
+            payload = copy.deepcopy(self.data)
+            payload["tasks"] = []
+            provider = self.task_provider
+            if provider is not None:
+                try:
+                    payload["tasks"] = provider() or []
+                except Exception:
+                    payload["tasks"] = []
+            payload["tokens"] = token_ledger.snapshot()
+            payload["ts"] = time.time()
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1),
+                           encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    async def serve(self, interval: float = 0.5) -> None:
+        """后台循环：定期把脏状态刷到磁盘（由 AgentRuntime 拉起）。"""
+        import asyncio
+        while True:
+            await asyncio.sleep(interval)
+            self.flush()
+
+    def mark_desktop_seen(self) -> None:
+        """桌面端心跳文件（Desktop 每次请求 /api/state 时刷新）。"""
+        try:
+            (self.dir / "desktop.json").write_text(
+                json.dumps({"ts": time.time()}), encoding="utf-8")
+        except OSError:
+            pass

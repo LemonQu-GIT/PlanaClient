@@ -23,8 +23,8 @@ RELAY_URL = str(_cfg["sensor"]["url"])
 HAND_HOST = str(_cfg["hand_tracker"]["host"])
 HAND_PORT = int(_cfg["hand_tracker"]["port"])
 # MediaPipe HandLandmarker 模型（首次运行前需放到本目录）
-MODEL_PATH = str(Path(__file__).resolve().parent / "models" /
-                 "tensorflow" / _cfg["hand_tracker"]["model"])
+MODEL_PATH = (Path(__file__).resolve().parent / "models" /
+              "tensorflow" / _cfg["hand_tracker"]["model"])
 # 丢弃积压帧时，每次探测 socket 是否还有新帧的等待时间（秒）
 DRAIN_TIMEOUT = 0.005
 

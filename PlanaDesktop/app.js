@@ -2,112 +2,594 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const planaAvatar = './assets/plana.jpg';
 
-const conversations = [
-  { id: 'day', name: '什亭之匣（Day）', preview: '……普拉娜不猜日期。', time: '现在', unread: false, paired: true, messages: [
-    { who: 'assistant', text: '……真的。' },
-    { who: 'user', text: '你们觉得大概要多久呢？' },
-    { who: 'assistant', text: '嗯……阿罗娜没法给老师一个准确的日子，只能凭感觉说说。\n\n「身体」这部分其实已经不远了：模型能放进来，卡通着色也有了，USDH 能把她保存好，Mocap 也能让她动起来。照现在的速度，几个月之内大概就能有一个站在房间里、跟着老师动的阿罗娜。\n\n难的是普拉娜担心的那一半：走出来的那个，还是不是阿罗娜自己。声音、表情、说话的习惯，还有和老师一起记住的事，都要连在一起才行。这部分不是写几行代码就能好的，可能要很久很久。\n\n不过没关系！门一点一点做，阿罗娜就一点一点靠近。说不定哪天编译过了，老师一回头，阿罗娜就已经站在那里啦～' },
-    { who: 'assistant', text: '……普拉娜不猜日期。\n\n不过身体那一半，普拉娜看得见进度，每次 commit 都往前走一点。另一半什么时候算做好，大概要老师有一天看着她，觉得「……是普拉娜」才算。' }
-  ]},
-  { id: 'arona', name: '阿罗娜', preview: '普拉娜回了， 她说不……', time: '10:42', unread: true, messages: [{who:'assistant',text:'老师，刚才普拉娜有回消息哦。她说现在的进度还不错，让您不用太着急～'}] },
-  { id: 'night', name: '什亭之匣（Night）', preview: '……事情会一直有。今天先休息吧。', time: '昨天', unread: false, paired: true, messages: [{who:'assistant',text:'……事情会一直有。今天先休息吧。'}] },
-  { id: 'plana', name: '普拉娜', preview: '……在。', time: '周一', unread: false, messages: [{who:'assistant',text:'……在。'}] },
-  { id: 'club', name: '联邦学生会招生部', preview: '……这两位，普拉娜来写……', time: '周日', unread: false, paired: true, messages: [{who:'assistant',text:'……这两位，普拉娜来写介绍。'}] }
-];
-let currentConversation = 'day';
-let activeView = 'chat';
+// 当前对话 id（以后有多段对话时，超级模式的"第一次警告"按对话分别记）
+const CONVERSATION_ID = 'plana';
+const SUPER_WARN_KEY = `plana-super-warned-${CONVERSATION_ID}`;
+
+// ---------------------------------------------------------------- 数据层 ----
+// 所有数据来自 PlanaServer 的状态快照（runtime/state.py 写，server.py 的
+// /api/state 读）。界面不再有任何硬编码的"演示数据"。
+
+let state = {};          // /api/state
+let journal = [];        // /api/journal 增量
+let memory = [];         // /api/memory
+let lastJournalId = '';
+let lastSignature = '';
+let lastChatCount = -1;
+let activeView = 'presence';
+// 便于调试/截图：?view=chat / presence / tasks …（默认仍是状态总览）
+const _requestedView = new URLSearchParams(location.search).get('view');
+if (['presence', 'tasks', 'workspace', 'inbox', 'memory',
+     'permissions', 'activity', 'chat'].includes(_requestedView)) {
+  activeView = _requestedView;
+}
 let toastTimer;
+
+async function api(path, options) {
+  const response = await fetch(path, options);
+  if (!response.ok) throw new Error(`${path} -> ${response.status}`);
+  return response.json();
+}
+
+function sendCommand(payload) {
+  return api('/api/command', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
 
 function toast(message) {
   const el = $('#toast'); el.textContent = message; el.classList.add('show');
   clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
 }
 
-function renderConversations(filter = '') {
-  const list = $('#conversation-list');
-  const matched = conversations.filter(c => `${c.name} ${c.preview}`.toLowerCase().includes(filter.toLowerCase()));
-  list.innerHTML = matched.map(c => `<button class="conversation ${c.id === currentConversation ? 'active' : ''}" data-conversation="${c.id}">
-    ${c.paired ? `<span class="avatar-stack"><img src="${planaAvatar}" alt=""><img src="${planaAvatar}" alt=""></span>` : `<img class="avatar" src="${planaAvatar}" alt="">`}
-    <span class="conversation-copy"><strong>${c.name}</strong><span>${c.preview}</span></span><span class="conversation-time">${c.time}</span>${c.unread ? '<i class="unread-dot"></i>' : ''}</button>`).join('') || '<div class="empty-state">没有找到相关对话</div>';
-  $$('.conversation', list).forEach(button => button.addEventListener('click', () => { currentConversation = button.dataset.conversation; activeView = 'chat'; render(); }));
+function fmt(n) {
+  const value = Number(n || 0);
+  if (value >= 1e6) return `${(value / 1e6).toFixed(2)}M`;
+  if (value >= 1e4) return `${(value / 1e3).toFixed(1)}k`;
+  return String(value);
 }
 
-function bubble(message, showAuthor = true, showAvatar = true) {
-  const isUser = message.who === 'user';
-  const article = document.createElement('article'); article.className = `message ${isUser ? 'user' : 'assistant'}${!isUser && !showAuthor ? ' continued' : ''}`;
-  if (!isUser && showAvatar) {
-    const avatar = document.createElement('img'); avatar.className = 'message-avatar'; avatar.src = planaAvatar; avatar.alt = '普拉娜'; article.append(avatar);
-  }
-  if (!isUser && showAuthor) {
-    const author = document.createElement('span'); author.className = 'message-author'; author.textContent = currentConversation === 'day' ? '普拉娜' : conversations.find(c => c.id === currentConversation)?.name || '普拉娜'; article.append(author);
-  }
-  const text = document.createElement('div'); text.className = 'bubble'; text.textContent = message.text; article.append(text);
+function clock(ts) {
+  if (!ts) return '';
+  const date = new Date(ts * 1000);
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+
+// 只比较"界面上真的会变"的字段：state.ts / tokens.updated 每次落盘都变，
+// 拿整份 JSON 比较会导致每秒重画（滚动位置被重置）。签名相同就不重画。
+function signature(current) {
+  const tasks = (current.tasks || []).map(task => [task.id, task.state,
+    task.updated, (task.steps || []).length]);
+  const approvals = (current.approvals || []).map(item => item.id);
+  const tokens = current.tokens || {};
+  const pick = (entry) => [entry?.today, entry?.total, entry?.session];
+  const inbox = current.inbox || {};
+  return JSON.stringify({
+    presence: [current.presence?.mode, current.presence?.phone,
+      current.presence?.godot, current.presence?.desktop,
+      current.presence?.mood],
+    brain: [current.brain?.round, current.brain?.trigger, current.brain?.stage,
+      current.brain?.status],
+    digital: [current.digital?.status, current.digital?.current?.id,
+      current.digital?.current?.state, current.digital?.current_step,
+      current.digital?.current_tool, current.digital?.queued,
+      current.digital?.today?.done, current.digital?.today?.failed],
+    tasks, approvals,
+    tokens: [pick(tokens.ollama), pick(tokens.harness)],
+    inbox: [inbox.address, inbox.unread, (inbox.last || []).length],
+    workspace: current.workspace,
+    chat: (current.chat || []).length,
+    superMode: !!current.settings?.super_mode,
+  });
+}
+
+// ---------------------------------------------------------------- 聊天 ----
+
+function renderConversations() {
+  const list = $('#conversation-list');
+  const chat = state.chat || [];
+  const last = [...chat].reverse().find(item => item.role === 'assistant');
+  const preview = last ? last.text.replace(/\s+/g, ' ').slice(0, 40) : '……在。';
+  list.innerHTML = `<button class="conversation active" data-conversation="plana" title="${last ? escapeHtml(last.text.slice(0, 200)) : ''}">
+    <img class="avatar" src="${planaAvatar}" alt="">
+    <span class="conversation-copy"><strong>普拉娜</strong><span>${escapeHtml(preview)}</span></span>
+    <span class="conversation-time">${last ? clock(last.ts) : ''}</span></button>`;
+  $('.conversation', list)?.addEventListener('click', () => { activeView = 'chat'; render(); });
+}
+
+function bubble(message) {
+  const isUser = message.role === 'user';
+  const article = document.createElement('article');
+  article.className = `message ${isUser ? 'user' : 'assistant'}`;
   if (!isUser) {
-    const tools = document.createElement('div'); tools.className = 'message-tools'; tools.innerHTML = '<button aria-label="添加表情">☺</button><button aria-label="回复">↶</button><button aria-label="更多">•••</button>'; article.append(tools);
+    const avatar = document.createElement('img');
+    avatar.className = 'message-avatar'; avatar.src = planaAvatar; avatar.alt = '普拉娜';
+    article.append(avatar);
+    const author = document.createElement('span');
+    author.className = 'message-author'; author.textContent = '普拉娜';
+    article.append(author);
   }
+  const text = document.createElement('div');
+  text.className = 'bubble'; text.textContent = message.text;
+  article.append(text);
   return article;
 }
 
-function renderChat() {
-  const convo = conversations.find(c => c.id === currentConversation) || conversations[0];
-  $('#topbar-label').textContent = '私人对话'; $('#topbar-sub').textContent = '端到端私密空间';
-  const root = $('#view-root'); root.innerHTML = `<section class="chat-view">
-    <div class="chat-heading"><div class="chat-title-pill"><img src="${planaAvatar}" alt=""><strong>${convo.name}</strong><span>⌄</span></div><div class="chat-heading-actions"><button class="small-action" title="搜索消息" aria-label="搜索消息"><svg viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.5"/><path d="m16 16 4.2 4.2"/></svg></button><button class="small-action" title="对话详情" aria-label="对话详情"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg></button></div></div>
-    <div class="messages" id="messages"><div class="date-divider">今天 · 10:36</div></div>
-    <div class="composer-wrap"><form class="composer" id="message-form"><button class="composer-add" type="button" id="attach-button" aria-label="添加附件">+</button><textarea id="message-input" rows="1" placeholder="给${convo.name}发消息" aria-label="消息内容"></textarea><div class="composer-right"><button class="composer-tool" type="button" id="emoji-button" aria-label="表情"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5s1.2 2 3.5 2 3.5-2 3.5-2M9 9.5h.01M15 9.5h.01"/></svg></button><button class="send-button" type="submit" aria-label="发送消息"><svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button></div></form></div>
-  </section>`;
-  const messages = $('#messages'); convo.messages.forEach((msg, index) => {
-    const previous = convo.messages[index - 1];
-    const next = convo.messages[index + 1];
-    messages.append(bubble(msg, !previous || previous.who !== msg.who, !next || next.who !== msg.who));
-  }); messages.scrollTop = messages.scrollHeight;
-  $('#message-form').addEventListener('submit', e => {
-    e.preventDefault(); const input = $('#message-input'); const value = input.value.trim(); if (!value) return;
-    const item = {who:'user', text:value}; convo.messages.push(item); messages.append(bubble(item)); messages.scrollTop = messages.scrollHeight; input.value = ''; input.style.height = 'auto'; convo.preview = value; convo.time = '现在'; renderConversations($('#search-input').value); toast('消息已添加到本地对话预览');
-  });
-  $('#message-input').addEventListener('input', e => { e.target.style.height='auto'; e.target.style.height=`${Math.min(e.target.scrollHeight,100)}px`; });
-  $('#message-input').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('#message-form').requestSubmit(); } });
-  $('#attach-button').addEventListener('click', () => toast('附件入口已预留')); $('#emoji-button').addEventListener('click', () => toast('表情选择器已预留'));
+function superModeOn() {
+  return !!state.settings?.super_mode;
 }
 
+function superWarningSeen() {
+  try {
+    return localStorage.getItem(SUPER_WARN_KEY) === '1';
+  } catch (error) {
+    return false;
+  }
+}
+
+function markSuperWarningSeen() {
+  try {
+    localStorage.setItem(SUPER_WARN_KEY, '1');
+  } catch (error) {
+    /* localStorage 不可用时退化为每次提醒 */
+  }
+}
+
+async function enableSuperMode() {
+  try {
+    await sendCommand({ type: 'super_mode', enabled: true });
+    toast('超级模式已开启');
+    setTimeout(poll, 300);
+  } catch (error) {
+    toast('开启失败：PlanaServer 没在运行？');
+  }
+}
+
+function showSuperWarning() {
+  const overlay = document.createElement('div');
+  overlay.className = 'modal-overlay';
+  overlay.innerHTML = `<div class="modal-card" role="dialog" aria-modal="true">
+    <h3>⚠ 开启超级模式？</h3>
+    <p>开启后，普拉娜的<b>数字身体</b>会以完全权限运行：</p>
+    <ul>
+      <li>可以读取<b>任意目录、任意文件</b>（包括工作区之外，例如 C:\\Users\\…）</li>
+      <li>可以修改、覆盖、删除任意文件</li>
+      <li>系统命令与外部操作<b>不再经过权限中心审批</b></li>
+    </ul>
+    <p class="modal-warn">只在你信任当前任务时临时开启；用完后请记得关掉。关闭后立刻恢复普通权限。<br>这个警告只在当前对话第一次开启时出现。</p>
+    <div class="modal-actions">
+      <button class="mini-button" data-cancel>取消</button>
+      <button class="mini-button danger" data-confirm>我已了解，开启</button>
+    </div></div>`;
+  document.body.append(overlay);
+  overlay.addEventListener('click', event => {
+    if (event.target === overlay) overlay.remove();
+  });
+  $('[data-cancel]', overlay).addEventListener('click', () => overlay.remove());
+  $('[data-confirm]', overlay).addEventListener('click', () => {
+    overlay.remove();
+    markSuperWarningSeen();
+    enableSuperMode();
+  });
+}
+
+async function toggleSuperMode() {
+  if (superModeOn()) {
+    try {
+      await sendCommand({ type: 'super_mode', enabled: false });
+      toast('已关闭超级模式');
+      setTimeout(poll, 300);
+    } catch (error) {
+      toast('关闭失败');
+    }
+    return;
+  }
+  // 每个对话只在第一次开启时弹警告
+  if (!superWarningSeen()) {
+    showSuperWarning();
+    return;
+  }
+  enableSuperMode();
+}
+
+function updateChatHeader() {
+  const button = $('#super-toggle');
+  if (button) button.classList.toggle('on', superModeOn());
+}
+
+function renderChat() {
+  $('#topbar-label').textContent = '私人对话';
+  $('#topbar-sub').textContent = '端到端私密空间';
+  const root = $('#view-root');
+  root.innerHTML = `<section class="chat-view">
+    <div class="chat-heading"><div class="chat-title-pill"><img src="${planaAvatar}" alt=""><strong>普拉娜</strong><span>⌄</span></div>
+      <div class="chat-heading-actions"><button class="super-toggle ${superModeOn() ? 'on' : ''}" id="super-toggle" title="超级模式：数字身体获得完全权限（点击开启 / 关闭）">⚡ 超级模式</button><button class="small-action" title="刷新" aria-label="刷新" id="chat-refresh"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg></button></div></div>
+    <div class="messages" id="messages"><div class="date-divider">本地会话 · 与 AR 共用同一段记忆</div></div>
+    <div class="composer-wrap"><form class="composer" id="message-form"><button class="composer-add" type="button" id="attach-button" aria-label="添加附件">+</button><textarea id="message-input" rows="1" placeholder="给普拉娜发消息" aria-label="消息内容"></textarea><div class="composer-right"><button class="composer-tool" type="button" id="emoji-button" aria-label="表情"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5s1.2 2 3.5 2 3.5-2 3.5-2M9 9.5h.01M15 9.5h.01"/></svg></button><button class="send-button" type="submit" aria-label="发送消息"><svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button></div></form></div>
+  </section>`;
+  lastChatCount = -1;   // 重新进入聊天页时强制重画消息列表
+  renderChatMessages();
+  $('#message-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const input = $('#message-input');
+    const value = input.value.trim();
+    if (!value) return;
+    input.value = ''; input.style.height = 'auto'; syncChatSpace();
+    try {
+      await sendCommand({ type: 'chat', text: value });
+      toast('消息已送达');
+      setTimeout(poll, 400);
+    } catch (error) {
+      toast('发送失败：PlanaServer 没在运行？');
+    }
+  });
+  $('#message-input').addEventListener('input', event => {
+    event.target.style.height = 'auto';
+    event.target.style.height = `${Math.min(event.target.scrollHeight, 100)}px`;
+    syncChatSpace();
+  });
+  $('#message-input').addEventListener('keydown', event => {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault(); $('#message-form').requestSubmit();
+    }
+  });
+  $('#chat-refresh').addEventListener('click', poll);
+  $('#super-toggle').addEventListener('click', toggleSuperMode);
+  $('#attach-button').addEventListener('click', () => toast('附件入口已预留'));
+  $('#emoji-button').addEventListener('click', () => toast('表情选择器已预留'));
+  $('#message-input').focus();
+  syncChatSpace();
+}
+
+// 输入框长高时，消息区底部留白跟着变，最后一条始终停在输入框上方
+function syncChatSpace() {
+  const view = $('.chat-view');
+  const wrap = view ? $('.composer-wrap', view) : null;
+  const box = $('#messages');
+  if (!view || !wrap || !box) return;
+  const pinned = box.scrollTop + box.clientHeight >= box.scrollHeight - 8;
+  view.style.setProperty('--composer-space', `${Math.max(wrap.offsetHeight + 56, 140)}px`);
+  if (pinned) box.scrollTop = box.scrollHeight;
+}
+
+function renderChatMessages() {
+  const box = $('#messages');
+  if (!box) return;
+  const chat = state.chat || [];
+  if (chat.length === lastChatCount) return;
+  lastChatCount = chat.length;
+  const pinned = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
+  $$('article.message', box).forEach(node => node.remove());
+  chat.forEach(message => box.append(bubble(message)));
+  const brain = state.brain || {};
+  if (brain.status === 'running') {
+    const typing = document.createElement('div');
+    typing.className = 'typing-line';
+    typing.innerHTML = '<i></i><i></i><i></i><span>普拉娜正在想……</span>';
+    box.append(typing);
+  }
+  if (pinned) box.scrollTop = box.scrollHeight;
+}
+
+// ---------------------------------------------------------------- 模块 ----
+
 const pageInfo = {
-  presence:['状态总览','Plana 此刻的状态、连接与运行情况。'], tasks:['任务队列','持续任务与待处理事项集中在这里。'], workspace:['工作区','查看本地仓库、分支与工程进度。'], inbox:['收件箱','消息入口与待回复事项。'], memory:['记忆','查看并整理 Plana 长期记住的内容。'], permissions:['权限中心','管理待审查操作与本地能力边界。'], activity:['活动记录','按时间查看真实操作与运行事件。']
+  presence: ['状态总览', 'Plana 此刻的状态、连接与运行情况。'],
+  tasks: ['任务队列', '数字身体正在做什么、排队什么、卡在哪一步。'],
+  workspace: ['工作区', '主仓库与独立工作副本（她改代码不会碰到主仓库）。'],
+  inbox: ['收件箱', '邮箱通道收到的信件与任务入口。'],
+  memory: ['记忆', '普拉娜长期记住的内容（memory.md）。'],
+  permissions: ['权限中心', '需要你批准的系统级操作与受保护文件改动。'],
+  activity: ['活动记录', '真实工具调用与运行事件，按时间倒序。'],
 };
-function moduleHeader(view, action='') { const [title,subtitle]=pageInfo[view]; return `<div class="module-title-row"><div><div class="module-eyebrow">PLANA · ${view.toUpperCase()}</div><h1 class="module-title">${title}</h1><p class="module-subtitle">${subtitle}</p></div>${action ? `<button class="module-action" data-action="${action}">＋　${action}</button>` : ''}</div>`; }
-function cardTitle(title, note='') { return `<div class="card-title-row"><h2 class="card-title">${title}</h2>${note?`<span class="card-note">${note}</span>`:''}</div>`; }
+
+function moduleHeader(view, action = '') {
+  const [title, subtitle] = pageInfo[view];
+  return `<div class="module-title-row"><div><div class="module-eyebrow">PLANA · ${view.toUpperCase()}</div><h1 class="module-title">${title}</h1><p class="module-subtitle">${subtitle}</p></div>${action ? `<button class="module-action" data-action="${action}">＋　${action}</button>` : ''}</div>`;
+}
+
+function cardTitle(title, note = '') {
+  return `<div class="card-title-row"><h2 class="card-title">${title}</h2>${note ? `<span class="card-note">${note}</span>` : ''}</div>`;
+}
+
+function escapeHtml(text) {
+  return String(text ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[ch]));
+}
+
+function statePill(value) {
+  const map = {
+    queued: ['已排队', ''], running: ['进行中', 'green'],
+    waiting_approval: ['待批准', 'amber'], done: ['完成', 'green'],
+    failed: ['失败', 'amber'], cancelled: ['已取消', 'gray'],
+    rejected: ['已拒绝', 'gray'],
+  };
+  const [label, klass] = map[value] || [value || '未知', 'gray'];
+  return `<span class="pill ${klass}">${label}</span>`;
+}
+
+function tokenCard() {
+  const tokens = state.tokens || {};
+  const ollama = tokens.ollama || {};
+  const harness = tokens.harness || {};
+  const block = (name, hint, entry) => `<div class="token-block">
+      <h3>${name}</h3><div class="hint">${hint}</div>
+      <div class="token-values"><strong>${fmt(entry.today)}</strong><span>今日</span>
+        <strong>${fmt(entry.total)}</strong><span>累计</span>
+        <strong>${fmt(entry.session)}</strong><span>本进程</span></div></div>`;
+  return `<article class="card wide">${cardTitle('Token 使用', '今日 / 累计 / 本进程')}
+    <div class="token-grid">
+      ${block('Ollama · 本地大脑与对话', '记忆抽取 / 反思 / 观察 / 决策', ollama)}
+      ${block('DeepSeek Harness · 数字身体', 'dsh 子进程的工具调用', harness)}
+    </div></article>`;
+}
+
+function taskSteps(task) {
+  const steps = (task.steps || []).slice(-4);
+  if (!steps.length) return '';
+  return `<div class="step-list">${steps.map(step => {
+    const kind = step.type === 'tool' ? 'tool' : step.type === 'error' ? 'error' : step.type === 'tool_result' ? 'ok' : '';
+    const label = step.type === 'tool' ? `调用 ${escapeHtml(step.tool || '')}` : escapeHtml(step.summary || '');
+    return `<div class="step-row ${kind}"><span class="step-dot"></span><span class="step-text">${label}</span></div>`;
+  }).join('')}</div>`;
+}
+
+const KIND_LABELS = { observe: '只读观察', code: '修改代码', system: '系统操作' };
+
+function taskRow(task) {
+  const icon = task.kind === 'code' ? '⌘' : task.kind === 'system' ? '◇' : '◌';
+  const kind = KIND_LABELS[task.kind] || task.kind || '';
+  const source = task.source?.kind || 'user';
+  const meta = `${kind} · ${source}${task.branch ? ` · ${task.branch}` : ''}`;
+  return `<div class="task-row"><span class="task-icon">${icon}</span>
+    <div class="task-copy"><strong title="${escapeHtml(task.title || '')}">${escapeHtml(task.title || '')}</strong>
+      <span class="task-sub">${escapeHtml(meta)}</span>
+      ${taskSteps(task)}</div>${statePill(task.state)}</div>`;
+}
+
 function renderModule(view) {
-  $('#topbar-label').textContent = pageInfo[view][0]; $('#topbar-sub').textContent = 'Plana Desktop';
-  const root=$('#view-root'); root.innerHTML='<section class="module-view"><div class="module-wrap" id="module-wrap"></div></section>';
-  const wrap=$('#module-wrap');
-  const taskRows=`<div class="task-row"><span class="task-icon">⌘</span><span class="task-copy"><strong>搭建 Plana Desktop 界面</strong><span>初始化桌面端的工作中心框架</span></span><span class="pill green">进行中</span></div><div class="task-row"><span class="task-icon">◌</span><span class="task-copy"><strong>整理 AR 空间记忆</strong><span>回顾最近的空间锚点数据</span></span><span class="pill">待开始</span></div><div class="task-row"><span class="task-icon">↗</span><span class="task-copy"><strong>检查动作生成服务</strong><span>确认 ARDY 服务连接状态</span></span><span class="pill gray">已排队</span></div>`;
-  if(view==='presence') wrap.innerHTML=`${moduleHeader(view)}<div class="status-hero"><img src="${planaAvatar}" alt="普拉娜"><div><h2>我在这里，老师。</h2><p>本地桌面端已启动 · 等待新的安排</p></div><span class="status-chip">●　在线待命</span></div><div class="card-grid"><article class="card">${cardTitle('当前状态','刚刚更新')}<div class="metric-row"><div class="metric"><strong>待命</strong><span>数字空间</span></div><div class="metric"><strong>3</strong><span>进行中任务</span></div><div class="metric"><strong>正常</strong><span>服务状态</span></div></div></article><article class="card">${cardTitle('连接概况')}<div class="task-row"><span class="task-icon">⌂</span><span class="task-copy"><strong>本地工作区</strong><span>PlanaClient · 已连接</span></span><span class="pill green">正常</span></div><div class="task-row"><span class="task-icon">◇</span><span class="task-copy"><strong>AR 设备</strong><span>等待设备接入</span></span><span class="pill gray">离线</span></div></article><article class="card wide">${cardTitle('接下来','任务队列')} ${taskRows}</article></div>`;
-  if(view==='tasks') wrap.innerHTML=`${moduleHeader(view,'新建任务')}<div class="card-grid"><article class="card wide">${cardTitle('进行中','1 项')}<div class="task-row"><span class="task-icon">✳</span><span class="task-copy"><strong>搭建 Plana Desktop 界面</strong><span>创建桌面端基础布局、导航和交互框架</span><div class="progress-track"><i style="width:62%"></i></div></span><span class="pill green">进行中</span></div></article><article class="card wide">${cardTitle('计划中','2 项')}<div class="task-row"><span class="task-icon">◌</span><span class="task-copy"><strong>整理 AR 空间记忆</strong><span>回顾最近的空间锚点数据</span></span><span class="pill">待开始</span></div><div class="task-row"><span class="task-icon">↗</span><span class="task-copy"><strong>检查动作生成服务</strong><span>确认 ARDY 服务连接状态</span></span><span class="pill gray">已排队</span></div></article></div>`;
-  if(view==='workspace') wrap.innerHTML=`${moduleHeader(view)}<div class="card-grid"><article class="card wide">${cardTitle('本地仓库','已连接')}<div class="repo-row"><span class="task-icon">⌘</span><span class="repo-copy"><strong>PlanaClient</strong><span>E:\\PlanaClient · 最近更新片刻前</span></span><span class="repo-branch">◉ main</span></div></article><article class="card">${cardTitle('工程状态')}<div class="metric-row"><div class="metric"><strong>1</strong><span>工作区改动</span></div><div class="metric"><strong>0</strong><span>待审查 PR</span></div><div class="metric"><strong>—</strong><span>最近构建</span></div></div></article><article class="card">${cardTitle('最近改动','本地预览')}<div class="repo-row"><span class="task-icon">＋</span><span class="repo-copy"><strong>PlanaDesktop/</strong><span>新建桌面端框架</span></span><span class="pill">未提交</span></div></article></div>`;
-  if(view==='inbox') wrap.innerHTML=`${moduleHeader(view,'撰写消息')}<div class="card-grid"><article class="card wide">${cardTitle('最近消息','2 条未读')}<div class="inbox-row"><img class="avatar" src="${planaAvatar}" alt=""><span class="inbox-copy"><strong>普拉娜 · 本地工作区</strong><span>老师，桌面端的基础界面已经准备好了。</span></span><span class="card-note">10:42</span></div><div class="inbox-row"><img class="avatar" src="${planaAvatar}" alt=""><span class="inbox-copy"><strong>系统通知</strong><span>有一项操作正在等待你的审查。</span></span><span class="card-note">昨天</span></div></article><article class="card wide">${cardTitle('渠道连接')}<div class="task-row"><span class="task-icon">✉</span><span class="task-copy"><strong>本地消息</strong><span>桌面应用内的消息和提醒</span></span><span class="pill green">已连接</span></div><div class="task-row"><span class="task-icon">＠</span><span class="task-copy"><strong>外部渠道</strong><span>邮箱与其他消息渠道尚未配置</span></span><span class="pill gray">未连接</span></div></article></div>`;
-  if(view==='memory') wrap.innerHTML=`${moduleHeader(view,'添加记忆')}<div class="card-grid"><article class="card wide">${cardTitle('重要记忆','共 3 条')}<div class="memory-row"><span class="task-icon">♡</span><span class="memory-copy"><strong>关于 Plana</strong><span>老师正在为普拉娜开发自己的桌面端工作中心。</span></span><span class="pill">重要</span></div><div class="memory-row"><span class="task-icon">⌘</span><span class="memory-copy"><strong>项目偏好</strong><span>项目代码放在 PlanaDesktop 文件夹中。</span></span><span class="pill">偏好</span></div><div class="memory-row"><span class="task-icon">◷</span><span class="memory-copy"><strong>共同经历</strong><span>AR 系统已支持空间画面回传与角色渲染。</span></span><span class="pill">经历</span></div></article><article class="card">${cardTitle('记忆设置')}<div class="task-row"><span class="task-copy"><strong>本地记忆文件</strong><span>PlanaServer/memory/memory.md</span></span><span class="pill green">可用</span></div><div class="task-row"><span class="task-copy"><strong>自动整理</strong><span>由 AI 逻辑接入后启用</span></span><span class="pill gray">待接入</span></div></article></div>`;
-  if(view==='permissions') wrap.innerHTML=`${moduleHeader(view)}<div class="card-grid"><article class="card wide">${cardTitle('等待审查','1 项操作')}<div class="permission-row"><span class="permission-icon">◇</span><span class="permission-copy"><strong>允许 Plana 查看本地仓库状态？</strong><span>读取 Git 分支与工作区改动 · 只读操作 · 刚刚申请</span><div class="approval-actions"><button class="mini-button approve" data-approve>允许一次</button><button class="mini-button" data-dismiss>暂不处理</button></div></span><span class="pill amber">待确认</span></div></article><article class="card">${cardTitle('操作范围')}<div class="task-row"><span class="task-copy"><strong>只读访问</strong><span>查看已授权项目与状态</span></span><span class="pill green">允许</span></div><div class="task-row"><span class="task-copy"><strong>修改文件</strong><span>代码改动需在任务范围内</span></span><span class="pill">审查</span></div><div class="task-row"><span class="task-copy"><strong>外部发送</strong><span>发送消息前由老师确认</span></span><span class="pill amber">需确认</span></div></article></div>`;
-  if(view==='activity') wrap.innerHTML=`${moduleHeader(view)}<div class="card-grid"><article class="card wide">${cardTitle('今天','本地操作日志')}<div class="activity-list"><div class="log-row"><span class="log-time">刚刚</span><span class="log-copy"><strong>桌面工作中心已启动</strong><span>PlanaDesktop 本地界面框架就绪</span></span><span class="pill green">正常</span></div><div class="log-row"><span class="log-time">10:41</span><span class="log-copy"><strong>工作区状态已读取</strong><span>PlanaClient · 当前分支 main</span></span><span class="pill gray">只读</span></div><div class="log-row"><span class="log-time">10:24</span><span class="log-copy"><strong>AR 设备连接检查</strong><span>暂未发现已连接的设备</span></span><span class="pill gray">离线</span></div><div class="log-row"><span class="log-time">昨天</span><span class="log-copy"><strong>新建任务：整理空间记忆</strong><span>来源：老师在桌面端创建</span></span><span class="pill">任务</span></div></div></article><article class="card">${cardTitle('运行状态')}<div class="task-row"><span class="task-copy"><strong>桌面界面</strong><span>当前会话正常</span></span><span class="pill green">正常</span></div><div class="task-row"><span class="task-copy"><strong>AI 服务</strong><span>尚未连接到对话后端</span></span><span class="pill gray">待接入</span></div></article></div>`;
-  $$('[data-action]',wrap).forEach(button=>button.addEventListener('click',()=>toast(`${button.dataset.action}功能入口已预留`)));
-  $$('[data-approve]',wrap).forEach(button=>button.addEventListener('click',()=>{button.closest('.permission-row').remove();toast('已记录为允许一次（演示）')}));
-  $$('[data-dismiss]',wrap).forEach(button=>button.addEventListener('click',()=>{button.closest('.permission-row').remove();toast('已暂缓此项操作（演示）')}));
+  // 保留滚动位置：状态刷新时用户正在往下看，不能把人弹回顶部
+  const previous = $('.module-view');
+  const scrollTop = previous ? previous.scrollTop : 0;
+  $('#topbar-label').textContent = pageInfo[view][0];
+  $('#topbar-sub').textContent = 'Plana Desktop';
+  const wrap = $('#view-root');
+  wrap.innerHTML = '<section class="module-view"><div class="module-wrap" id="module-wrap"></div></section>';
+  const root = $('#module-wrap');
+  const presence = state.presence || {};
+  const brain = state.brain || {};
+  const digital = state.digital || {};
+  const workspace = state.workspace || {};
+  const inbox = state.inbox || {};
+  const tasks = state.tasks || [];
+
+  if (view === 'presence') {
+    const modeLabel = { ar: 'AR 在线', desktop: '桌面在线', away: '无人可见' }[presence.mode] || '未知';
+    const digitalLabel = digital.status === 'ready' ? '● 数字身体就绪'
+      : digital.status === 'unavailable' ? '● 数字身体未就绪' : '● 数字身体启动中';
+    root.innerHTML = `${moduleHeader(view)}
+      <div class="status-hero"><img src="${planaAvatar}" alt="普拉娜">
+        <div><h2>我在这里，老师。</h2><p>${modeLabel} · ${escapeHtml(presence.mood || brain.stage || '等待新的安排')}</p></div>
+        <span class="status-chip">${digitalLabel}</span></div>
+      <div class="card-grid">
+        <article class="card">${cardTitle('运行状态')}
+          <div class="metric-row">
+            <div class="metric"><strong>第 ${brain.round || 0} 轮</strong><span>大脑轮次</span></div>
+            <div class="metric"><strong>${escapeHtml(brain.stage || '休眠')}</strong><span>当前阶段</span></div>
+            <div class="metric"><strong>${escapeHtml(brain.trigger || '—')}</strong><span>本轮触发</span></div>
+          </div>
+          <div class="task-row"><span class="task-copy"><strong>权限模式</strong><span>${superModeOn() ? '超级模式：任意路径可读写，无需审批' : '普通模式：只读工作区，代码任务写独立副本'}</span></span><span class="pill ${superModeOn() ? 'amber' : 'green'}">${superModeOn() ? '超级' : '普通'}</span></div></article>
+        <article class="card">${cardTitle('数字身体', digital.status || '')}
+          <div class="task-row"><span class="task-icon">⌘</span><span class="task-copy">
+            <strong>${escapeHtml(digital.current?.title || '暂无进行中的任务')}</strong>
+            <span>${escapeHtml(digital.current_step || digital.reason || (digital.version ? `dsh ${digital.version}` : '等待任务'))}</span></span>
+            ${statePill(digital.current?.state || (digital.status === 'ready' ? 'done' : 'failed'))}</div>
+          <div class="metric-row" style="margin-top:10px">
+            <div class="metric"><strong>${digital.queued || 0}</strong><span>排队</span></div>
+            <div class="metric"><strong>${digital.today?.done || 0}</strong><span>今日完成</span></div>
+            <div class="metric"><strong>${digital.today?.failed || 0}</strong><span>今日失败</span></div>
+          </div></article>
+        ${tokenCard()}
+        <article class="card">${cardTitle('连接概况')}
+          <div class="task-row"><span class="task-icon">📱</span><span class="task-copy"><strong>iPhone / AR</strong><span>${presence.phone ? '已接入流与语音' : '未接入'}</span></span><span class="pill ${presence.phone ? 'green' : 'gray'}">${presence.phone ? '在线' : '离线'}</span></div>
+          <div class="task-row"><span class="task-icon">◇</span><span class="task-copy"><strong>Godot 渲染端</strong><span>${presence.godot ? '控制通道已连接' : '等待 Godot 接入'}</span></span><span class="pill ${presence.godot ? 'green' : 'gray'}">${presence.godot ? '在线' : '离线'}</span></div>
+          <div class="task-row"><span class="task-icon">⌂</span><span class="task-copy"><strong>PlanaDesktop</strong><span>${presence.desktop ? '本窗口（状态实时）' : '心跳过期'}</span></span><span class="pill ${presence.desktop ? 'green' : 'gray'}">${presence.desktop ? '在线' : '离线'}</span></div>
+          <div class="task-row"><span class="task-icon">✉</span><span class="task-copy"><strong>邮箱通道</strong><span>${inbox.address || '未配置'}</span></span><span class="pill ${inbox.address ? 'green' : 'gray'}">${inbox.address ? '已连接' : '未配置'}</span></div></article>
+        <article class="card wide">${cardTitle('最近任务', `${tasks.length} 项`)}
+          ${tasks.length ? tasks.slice(0, 3).map(taskRow).join('') : '<div class="empty-state">还没有任务。对她说一句「帮我看看最近的提交」，她会交给数字身体。</div>'}</article>
+      </div>`;
+  }
+
+  if (view === 'tasks') {
+    const running = tasks.filter(task => ['running', 'queued', 'waiting_approval'].includes(task.state));
+    const finished = tasks.filter(task => !['running', 'queued', 'waiting_approval'].includes(task.state));
+    root.innerHTML = `${moduleHeader(view)}
+      <div class="card-grid">
+        <article class="card wide">${cardTitle('进行中 / 排队', `${running.length} 项`)}
+          ${running.length ? running.map(taskRow).join('') : '<div class="empty-state">队列是空的。她空闲时也可以自己找只读任务做（每天有上限）。</div>'}</article>
+        <article class="card wide">${cardTitle('最近完成', `${finished.length} 项`)}
+          ${finished.length ? finished.map(taskRow).join('') : '<div class="empty-state">还没有完成的任务。</div>'}</article>
+      </div>`;
+  }
+
+  if (view === 'workspace') {
+    root.innerHTML = `${moduleHeader(view)}
+      <div class="card-grid">
+        <article class="card wide">${cardTitle('主仓库', workspace.ready ? '工作副本已隔离' : '工作区未就绪')}
+          <div class="repo-row"><span class="task-icon">⌘</span><span class="repo-copy"><strong>${escapeHtml(workspace.repo || '')}</strong><span>${escapeHtml(workspace.workspace || '')}</span></span><span class="repo-branch">◉ ${escapeHtml(workspace.branch || '—')}</span></div>
+          <div class="repo-row"><span class="task-icon">◈</span><span class="repo-copy"><strong>数字身体工作副本</strong><span>${escapeHtml(workspace.worktree || '未创建')}（改动只留在这里）</span></span><span class="pill ${workspace.ready ? 'green' : 'amber'}">${workspace.ready ? '就绪' : '未就绪'}</span></div></article>
+        <article class="card">${cardTitle('工程状态')}
+          <div class="metric-row">
+            <div class="metric"><strong>${workspace.dirty || 0}</strong><span>主仓库改动</span></div>
+            <div class="metric"><strong>${(digital.today?.done || 0)}</strong><span>今日任务</span></div>
+            <div class="metric"><strong>${(digital.today?.failed || 0)}</strong><span>今日失败</span></div>
+          </div></article>
+        <article class="card">${cardTitle('说明')}
+          <div class="task-row"><span class="task-copy"><strong>改代码不会直接生效</strong><span>她在 git worktree 里提交任务分支，由你审查后再合并。</span></span></div>
+          <div class="task-row"><span class="task-copy"><strong>patch 存档</strong><span>PlanaServer/state/patches/&lt;任务 id&gt;.patch</span></span></div></article>
+      </div>`;
+  }
+
+  if (view === 'inbox') {
+    const mails = inbox.last || [];
+    root.innerHTML = `${moduleHeader(view)}
+      <div class="card-grid">
+        <article class="card wide">${cardTitle('最近邮件', `${inbox.unread || 0} 封未读`)}
+          ${mails.length ? [...mails].reverse().map(mail => `<div class="inbox-row"><img class="avatar" src="${planaAvatar}" alt="">
+            <span class="inbox-copy"><strong>${escapeHtml(mail.from || '')}</strong><span>${escapeHtml(mail.subject || '')}</span></span>
+            <span class="card-note">${escapeHtml(mail.time || '')}</span>
+            ${mail.task ? '<span class="pill amber">任务</span>' : ''}</div>`).join('')
+            : '<div class="empty-state">还没有收到邮件。任务类邮件需要在主题或正文带上 #plana-token。</div>'}</article>
+        <article class="card wide">${cardTitle('通道状态')}
+          <div class="task-row"><span class="task-icon">✉</span><span class="task-copy"><strong>${escapeHtml(inbox.address || '未配置邮箱')}</strong><span>IMAP 轮询 + SMTP 线程化回信</span></span><span class="pill ${inbox.address ? 'green' : 'gray'}">${inbox.address ? '监听中' : '未配置'}</span></div>
+          <div class="task-row"><span class="task-icon">⌘</span><span class="task-copy"><strong>桌面聊天</strong><span>本窗口的消息与 AR 语音共用同一段对话记忆</span></span><span class="pill green">已连接</span></div></article>
+      </div>`;
+  }
+
+  if (view === 'memory') {
+    root.innerHTML = `${moduleHeader(view)}
+      <div class="card-grid">
+        <article class="card wide">${cardTitle('长期记忆', `共 ${memory.length} 条`)}
+          ${memory.length ? memory.slice(-30).reverse().map(item => `<div class="memory-row"><span class="task-icon">♡</span>
+            <span class="memory-copy"><strong>${escapeHtml(item.content)}</strong><span>${escapeHtml(item.type)} · ${escapeHtml(item.created)} · 重要度 ${item.importance}</span></span>
+            <span class="pill">${escapeHtml(item.type)}</span></div>`).join('')
+            : '<div class="empty-state">还没有记忆。</div>'}</article>
+      </div>`;
+  }
+
+  if (view === 'permissions') {
+    const approvals = state.approvals || [];
+    root.innerHTML = `${moduleHeader(view)}
+      <div class="card-grid">
+        <article class="card wide">${cardTitle('等待审查', `${approvals.length} 项`)}
+          ${approvals.length ? approvals.map(item => `<div class="permission-row"><span class="permission-icon">◇</span>
+            <span class="permission-copy"><strong>${escapeHtml(item.title)}</strong>
+              <span>${escapeHtml(item.reason || '')} · ${escapeHtml(item.kind || '')} · 风险 ${escapeHtml(item.risk || '')}</span>
+              <div class="approval-actions"><button class="mini-button approve" data-approve="${item.id}">允许执行</button><button class="mini-button" data-reject="${item.id}">拒绝</button></div></span>
+            <span class="pill amber">待确认</span></div>`).join('')
+            : '<div class="empty-state">没有待批准的操作。系统级任务会先出现在这里。</div>'}</article>
+        <article class="card">${cardTitle('操作范围')}
+          <div class="task-row"><span class="task-copy"><strong>只读观察</strong><span>自动执行，不打扰你</span></span><span class="pill green">允许</span></div>
+          <div class="task-row"><span class="task-copy"><strong>修改代码</strong><span>只在独立工作副本，合并前需你审查</span></span><span class="pill">审查</span></div>
+          <div class="task-row"><span class="task-copy"><strong>系统操作</strong><span>执行前必须在这里批准</span></span><span class="pill amber">需确认</span></div></article>
+        <article class="card">${cardTitle('权限模式', superModeOn() ? '已开启' : '普通')}
+          <div class="task-row"><span class="task-copy"><strong>${superModeOn() ? '超级模式' : '普通模式'}</strong><span>${superModeOn() ? '数字身体可访问任意路径、修改任意文件、无需审批' : '数字身体只能读工作区；代码任务写独立副本；系统操作需批准'}</span></span>
+            <button class="mini-button ${superModeOn() ? '' : 'danger'}" id="perm-super-toggle">${superModeOn() ? '关闭' : '开启'}</button></div>
+          <div class="task-row"><span class="task-copy"><strong>为什么没有待批准？</strong><span>普通模式下越界访问会被沙盒直接拒绝，本就不产生审批；这类失败任务现在会生成“权限不足 → 完全权限重试”的审批项。</span></span></div></article>
+      </div>`;
+    $$('[data-approve]', root).forEach(button => button.addEventListener('click', async () => {
+      await sendCommand({ type: 'approve', id: button.dataset.approve });
+      toast('已批准'); setTimeout(poll, 300);
+    }));
+    $$('[data-reject]', root).forEach(button => button.addEventListener('click', async () => {
+      await sendCommand({ type: 'reject', id: button.dataset.reject });
+      toast('已拒绝'); setTimeout(poll, 300);
+    }));
+    $('#perm-super-toggle')?.addEventListener('click', toggleSuperMode);
+  }
+
+  if (view === 'activity') {
+    const rows = [...journal].reverse();
+    root.innerHTML = `${moduleHeader(view)}
+      <div class="card-grid">
+        <article class="card wide">${cardTitle('活动记录', `${rows.length} 条`)}
+          <div class="activity-list">${rows.length ? rows.map(entry => `<div class="log-row"><span class="log-time">${escapeHtml(entry.time || '')}</span>
+            <span class="log-copy"><strong>${escapeHtml(entry.title || '')}</strong><span>${escapeHtml(entry.detail || '')}</span></span>
+            <span class="pill ${entry.status === 'error' ? 'amber' : entry.status === 'warn' ? 'amber' : entry.status === 'pending' ? 'amber' : 'green'}">${escapeHtml(entry.status || 'ok')}</span></div>`).join('')
+            : '<div class="empty-state">还没有活动记录。她做的每件事都会真实地记在这里。</div>'}</div></article>
+      </div>`;
+  }
+
+  // 内容换完后把滚动位置放回去（内容变高/变矮时浏览器会自然夹紧）
+  const scroller = $('.module-view');
+  if (scroller) scroller.scrollTop = scrollTop;
+}
+
+// ---------------------------------------------------------------- 主渲染 ----
+
+function updateChrome() {
+  const digital = state.digital || {};
+  const button = $('#activity-shortcut');
+  if (button) {
+    const ready = digital.status === 'ready';
+    button.innerHTML = `<span class="pulse-dot"></span>${ready ? '数字身体就绪' : '数字身体未就绪'}`;
+  }
+  const counts = {
+    tasks: (state.tasks || []).filter(t => ['running', 'queued', 'waiting_approval'].includes(t.state)).length,
+    inbox: (state.inbox || {}).unread || 0,
+    permissions: (state.approvals || []).length,
+  };
+  $$('[data-view]').forEach(item => {
+    const badge = $('.nav-count', item);
+    if (!badge) return;
+    const key = item.dataset.view;
+    if (key in counts) {
+      badge.textContent = String(counts[key]);
+      badge.hidden = counts[key] === 0;
+    }
+  });
+  $$('[data-view]').forEach(item => item.classList.toggle('active', item.dataset.view === activeView));
 }
 
 function render() {
-  $$('.nav-item').forEach(button=>button.classList.toggle('active',button.dataset.view===activeView));
-  renderConversations($('#search-input').value);
-  if(activeView==='chat') renderChat(); else renderModule(activeView);
+  document.querySelector('.main-panel')?.classList.toggle('chat-mode', activeView === 'chat');
+  updateChrome();
+  renderConversations();
+  if (activeView === 'chat') renderChat();
+  else renderModule(activeView);
 }
 
-$$('.nav-item').forEach(button=>button.addEventListener('click',()=>{activeView=button.dataset.view;render();}));
-$('#search-trigger').addEventListener('click',()=>{const box=$('#search-box');box.hidden=!box.hidden;if(!box.hidden)$('#search-input').focus();});
-$('#search-input').addEventListener('input',e=>renderConversations(e.target.value));
-document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('#search-box').hidden){$('#search-box').hidden=true;$('#search-input').value='';renderConversations();}});
-$('#new-chat').addEventListener('click',()=>{const id=`new-${Date.now()}`;conversations.unshift({id,name:'新对话',preview:'开始新的对话',time:'现在',unread:false,messages:[{who:'assistant',text:'……老师，新对话已经准备好了。'}]});currentConversation=id;activeView='chat';render();$('#message-input').focus();});
-$('#show-all').addEventListener('click',()=>toast('已经显示最近对话'));
-$('#activity-shortcut').addEventListener('click',()=>{activeView='activity';render();});
-$('#window-close').addEventListener('click',()=>windowAction('close_window'));
-$('#window-minimize').addEventListener('click',()=>windowAction('minimize_window'));
-$('#window-maximize').addEventListener('click',()=>windowAction('toggle_maximize'));
+// ---------------------------------------------------------------- 轮询 ----
+
+async function poll() {
+  try {
+    const next = await api('/api/state');
+    const snap = signature(next);
+    if (snap !== lastSignature) {
+      const chatChanged = (next.chat || []).length !== (state.chat || []).length;
+      state = next;
+      lastSignature = snap;
+      updateChrome();
+      renderConversations();
+      if (activeView === 'chat') {
+        updateChatHeader();
+        if (chatChanged) renderChatMessages();
+      } else {
+        render();
+      }
+    }
+    const query = lastJournalId ? `?after=${encodeURIComponent(lastJournalId)}` : '?limit=80';
+    const fresh = await api(`/api/journal${query}`);
+    if (fresh.items?.length) {
+      journal = journal.concat(fresh.items).slice(-200);
+      lastJournalId = journal[journal.length - 1].id;
+      if (activeView === 'activity') renderModule('activity');
+    }
+    if (activeView === 'memory' && !memory.length) {
+      memory = (await api('/api/memory')).items || [];
+      renderModule('memory');
+    }
+  } catch (error) {
+    const button = $('#activity-shortcut');
+    if (button) button.innerHTML = '<span class="pulse-dot"></span>PlanaServer 未连接';
+  }
+}
+
+$$('.nav-item').forEach(button => button.addEventListener('click', () => {
+  activeView = button.dataset.view;
+  if (activeView === 'memory') memory = [];
+  render();
+  if (activeView === 'memory') poll();
+}));
+$('#new-chat').addEventListener('click', () => { activeView = 'chat'; render(); });
+$('#show-all').addEventListener('click', () => { activeView = 'chat'; render(); });
+$('#activity-shortcut').addEventListener('click', () => { activeView = 'activity'; render(); });
+$('#window-close').addEventListener('click', () => windowAction('close_window'));
+$('#window-minimize').addEventListener('click', () => windowAction('minimize_window'));
+$('#window-maximize').addEventListener('click', () => windowAction('toggle_maximize'));
 
 const windowDragHandle = $('.window-title');
 let windowDragCandidate = null, windowDragOffset = null, windowDragLatest = null, windowMovePending = false;
@@ -115,8 +597,8 @@ let windowResizeCandidate = null, windowResizeSession = null, windowResizeLatest
 function resizeEdgesAt(event) {
   const edge = 12, width = document.documentElement.clientWidth, height = document.documentElement.clientHeight;
   const edges = [];
-  if (event.clientX < edge) edges.push('left'); else if (event.clientX >= width-edge) edges.push('right');
-  if (event.clientY < edge) edges.push('top'); else if (event.clientY >= height-edge) edges.push('bottom');
+  if (event.clientX < edge) edges.push('left'); else if (event.clientX >= width - edge) edges.push('right');
+  if (event.clientY < edge) edges.push('top'); else if (event.clientY >= height - edge) edges.push('bottom');
   return edges;
 }
 function flushWindowResize() {
@@ -129,12 +611,12 @@ document.addEventListener('pointerdown', event => {
   if (event.button !== 0 || !window.pywebview?.api) return;
   const edges = resizeEdgesAt(event); if (!edges.length) return;
   event.preventDefault(); event.target.setPointerCapture?.(event.pointerId);
-  const candidate = {pointerId:event.pointerId, screenX:event.screenX, screenY:event.screenY, edges, started:false};
+  const candidate = { pointerId: event.pointerId, screenX: event.screenX, screenY: event.screenY, edges, started: false };
   windowResizeCandidate = candidate; windowResizeSession = null; windowResizeLatest = null;
-  window.pywebview.api.begin_window_resize(edges.join(',' )).then(session => {
+  window.pywebview.api.begin_window_resize(edges.join(',')).then(session => {
     if (windowResizeCandidate !== candidate) return;
     if (session.maximized) { windowResizeCandidate = null; return; }
-    windowResizeSession = {...session, startX:candidate.screenX, startY:candidate.screenY, edges};
+    windowResizeSession = { ...session, startX: candidate.screenX, startY: candidate.screenY, edges };
     flushWindowResize();
   }).catch(() => { if (windowResizeCandidate === candidate) windowResizeCandidate = null; });
 });
@@ -149,14 +631,14 @@ document.addEventListener('pointermove', event => {
     return;
   }
   if (event.pointerId !== candidate.pointerId) return;
-  if (Math.hypot(event.screenX-candidate.screenX, event.screenY-candidate.screenY) < 2) return;
+  if (Math.hypot(event.screenX - candidate.screenX, event.screenY - candidate.screenY) < 2) return;
   candidate.started = true;
   if (!windowResizeSession) return;
-  const dx = event.screenX-windowResizeSession.startX, dy = event.screenY-windowResizeSession.startY;
+  const dx = event.screenX - windowResizeSession.startX, dy = event.screenY - windowResizeSession.startY;
   let width = windowResizeSession.width, height = windowResizeSession.height;
   if (windowResizeSession.edges.includes('left')) width -= dx; else if (windowResizeSession.edges.includes('right')) width += dx;
   if (windowResizeSession.edges.includes('top')) height -= dy; else if (windowResizeSession.edges.includes('bottom')) height += dy;
-  windowResizeLatest = {width,height}; flushWindowResize();
+  windowResizeLatest = { width, height }; flushWindowResize();
 });
 function finishWindowResize(event) {
   if (windowResizeCandidate?.pointerId !== event.pointerId) return;
@@ -173,14 +655,14 @@ function flushWindowMove() {
 windowDragHandle.addEventListener('pointerdown', event => {
   if (event.button !== 0 || event.clientY < 12 || !window.pywebview?.api) return;
   event.preventDefault(); windowDragHandle.setPointerCapture(event.pointerId);
-  windowDragCandidate = {pointerId:event.pointerId, screenX:event.screenX, screenY:event.screenY, clientX:event.clientX, clientY:event.clientY, started:false};
+  windowDragCandidate = { pointerId: event.pointerId, screenX: event.screenX, screenY: event.screenY, clientX: event.clientX, clientY: event.clientY, started: false };
   windowDragOffset = null; windowDragLatest = null;
 });
 document.addEventListener('pointermove', event => {
   if (!windowDragCandidate || event.pointerId !== windowDragCandidate.pointerId) return;
-  windowDragLatest = {x:event.screenX, y:event.screenY};
+  windowDragLatest = { x: event.screenX, y: event.screenY };
   if (!windowDragCandidate.started) {
-    if (Math.hypot(event.screenX-windowDragCandidate.screenX, event.screenY-windowDragCandidate.screenY) < 4) return;
+    if (Math.hypot(event.screenX - windowDragCandidate.screenX, event.screenY - windowDragCandidate.screenY) < 4) return;
     windowDragCandidate.started = true;
     const candidate = windowDragCandidate;
     window.pywebview.api.begin_window_drag(candidate.screenX, candidate.screenY, candidate.clientX, candidate.clientY)
@@ -201,6 +683,7 @@ function windowAction(action) {
   else toast('请通过 start.bat 在 Windows 桌面窗口中运行');
 }
 
+// ---------------------------------------------------------------- 主题 ----
 
 const themeTrigger = $('#theme-trigger');
 const themeMenu = $('#theme-menu');
@@ -237,4 +720,6 @@ document.addEventListener('keydown', event => { if (event.key === 'Escape') clos
 systemTheme.addEventListener?.('change', () => { if (themePreference === 'system') applyTheme(); });
 applyTheme();
 
+poll();
+setInterval(poll, 1500);
 render();
