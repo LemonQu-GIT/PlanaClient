@@ -128,6 +128,8 @@ DEFAULTS = {
         "reasoning_effort": "none",
         # 主动说话频率：low=20s normal=10s high=5s（空闲时间会自动拉长）
         "talk_frequency": "normal",
+        # 主动说话共享冷却（秒）：任一人主动开口会重置两人的计时（§3.3）
+        "proactive_cooldown_sec": 45,
         # 触发去抖：最后一次触发（用户开口/成句/摸头）后安静多少秒才交给 AI
         "trigger_quiet_sec": 2.0,
         # 长期记忆（memory.md）与对话上下文的存放目录
@@ -157,8 +159,9 @@ DEFAULTS = {
         "max_concurrent": 1,
         "task_timeout_sec": 900,
         "idle_timeout_sec": 180,
-        # 今日 harness token 超预算后只接受 observe 任务（0 = 不限制）
-        "daily_token_budget": 400000,
+        # 今日 harness token 超预算后只接受 observe 任务（0 = 不限制）。
+        # 多角色按角色分池；角色自己的 characters.<id>.daily_token_budget 优先。
+        "daily_token_budget": {"Plana": 400000, "Arona": 400000},
         # 自发任务（用户已同意允许 observe/code）：每天最多几个
         "self_initiated": {"enabled": True, "daily_tasks": 2,
                            "quiet_hours": [1, 7]},
@@ -185,6 +188,10 @@ DEFAULTS = {
         "max_body_chars": 8000,
         "max_outbound_per_hour": 6,
     },
+    # 角色注册表（Phase 0 多角色化；见 PlanaServer/characters.py）。
+    # 缺省为空 = 自动折算成"只有普拉娜"：人设/表情/TTS/邮箱/GitHub 身份全部
+    # 沿用上面的旧段，老配置不需要改动就能跑。
+    "characters": {},
 }
 
 _cache: dict | None = None

@@ -19,10 +19,14 @@ class DesktopChannel:
         self.state = state
         self.journal = journal
 
-    def push_reply(self, text: str) -> None:
+    def push_reply(self, text: str, character: str = "plana",
+                   conversation: str = "") -> None:
         self.state.update("desktop", last_reply=str(text),
-                          last_reply_ts=time.time())
+                          last_reply_ts=time.time(),
+                          last_reply_character=str(character),
+                          last_reply_conversation=str(conversation or ""))
 
-    def notify(self, text: str) -> None:
+    def notify(self, text: str, character: str = "plana") -> None:
         self.state.update("desktop", notification=str(text),
-                          notification_ts=time.time())
+                          notification_ts=time.time(),
+                          notification_character=str(character))

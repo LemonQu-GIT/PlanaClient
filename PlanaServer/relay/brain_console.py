@@ -67,8 +67,11 @@ _ANSI_CONSOLE = Console(file=StringIO(), force_terminal=True)
 _PARA_TAIL_CHARS = 2048
 
 # 状态镜像钩子：AgentRuntime 注册后，round_start/stage/status/set_mood 会把
-# 当前进度同步进 state.brain（PlanaDesktop 的"状态总览"）。回调必须轻量。
+# 当前进度同步进 state.brain(s)（PlanaDesktop 的"状态总览"）。回调必须轻量。
+# 多角色共用一个终端框：调用方在写框前先 set_current_character()，
+# 镜像里带上角色 id，桌面端才能把两个大脑的状态分开。
 _STATE_HOOK = None
+_CURRENT_CHARACTER = ""
 
 
 def set_state_hook(fn) -> None:
@@ -77,10 +80,17 @@ def set_state_hook(fn) -> None:
     _STATE_HOOK = fn
 
 
+def set_current_character(character_id) -> None:
+    """标记接下来的框内容属于哪个角色（''/None = 主角色）。"""
+    global _CURRENT_CHARACTER
+    _CURRENT_CHARACTER = str(character_id or "")
+
+
 def _fire_state(payload: dict) -> None:
     hook = _STATE_HOOK
     if hook is None:
         return
+    payload.setdefault("character", _CURRENT_CHARACTER)
     try:
         hook(payload)
     except Exception:

@@ -33,6 +33,13 @@ _MAX_SEEN_IDS = 400
 _MAX_OUT_TIMES = 50
 
 
+def state_path_for(character_id: str) -> Path:
+    """每个角色一份收信游标；plana 沿用旧的 email.json（向后兼容）。"""
+    if character_id in ("", "plana"):
+        return EMAIL_STATE
+    return STATE_DIR / f"email_{character_id}.json"
+
+
 class _HTMLToText(HTMLParser):
     """把 HTML 正文压成纯文本（不引第三方依赖）。"""
 
@@ -63,22 +70,31 @@ def _html_to_text(html: str) -> str:
 
 
 class EmailChannel:
-    def __init__(self, cfg: dict, state, journal, enqueue):
+    def __init__(self, cfg: dict, state, journal, enqueue, *, character=None):
         self.cfg = cfg
         self.state = state
         self.journal = journal
         self.enqueue = enqueue
-        self.address = str(cfg.get("plana_email", ""))
-        self.password = str(cfg.get("plana_password", ""))
+        # 多角色：每个角色一套独立邮箱身份（email.<email_key>_email/_password）。
+        # 老配置只有 plana_email/plana_password，折算成 plana 的。
+        self.character_id = str(getattr(character, "id", "plana") or "plana")
+        key = str(getattr(character, "email_key", self.character_id)
+                  or self.character_id)
+        self.address = str(cfg.get(f"{key}_email")
+                           or cfg.get("plana_email", ""))
+        self.password = str(cfg.get(f"{key}_password")
+                            or cfg.get("plana_password", ""))
         self.allowlist = [str(item).lower()
                           for item in cfg.get("allowlist") or []]
         self.task_token = str(cfg.get("task_token", "") or "")
-        self.display_name = str(cfg.get("display_name", "普拉娜"))
+        self.display_name = str(getattr(character, "display_name", "")
+                                or cfg.get("display_name", "普拉娜"))
         self.max_body = int(cfg.get("max_body_chars", 8000) or 8000)
         self.poll_sec = max(10.0, float(cfg.get("poll_sec", 30) or 30))
         raw_max = cfg.get("max_outbound_per_hour", 6)
         # 0 是合法值（完全禁止主动发信），不能被 `or 6` 吃掉
         self.max_out = 6 if raw_max is None else max(0, int(raw_max))
+        self.state_path = state_path_for(self.character_id)
         self._last_uid = 0
         self._seen_ids: list[str] = []
         self._out_times: list[float] = []
@@ -87,13 +103,16 @@ class EmailChannel:
         self._unread = 0
         self._load_state()
         # 地址要在构造时就写进状态：桌面端连接概况不能等第一封邮件到达才显示
-        self.state.update("inbox", address=self.address)
+        self.state.set_character_inbox(
+            self.character_id, address=self.address,
+            configured=bool(self.address and self.password),
+            waiting_code=bool(self.address and not self.password))
 
     # ---------------------------------------------------------------- 状态 ----
 
     def _load_state(self) -> None:
         try:
-            data = json.loads(EMAIL_STATE.read_text("utf-8"))
+            data = json.loads(self.state_path.read_text("utf-8"))
         except (OSError, ValueError):
             return
         self._last_uid = int(data.get("last_uid", 0) or 0)
@@ -105,11 +124,11 @@ class EmailChannel:
                    "seen_ids": self._seen_ids[-_MAX_SEEN_IDS:],
                    "out_times": self._out_times[-_MAX_OUT_TIMES:]}
         try:
-            EMAIL_STATE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = EMAIL_STATE.with_suffix(".json.tmp")
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1),
                            encoding="utf-8")
-            tmp.replace(EMAIL_STATE)
+            tmp.replace(self.state_path)
         except OSError:
             pass
 
@@ -260,8 +279,9 @@ class EmailChannel:
                              "time": time.strftime("%H:%M"),
                              "task": payload["task_allowed"]})
         self._recent = self._recent[-10:]
-        self.state.update("inbox", last=list(self._recent),
-                          unread=self._unread, address=self.address)
+        self.state.set_character_inbox(
+            self.character_id, last=list(self._recent), unread=self._unread,
+            address=self.address, configured=True, waiting_code=False)
 
     # ---------------------------------------------------------------- 回信 ----
 

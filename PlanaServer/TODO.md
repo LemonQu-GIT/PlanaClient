@@ -44,4 +44,5 @@
 * [X] 普拉娜要模仿原著中的功能，可以控制我的电脑，帮助我发消息，比如给她分配一个邮箱、github号，她自己也能修改这个repo
 * [X] 写一个desktop app，或是qq给她注册一个号，可以给她发消息
 * [X] 她不应该是我关闭手机端就不工作了，他应该还是在电脑agent中运行，如chatgpt说的设计两个共享记忆的agent，一个在现实中，一个在电脑中
+* [X] 加入阿罗娜
 * [ ] [github.com/sola1039/HAST-SEC](https://github.com/sola1039/HAST-SEC)

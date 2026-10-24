@@ -37,17 +37,36 @@ RULES_FULL = _SCOPE_FULL + "\n" + _RULES_REST
 # 没配置的部署永远不注入，默认权限模型保持"禁止一切对外提交"。
 _RULES_GIT = """\
 
-7. GitHub 例外（老师已给你独立 GitHub 账号）：环境变量
-   DIGITAL_GITHUB_TOKEN 是你的 GitHub 凭证，只允许通过
-   PlanaServer/digital/github_tool.py 使用（pr-create / pr-list /
-   repo-create / file-get / file-put），绝不读取、打印或复制它的值。
+7. GitHub 例外（老师已给你独立 GitHub 账号 {agent}）。
+   **身份**：dsh 的工具环境会把名字里带 TOKEN/SECRET 的环境变量过滤掉，
+   所以不要读/依赖 DIGITAL_GITHUB_TOKEN（读不到是正常的）。调用
+   `{tool}` 时**必须加 `--agent {agent}`**（缺省也会
+   读环境变量 DIGITAL_AGENT，但显式写最稳），token 由工具自己从 config 里取。
+   **注意用这个绝对路径（主仓库版本）**：工作副本里的同名文件可能是旧代码，
+   不要用工作副本里的 github_tool.py。
+   动手前先跑 `whoami --agent {agent}`，确认输出是 `token 属于: {agent}`。
+   **owner 核对**：仓库建好/写入后，返回 URL 的所有者必须是 {agent}
+   （例如 https://github.com/{agent}/...）。如果 owner 是别人（哪怕只是
+   看起来像你的名字），立刻停手、不要继续写，把错误写进汇报——
+   绝不能用别人的账号/别人的仓库冒充你的成果。
+   工具只允许：pr-create / pr-list / repo-create / file-get / file-put / whoami，
+   绝不读取、打印或复制 token 值；禁止上述工具之外的任何 HTTP 上传。
    对老师的仓库（base_repo）：git push 只允许推 origin 上 digital/ 开头
    的任务分支（通常任务结束会自动推送并开 PR，一般不用你手动做），
    仍然禁止 push / merge main 等受保护分支。
-   对你自己账号下的仓库（比如你的个人主页）：可以用 repo-create /
-   file-get / file-put 直接创建和修改。
-   禁止上述工具之外的任何 HTTP 上传。
+   对你自己账号下的仓库（比如你的个人主页 {agent}/{agent}）：用 repo-create
+   建仓库、file-put 写文件（README.md 在个人主页仓库里会展示在 GitHub 主页；
+   图片等二进制文件用 `--binary --file` 上传）。repo-create 对已存在的仓库
+   是幂等的，可以直接重跑。
+   如果任务的目标是**你自己的**仓库，不要指望任务收尾的自动 PR——那是给老师
+   主仓库用的；直接在 github_tool 里完成上传，并在汇报里贴出文件 URL。
 """
+
+
+def _rules_git(agent: str, tool: str = "") -> str:
+    text = _RULES_GIT.replace("{agent}", str(agent or "Plana"))
+    return text.replace(
+        "{tool}", str(tool or "PlanaServer/digital/github_tool.py"))
 
 
 def rules_for(permission: str) -> str:
@@ -57,20 +76,34 @@ def rules_for(permission: str) -> str:
     return RULES
 
 
-def build_prompt(task: dict, cfg: dict | None = None) -> str:
-    """把任务拼成完整任务书（含家规 + 工作区 + 来源数据）。"""
+def build_prompt(task: dict, cfg: dict | None = None,
+                 character=None) -> str:
+    """把任务拼成完整任务书（含家规 + 工作区 + 来源数据）。
+
+    character：发起任务的角色（决定"这是你（谁）"、以及查哪个 git 身份）。
+    """
     cfg = cfg or {}
     kind = task.get("kind", "observe")
     title = task.get("title", "")
     body = str(task.get("prompt", "")).strip()
     workspace = task.get("workspace", "")
     permission = task.get("permission", "")
+    agent = str(task.get("agent")
+                or getattr(character, "git_agent", "") or "").strip()
+    name = str(getattr(character, "display_name", "") or agent or "普拉娜")
 
     parts = [rules_for(permission), ""]
     from .dsh import resolve_git_identity   # 局部导入：prompts 保持零依赖
-    if str(resolve_git_identity(cfg).get("token", "") or "").strip():
-        parts.append(_RULES_GIT)
+    ident = resolve_git_identity(cfg, agent or None)
+    if str(ident.get("token", "") or "").strip():
+        agent_name = str(ident.get("name") or agent or "Plana")
+        repo_root = str(cfg.get("repo", "") or "").rstrip("\\/")
+        tool = (f"{repo_root}/PlanaServer/digital/github_tool.py"
+                if repo_root else "PlanaServer/digital/github_tool.py")
+        parts.append(_rules_git(agent_name, tool))
         parts.append("")
+    parts.append(f"你是{name}，老师电脑里的数字身体。这次任务以{name}的身份执行"
+                 f"（git 提交/push/PR 都用这个身份）。")
     parts.append(f"## 任务\n标题：{title}\n类型：{kind}（沙盒档位：{permission}）")
     if workspace:
         parts.append(f"工作目录：{workspace}")
@@ -98,7 +131,8 @@ def build_prompt(task: dict, cfg: dict | None = None) -> str:
     return "\n".join(parts)
 
 
-def build_self_task_prompt(title: str, body: str) -> str:
-    """自发任务的简短包装（她自己在空闲时决定做的事）。"""
-    return (f"这是你（普拉娜）自己决定要做的事，不是老师当场吩咐的：\n"
+def build_self_task_prompt(title: str, body: str, character=None) -> str:
+    """自发任务的简短包装（角色自己在空闲时决定做的事）。"""
+    name = str(getattr(character, "display_name", "") or "普拉娜")
+    return (f"这是你（{name}）自己决定要做的事，不是老师当场吩咐的：\n"
             f"{title}\n\n{body}")

@@ -1,61 +1,114 @@
-"""AgentRuntime：两个身体共享的那根脊柱。
+"""AgentRuntime：两个身体共享的那根脊柱，现在住着两个（或更多）角色。
 
-它拥有的东西（进程内唯一）：
+它拥有的东西（进程内唯一，全角色共用）：
 
-  - 记忆：MemoryManager（memory.md）+ 对话/决策上下文（control/chat_context）
-  - 内心：InnerWorld（情绪/关系/时间感/好奇/视觉记忆/反思）
   - 状态：StateHub（写 state/state.json，桌面端读）
   - 日志：Journal（写 state/journal.jsonl，桌面端"活动记录"）
   - 在场：Presence（ar / desktop / away）
-  - 路由：OutputRouter（一句话从哪个身体说出去）
-  - 数字身体：DigitalRuntime（任务队列 + dsh）
-  - 通道：DesktopChannel（状态式，无需后台线程）+ EmailChannel（轮询）
-  - 触发：统一的一个 asyncio 队列（邮件/桌面/数字汇报都从这里进大脑）
+  - 路由：OutputRouter（一句话从哪个身体/会话说出去，带发言锁）
+  - 数字身体：DigitalRuntime（任务队列 + dsh，按角色扣 token 池）
+  - 通道：DesktopChannel + 每个角色一个 EmailChannel
+  - 角色注册表：characters.Registry（配置里有多少角色就有多少）
 
-两个身体都只跟这个对象打交道，彼此不直接 import——`embodiment` 和 `digital`
-谁都不认识谁，这正是"同一个她、两种身体"的代码表达。
+每个角色一份（`CharacterRuntime`）：
+
+  - 长期记忆 MemoryManager + 内心世界 InnerWorld（memory/{char}/）
+  - chat / control 上下文（各自一条合并上下文，私信+群聊按时间序流入）
+  - 触发队列（按 §3.1 路由表分发，不再是一个大锅）
+  - 计划 schedule / 最近活动时间
+
+世界记忆（memory/world.json）、视觉快照、数字身体队列是共享的。
 
 启动顺序（ai_main.py）：
     runtime = await AgentRuntime.create()
     runtime.router.actions = embodiment.actions   # 现实身体的"嘴"
-    await asyncio.gather(runtime.serve(), Brain(runtime).watchdog())
+    await asyncio.gather(runtime.serve(),
+                         embodiment.run(runtime))  # 每个角色一个 Brain
 """
 import asyncio
+import copy
 import json
 import os
 import re
 import time
+from datetime import date
 
 import ai_utils
+import characters
 import inner_world
 import memory_utils
 from relay import brain_console
+from relay import tokens as token_ledger
 from relay.config_util import load_config
 from relay.log_util import log
 
 from .journal import Journal
 from .presence import Presence
 from .router import OutputRouter
-from .state import StateHub
+from .state import StateHub, conversation_of
+
+# 触发类型 —— 路由表（§3.1）。每个角色能收到哪些，由能力位再筛一遍：
+#   ar_*           AR 画面/语音/触摸：只有有 AR 身体（perceives_ar）的角色
+#   desktop_message 角色私信：只给该角色（互不干扰，拍板 #7）
+#   group_message  老师在群里的发言：所有能进群的角色
+#   group_bicker   群里对方的发言（拌嘴）：除说话者外的群成员
+#   email          按收件地址路由到对应角色
+#   digital_report 只给任务发起者
+#   schedule/idle  各自的大脑（各有一套静默/计划）
+AR_TRIGGERS = ("user_message", "head_pat", "poke")
+GROUP_TRIGGERS = ("group_message", "group_bicker")
 
 
-class AgentRuntime:
-    def __init__(self, config: dict | None = None):
-        self.config = config or load_config()
-        self.state = StateHub()
-        self.journal = Journal()
-        self.presence = Presence(self.state)
-        self.router = OutputRouter(self.presence, self.state, self.journal)
+class CharacterRuntime:
+    """一个角色的运行时状态（记忆/内心/上下文/队列/计划）。"""
 
-        self.mind = None              # inner_world.InnerWorld
-        self.manager = None           # memory_utils.MemoryManager
+    def __init__(self, character: characters.Character):
+        self.character = character
+        self.id = character.id
+        self.conversation = character.conversation
+        self.mind = None                 # inner_world.InnerWorld
+        self.manager = None              # memory_utils.MemoryManager
         self.control_sys_prompt = ""
         self.chat_sys_prompt = ""
         self.control_messages: list = []
         self.chat_messages: list = []
-
         self.triggers: asyncio.Queue = asyncio.Queue()
-        self.schedule: list[dict] = []   # 大脑排的计划（时间戳 + 内容）
+        self.schedule: list[dict] = []
+        self.last_activity = time.time()
+        self.last_proactive = 0.0
+
+    @property
+    def display_name(self) -> str:
+        return self.character.display_name
+
+    def take_trigger(self) -> dict | None:
+        try:
+            return self.triggers.get_nowait()
+        except asyncio.QueueEmpty:
+            return None
+
+    def __repr__(self) -> str:  # pragma: no cover
+        return f"<CharacterRuntime {self.id}>"
+
+
+class AgentRuntime:
+    def __init__(self, config: dict | None = None, *,
+                 state_dir=None):
+        self.config = config or load_config()
+        self.characters = characters.load(self.config)
+        self.primary_id = self.characters.primary_id
+        self.char_runtime: dict[str, CharacterRuntime] = {
+            char.id: CharacterRuntime(char) for char in self.characters}
+
+        self.state = StateHub(state_dir) if state_dir else StateHub()
+        self.journal = Journal()
+        self.presence = Presence(self.state)
+        self.router = OutputRouter(self.presence, self.state, self.journal)
+        self.router.characters = self.characters
+
+        self.emails: dict = {}          # character -> EmailChannel
+        self.email = None               # 兼容旧引用 = 主角色（plana）的邮箱
+        self._last_proactive = 0.0      # 主动说话共享冷却（两个角色一起算）
 
         # 超级模式（桌面端聊天右上角开关）：开 = 数字身体完全权限。
         # 落盘在 state/settings.json，重启后保留（开关本身就是要用户手动关的）。
@@ -63,88 +116,177 @@ class AgentRuntime:
         self.super_mode = False
         self._load_settings()
 
-        # 数字身体（任务队列 + dsh）；on_report 把完成事件送回大脑
+        # 数字身体（任务队列 + dsh）；on_report 把完成事件送回发起者的大脑
         from digital.runtime import DigitalRuntime
         self.digital = DigitalRuntime(
             self.config["digital"], self.state, self.journal,
-            on_report=self._on_digital_report)
+            on_report=self._on_digital_report, registry=self.characters)
         self.digital.super_mode_provider = lambda: self.super_mode
 
         from digital.channels.desktop import DesktopChannel
         self.desktop = DesktopChannel(self.state, self.journal)
         self.router.desktop = self.desktop
-        self.email = None
 
         self._background: list = []
         self._started = False
+        # 两个大脑会在同一时刻落盘（各自轮末），上下文文件是共享的，
+        # 必须串行化，否则 to_thread 的两个写线程会互相截断 JSON。
+        self._save_lock = asyncio.Lock()
+
+    # ---------------------------------------------------------------- 兼容 ----
+    #
+    # 旧代码/测试按单角色写的（runtime.mind、runtime.triggers ...），这里
+    # 把它们指向主角色（plana），行为与多角色化之前一致。
+
+    def _primary(self) -> CharacterRuntime:
+        return self.char_runtime[self.primary_id]
+
+    @property
+    def mind(self):
+        return self._primary().mind
+
+    @property
+    def manager(self):
+        return self._primary().manager
+
+    @property
+    def control_sys_prompt(self) -> str:
+        return self._primary().control_sys_prompt
+
+    @control_sys_prompt.setter
+    def control_sys_prompt(self, value: str) -> None:
+        self._primary().control_sys_prompt = value
+
+    @property
+    def chat_sys_prompt(self) -> str:
+        return self._primary().chat_sys_prompt
+
+    @chat_sys_prompt.setter
+    def chat_sys_prompt(self, value: str) -> None:
+        self._primary().chat_sys_prompt = value
+
+    @property
+    def control_messages(self) -> list:
+        return self._primary().control_messages
+
+    @control_messages.setter
+    def control_messages(self, value: list) -> None:
+        self._primary().control_messages = value
+
+    @property
+    def chat_messages(self) -> list:
+        return self._primary().chat_messages
+
+    @chat_messages.setter
+    def chat_messages(self, value: list) -> None:
+        self._primary().chat_messages = value
+
+    @property
+    def triggers(self) -> asyncio.Queue:
+        return self._primary().triggers
+
+    @property
+    def schedule(self) -> list:
+        return self._primary().schedule
+
+    @schedule.setter
+    def schedule(self, value: list) -> None:
+        self._primary().schedule = value
 
     # ---------------------------------------------------------------- 启动 ----
 
     @classmethod
-    async def create(cls, config: dict | None = None) -> "AgentRuntime":
-        runtime = cls(config)
+    async def create(cls, config: dict | None = None, *,
+                     state_dir=None) -> "AgentRuntime":
+        runtime = cls(config, state_dir=state_dir)
         await runtime._bootstrap()
         return runtime
 
     async def _bootstrap(self) -> None:
-        # 内心世界 + 长期记忆（都是同步 IO，丢线程里加载）
-        self.mind = await asyncio.to_thread(inner_world.InnerWorld)
-        await asyncio.to_thread(self.mind.tick)
-        self.manager = await asyncio.to_thread(memory_utils.MemoryManager)
-        self.mind.manager = self.manager
+        # 老部署的记忆文件直接躺在 memory/ 下：先挪进 memory/plana/（只做一次）
+        await asyncio.to_thread(characters.migrate_legacy_memory, self.config)
+        # 每个角色都先在 token 账本里开一个空池（桌面端 token 面板分列显示）
+        for char in self.characters.all():
+            token_ledger.ensure(char.id)
 
-        inner_block = self.mind.control_context_block()
-        self.control_sys_prompt = ai_utils.control_sys_prompt + (
-            f"\n\n{inner_block}" if inner_block else "")
-        self.chat_sys_prompt = self._compose_chat_prompt(inner_block)
+        # 世界记忆（memory/world.json）全局共享：第一个有 AR 画面的角色建，
+        # 其它角色直接引用同一个对象。按"有 AR 画面的排前面"遍历，
+        # 保证共享世界与视觉记忆的来源角色先初始化。
+        shared_world = None
+        world_dir = str(characters.memory_root(self.config))
+        ordered = sorted(self.characters.all(),
+                         key=lambda char: 0 if char.perceives_ar else 1)
+        for char in ordered:
+            cr = self.char_runtime[char.id]
+            char.memory_path.mkdir(parents=True, exist_ok=True)
+            mind = await asyncio.to_thread(
+                inner_world.InnerWorld, char, registry=self.characters,
+                base_dir=char.memory_dir, world_dir=world_dir,
+                shared_world=shared_world)
+            if shared_world is None and char.perceives_ar:
+                shared_world = mind.world
+            await asyncio.to_thread(mind.tick)
+            manager = await asyncio.to_thread(
+                memory_utils.MemoryManager, char.memory_dir,
+                character=char.id, display_name=char.display_name)
+            mind.manager = manager
+            cr.mind, cr.manager = mind, manager
 
-        # 恢复上下文（跨重启续聊；system 里的记忆/内心是旧快照，刷成当前）
-        self.control_messages = await asyncio.to_thread(
-            ai_utils.load_context, "control_context")
-        if self.control_messages and self.control_messages[0].get("role") == "system":
-            self.control_messages[0]["content"] = self.control_sys_prompt
-        else:
-            self.control_messages = [
-                {"role": "system", "content": self.control_sys_prompt}]
-            await asyncio.to_thread(ai_utils.save_context,
-                                    self.control_messages, "control_context")
+            inner_block = mind.control_context_block()
+            cr.control_sys_prompt = ai_utils.build_control_prompt(
+                char, self.characters) + (
+                f"\n\n{inner_block}" if inner_block else "")
+            cr.chat_sys_prompt = self._compose_chat_prompt(cr, inner_block)
 
-        self.chat_messages = await asyncio.to_thread(
-            ai_utils.load_context, "chat_context")
-        if self.chat_messages and self.chat_messages[0].get("role") == "system":
-            self.chat_messages[0]["content"] = self.chat_sys_prompt
-        else:
-            self.chat_messages = [
-                {"role": "system", "content": self.chat_sys_prompt}]
-            await asyncio.to_thread(ai_utils.save_context,
-                                    self.chat_messages, "chat_context")
+            # 恢复上下文（跨重启续聊；system 里的记忆/内心是旧快照，刷成当前）
+            cr.control_messages = await asyncio.to_thread(
+                ai_utils.load_context, "control_context", char.memory_dir)
+            if cr.control_messages \
+                    and cr.control_messages[0].get("role") == "system":
+                cr.control_messages[0]["content"] = cr.control_sys_prompt
+            else:
+                cr.control_messages = [
+                    {"role": "system", "content": cr.control_sys_prompt}]
+                await asyncio.to_thread(ai_utils.save_context,
+                                        cr.control_messages, "control_context",
+                                        char.memory_dir)
 
-        # 聊天记录从旧上下文回填（只在第一次没有 chat.jsonl 时做）
+            cr.chat_messages = await asyncio.to_thread(
+                ai_utils.load_context, "chat_context", char.memory_dir)
+            if cr.chat_messages and cr.chat_messages[0].get("role") == "system":
+                cr.chat_messages[0]["content"] = cr.chat_sys_prompt
+            else:
+                cr.chat_messages = [
+                    {"role": "system", "content": cr.chat_sys_prompt}]
+                await asyncio.to_thread(ai_utils.save_context,
+                                        cr.chat_messages, "chat_context",
+                                        char.memory_dir)
+
+        # 上下文都恢复完了：第一次启用聊天持久化时回填界面历史
         self._seed_chat_from_context()
 
-        # 邮箱通道（有账号且启用才建；失败不影响其它功能）
-        email_cfg = self.config.get("email") or {}
-        if email_cfg.get("enabled") and email_cfg.get("plana_email"):
-            from digital.channels.email import EmailChannel
-            self.email = EmailChannel(email_cfg, self.state, self.journal,
-                                      self.enqueue_trigger)
-            self.router.email = self.email
+        # 邮箱通道：每个角色一个独立数字身份；授权码没到就只显示"等授权码"
+        self._setup_email()
 
-        # 控制台状态 -> 桌面状态快照（一轮的阶段/决策能实时出现在桌面端）
+        # 控制台状态 -> 桌面状态快照（每轮的阶段/决策能实时出现在桌面端）
         brain_console.set_state_hook(self._mirror_console)
         self.state.update("presence", **self.presence.snapshot())
         self.state.update("digital", enabled=bool(
             self.config["digital"].get("enabled")))
         self.state.update("settings", super_mode=self.super_mode)
-        self.journal.record("runtime", "Agent Runtime 启动",
-                            f"记忆 {len(self.manager.entries)} 条 · "
-                            f"内心 {self.mind.console_note()}",
-                            status="ok")
+        self.journal.record(
+            "runtime", "Agent Runtime 启动",
+            " · ".join(f"{c.display_name} 记忆 "
+                       f"{len(self.char_runtime[c.id].manager.entries)} 条"
+                       for c in self.characters.all()),
+            status="ok")
 
-    def _compose_chat_prompt(self, inner_block: str, memory_prompt: str | None = None) -> str:
-        prompt = ai_utils.chat_sys_prompt
+    def _compose_chat_prompt(self, cr: CharacterRuntime,
+                             inner_block: str,
+                             memory_prompt: str | None = None) -> str:
+        prompt = ai_utils.build_chat_prompt(cr.character, self.characters)
         text = memory_prompt if memory_prompt is not None \
-            else self.manager.get_memory_prompt() if self.manager else ""
+            else cr.manager.get_memory_prompt() if cr.manager else ""
         if text:
             prompt += f"\n\n{text}"
         if inner_block:
@@ -156,12 +298,13 @@ class AgentRuntime:
 
         chat_context 里存的是"喂给模型的整段提示"（带时间/原因/图片），直接
         显示会很脏；这里只抽用户原话（'''...'''）和助手回复，像数字汇报这类
-        内部触发跳过。只在 state.chat 为空时执行一次。
+        内部触发跳过。只在 state.chat 为空时执行一次（用主角色的旧上下文）。
         """
         if self.state.data.get("chat"):
             return
+        cr = self._primary()
         seeded = 0
-        for message in self.chat_messages[1:]:
+        for message in cr.chat_messages[1:]:
             role = message.get("role")
             content = message.get("content")
             if role == "user":
@@ -176,19 +319,63 @@ class AgentRuntime:
                 match = re.search(r"'''(.+?)'''", text, re.S)
                 if match:
                     self.state.push_chat("user", match.group(1).strip(),
-                                         "restored")
+                                         "restored", cr.id, cr.conversation)
                     seeded += 1
                 elif "邮件" in text and "主题：" in text:
                     subject = text.split("主题：", 1)[1].splitlines()[0].strip()
-                    self.state.push_chat("user", f"（邮件）{subject}", "restored")
+                    self.state.push_chat("user", f"（邮件）{subject}", "restored",
+                                         "teacher", cr.conversation)
                     seeded += 1
             elif role == "assistant" and isinstance(content, str) \
                     and content.strip():
-                self.state.push_chat("assistant", content.strip(), "restored")
+                self.state.push_chat("assistant", content.strip(), "restored",
+                                     cr.id, cr.conversation)
                 seeded += 1
         if seeded:
             self.journal.record("runtime", "聊天记录回填",
                                 f"{seeded} 条（来自 chat_context）", status="ok")
+
+    def _setup_email(self) -> None:
+        email_cfg = self.config.get("email") or {}
+        if not email_cfg.get("enabled"):
+            return
+        from digital.channels.email import EmailChannel
+        for char in self.characters.all():
+            key = char.email_key
+            address = str(email_cfg.get(f"{key}_email")
+                          or (email_cfg.get("plana_email")
+                              if char.id == self.primary_id else "") or "")
+            password = str(email_cfg.get(f"{key}_password")
+                           or (email_cfg.get("plana_password")
+                               if char.id == self.primary_id else "") or "")
+            if not address:
+                continue
+            if not password:
+                # 拍板 #5：授权码没到手，通道留桩不启用，状态页如实显示
+                self.state.set_character_inbox(
+                    char.id, address=address, configured=False,
+                    waiting_code=True, unread=0, last=[])
+                self.journal.record(
+                    "mail", f"{char.display_name}的邮箱通道待启用",
+                    f"{address} 缺少授权码（email.{key}_password 为空）",
+                    status="warn", character=char.id)
+                continue
+            channel = EmailChannel(
+                email_cfg, self.state, self.journal,
+                self._email_trigger_for(char.id), character=char)
+            self.emails[char.id] = channel
+        self.email = self.emails.get(self.primary_id)
+        self.router.email = self.email
+        self.router.emails = dict(self.emails)
+
+    def _email_trigger_for(self, char_id: str):
+        def enqueue(kind: str, **payload):
+            self.enqueue_trigger(kind, character=char_id, **payload)
+        return enqueue
+
+    def email_for(self, character) -> object | None:
+        char_id = getattr(character, "id", character)
+        return self.emails.get(char_id)
 
     # ---------------------------------------------------------------- 设置 ----
 
@@ -232,8 +419,8 @@ class AgentRuntime:
             return
         self._started = True
         await self.digital.start()
-        if self.email is not None:
-            self._background.append(asyncio.create_task(self.email.serve()))
+        for channel in self.emails.values():
+            self._background.append(asyncio.create_task(channel.serve()))
         await asyncio.gather(
             self.presence.serve(),
             self.state.serve(),
@@ -260,8 +447,18 @@ class AgentRuntime:
             text = str(command.get("text", "")).strip()
             if not text:
                 return
-            self.state.push_chat("user", text, "desktop")
-            self.enqueue_trigger("desktop_message", text=text)
+            conversation = str(command.get("conversation") or "").strip()
+            if conversation == "group":
+                await self.teacher_group_message(text)
+            else:
+                char = self.characters.maybe(
+                    conversation.replace("_dm", "")
+                    if conversation.endswith("_dm") else None
+                ) or self.characters.get()
+                self.state.push_chat("user", text, "desktop", "teacher",
+                                     char.conversation)
+                self.enqueue_trigger("desktop_message", character=char.id,
+                                     text=text, conversation=char.conversation)
         elif kind == "approve":
             await self.digital.approve(str(command.get("id", "")))
         elif kind == "reject":
@@ -273,7 +470,8 @@ class AgentRuntime:
                 kind=str(command.get("kind", "observe")),
                 title=str(command.get("title", "")),
                 prompt=str(command.get("prompt", "")),
-                source={"kind": "desktop"})
+                source={"kind": "desktop"},
+                character=str(command.get("character") or self.primary_id))
         elif kind == "ping":
             self.state.mark_desktop_seen()
         elif kind == "super_mode":
@@ -283,20 +481,137 @@ class AgentRuntime:
 
     # ---------------------------------------------------------------- 触发 ----
 
-    def enqueue_trigger(self, kind: str, **payload) -> None:
-        """把一条外部事件送进大脑（非阻塞；大脑在自己的节奏里消费）。"""
-        item = {"kind": str(kind), **payload}
-        self.triggers.put_nowait(item)
+    def _cr(self, character=None) -> CharacterRuntime:
+        if getattr(character, "id", None):
+            return self.char_runtime[self.characters.get(character.id).id]
+        char = self.characters.get(character)
+        return self.char_runtime[char.id]
 
-    def take_trigger(self) -> dict | None:
-        try:
-            return self.triggers.get_nowait()
-        except asyncio.QueueEmpty:
-            return None
+    def group_members(self) -> list[CharacterRuntime]:
+        return [self.char_runtime[char.id]
+                for char in self.characters.group_members()]
+
+    def enqueue_trigger(self, kind: str, character=None, **payload) -> None:
+        """把一条外部事件送进某个角色的大脑（非阻塞）。
+
+        character 缺省时按类型路由：群聊消息发给所有群成员，其它给主角色。
+        """
+        kind = str(kind)
+        if character is None:
+            if kind in GROUP_TRIGGERS:
+                for cr in self.group_members():
+                    self._enqueue(cr, kind, **payload)
+                return
+            character = self.primary_id
+        self._enqueue(self._cr(character), kind, **payload)
+
+    def _enqueue(self, cr: CharacterRuntime, kind: str, **payload) -> None:
+        """能力位过滤 + 入队（阿罗娜没有 AR 感知，AR 事件永远不进她的队列）。"""
+        char = cr.character
+        if kind in AR_TRIGGERS and not char.perceives_ar:
+            return
+        if kind in GROUP_TRIGGERS and not char.perceives_group:
+            return
+        if kind == "desktop_message" and not char.perceives_desktop:
+            return
+        item = {"kind": kind, "character": char.id, **payload}
+        cr.triggers.put_nowait(item)
+
+    def take_trigger(self, character=None) -> dict | None:
+        return self._cr(character).take_trigger()
+
+    async def teacher_group_message(self, text: str) -> None:
+        """老师在群里的发言：进每条可见上下文，并同时触发所有群成员。"""
+        text = str(text or "").strip()
+        if not text:
+            return
+        self.state.push_chat("user", text, "desktop", "teacher", "group")
+        for cr in self.group_members():
+            self._append_chat_context(
+                cr, f"【老师在群里说】\n{text}", "group_teacher")
+            self.enqueue_trigger("group_message", character=cr.id, text=text)
+
+    def _append_chat_context(self, cr: CharacterRuntime, text: str,
+                             source: str) -> None:
+        """把一条"别人说的话"按来源标注塞进该角色的合并 chat 上下文。"""
+        cr.chat_messages.append({"role": "user", "content": text,
+                                 "source": source})
+
+    async def broadcast_group_utterance(self, speaker: CharacterRuntime,
+                                        text: str) -> None:
+        """一个角色在群里说话了：记进其他群成员的上下文，并触发他们（拌嘴）。"""
+        for cr in self.group_members():
+            if cr.id == speaker.id:
+                continue
+            self._append_chat_context(
+                cr, f"【{speaker.display_name}在群里说】\n{text}", "group_peer")
+            self.enqueue_trigger("group_bicker", character=cr.id, text=text,
+                                 speaker=speaker.id)
 
     def _on_digital_report(self, task: dict) -> None:
-        """数字身体干完活 -> 触发一轮汇报（不抢用户说话，普通优先级）。"""
-        self.enqueue_trigger("digital_report", task=task)
+        """数字身体干完活 -> 只触发发起者的那一轮汇报。"""
+        self.enqueue_trigger("digital_report", character=task.get("character"),
+                             task=task)
+
+    # ---------------------------------------------------------------- 说话 ----
+
+    async def speak(self, text: str, *, character=None,
+                    conversation: str | None = None,
+                    source: str = "auto", urgency: str = "normal",
+                    destination: str | None = None) -> bool:
+        """统一出口：路由 + 群聊广播（拌嘴素材）。返回是否投递成功。"""
+        cr = self._cr(character)
+        char_id, conv = conversation_of(cr.id, conversation)
+        if destination == "group" and cr.character.perceives_group:
+            conv = "group"
+        elif destination == "dm":
+            conv = cr.conversation
+        if conv == "group" and not cr.character.perceives_group:
+            conv = cr.conversation
+        delivered = await self.router.speak(
+            text, character=cr.id, conversation=conv, source=source,
+            urgency=urgency, destination=destination)
+        if conv == "group" and str(text or "").strip():
+            await self.broadcast_group_utterance(cr, str(text).strip())
+        return delivered
+
+    def proactive_ready(self) -> bool:
+        """主动说话共享冷却：任一人主动开口都会重置两人的计时。"""
+        return (time.time() - self._last_proactive) >= self._proactive_cooldown()
+
+    def mark_proactive(self) -> None:
+        self._last_proactive = time.time()
+
+    def _proactive_cooldown(self) -> float:
+        try:
+            value = float((self.config.get("llm") or {}).get(
+                "proactive_cooldown_sec", 45.0) or 0.0)
+        except (TypeError, ValueError):
+            value = 45.0
+        return max(0.0, value)
+
+    def duty_character(self) -> CharacterRuntime:
+        """自发任务值日表：今天轮到谁，谁才可以自己找活干。"""
+        ids = self.characters.ids()
+        if len(ids) <= 1:
+            return self._cr(ids[0] if ids else None)
+        try:
+            allowed = (self.config.get("digital") or {}).get(
+                "self_initiated", {}).get("duty") or ids
+            allowed = [characters.normalize_id(item)
+                       for item in allowed if characters.normalize_id(item) in ids]
+        except (AttributeError, TypeError):
+            allowed = ids
+        if not allowed:
+            allowed = ids
+        return self._cr(allowed[date.today().toordinal() % len(allowed)])
+
+    def self_initiated_allowed(self, character=None) -> bool:
+        """自发任务：总开关 + 今天轮到这个角色值班（值日表）。"""
+        settings = (self.config.get("digital") or {}).get("self_initiated") or {}
+        if not settings.get("enabled", True):
+            return False
+        return self.duty_character().id == self._cr(character).id
 
     # ---------------------------------------------------------------- 提示块 ----
 
@@ -324,44 +639,72 @@ class AgentRuntime:
 
     # ---------------------------------------------------------------- 邮件 ----
 
-    async def send_mail(self, subject: str, text: str) -> bool:
-        """普拉娜主动给老师发邮件（大脑的 mail 行为出口）。
+    async def send_mail(self, subject: str, text: str, *,
+                        character=None) -> bool:
+        """角色主动给老师发邮件（大脑的 mail 行为出口）。
 
-        正文由对话模型用她的口吻写好再传进来；这里只负责递送、记日志，
+        正文由对话模型用她自己的口吻写好再传进来；这里只负责递送、记日志，
         并把"我发了封信"留在桌面聊天记录里，方便回看。
         """
-        if self.email is None:
-            self.journal.record("mail", "发信失败", "邮箱通道未配置", status="error")
+        cr = self._cr(character)
+        channel = self.emails.get(cr.id)
+        if channel is None:
+            self.journal.record("mail", "发信失败",
+                                f"{cr.display_name}的邮箱通道未配置",
+                                status="error", character=cr.id)
             return False
-        sent = await self.email.send_mail(subject, text)
+        sent = await channel.send_mail(subject, text)
         if sent:
-            self.state.push_chat("assistant", f"（邮件）{subject}\n{text}", "email")
+            self.state.push_chat("assistant", f"（邮件）{subject}\n{text}",
+                                 "email", cr.id, cr.conversation)
         return sent
 
     # ---------------------------------------------------------------- 记忆 ----
 
-    def refresh_chat_prompt(self) -> None:
-        """记忆/内心变化后重建对话 system prompt（下一轮生效）。"""
-        inner_block = self.mind.control_context_block() if self.mind else ""
-        self.chat_sys_prompt = self._compose_chat_prompt(inner_block)
-        if self.chat_messages and self.chat_messages[0].get("role") == "system":
-            self.chat_messages[0] = {"role": "system",
-                                     "content": self.chat_sys_prompt}
+    def refresh_chat_prompt(self, character=None) -> None:
+        """记忆/内心变化后重建对话 system prompt（下一轮生效）。
+
+        character 缺省 = 所有角色（记忆抽取/反思通常只动一个，调用方传 id）。
+        """
+        targets = [self._cr(character)] if character is not None \
+            else list(self.char_runtime.values())
+        for cr in targets:
+            inner_block = cr.mind.control_context_block() if cr.mind else ""
+            cr.chat_sys_prompt = self._compose_chat_prompt(cr, inner_block)
+            if cr.chat_messages and cr.chat_messages[0].get("role") == "system":
+                cr.chat_messages[0] = {"role": "system",
+                                       "content": cr.chat_sys_prompt}
 
     async def save(self) -> None:
-        """一轮结束：上下文 + 内心状态落盘。"""
-        await asyncio.to_thread(ai_utils.save_context,
-                                self.control_messages, "control_context")
-        await asyncio.to_thread(ai_utils.save_context,
-                                self.chat_messages, "chat_context")
-        await asyncio.to_thread(self.mind.save)
-        self.state.flush()
+        """一轮结束：所有角色的上下文 + 内心状态落盘（多大脑串行）。"""
+        async with self._save_lock:
+            for char in self.characters.all():
+                cr = self.char_runtime[char.id]
+                if cr.manager is None:
+                    continue
+                # 深拷贝：另一个大脑可能正在往自己的上下文里追加消息，
+                # to_thread 的写线程不能直接迭代会变的 list。
+                control = copy.deepcopy(cr.control_messages)
+                chat = copy.deepcopy(cr.chat_messages)
+                await asyncio.to_thread(ai_utils.save_context,
+                                        control, "control_context",
+                                        char.memory_dir)
+                await asyncio.to_thread(ai_utils.save_context,
+                                        chat, "chat_context",
+                                        char.memory_dir)
+                await asyncio.to_thread(cr.mind.save)
+            self.state.flush()
 
-    # ---------------------------------------------------------------- 镜像 ----
+    # ---------------------------------------------------------------- 状态 ----
+
+    def update_brain(self, character, **fields) -> None:
+        self.state.set_brains(getattr(character, "id", character), **fields)
 
     def _mirror_console(self, payload: dict) -> None:
-        """控制台状态机 -> state.brain（桌面端状态总览用）。"""
-        self.state.update("brain", **payload)
-        if "mood" in payload:
-            self.presence.set_mood(str(payload["mood"]))
-            self.state.update("presence", mood=str(payload["mood"]))
+        """控制台状态机 -> state.brains（桌面端按角色显示当前轮）。"""
+        data = dict(payload or {})
+        char_id = data.pop("character", "") or self.primary_id
+        self.state.set_brains(char_id, **data)
+        if "mood" in data and data["mood"]:
+            self.presence.set_mood(str(data["mood"]))
+            self.state.update("presence", mood=str(data["mood"]))

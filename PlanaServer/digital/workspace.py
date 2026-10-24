@@ -26,13 +26,14 @@ from pathlib import Path
 
 from relay.log_util import log
 
-from digital.dsh import git_identity_env, resolve_git_identity
+from digital.dsh import git_author_env, git_push_env, resolve_git_identity
 
 STATE_DIR = Path(__file__).resolve().parent.parent / "state"
 
 
 class Workspace:
     def __init__(self, cfg: dict):
+        self.cfg = cfg
         self.root = Path(str(cfg.get("workspace_root", r"C:\Users\lemon\PlanaWork")))
         self.repo = Path(str(cfg.get("repo", r"E:\PlanaClient")))
         self.base = str(cfg.get("base_branch", "main"))
@@ -86,6 +87,10 @@ class Workspace:
 
     # ---------------------------------------------------------------- 任务 ----
 
+    def identity_for(self, task: dict) -> dict:
+        """任务级 git 身份：task.agent（阿罗娜的任务 → "Arona"）优先。"""
+        return resolve_git_identity(self.cfg, task.get("agent"))
+
     async def prepare(self, task: dict) -> str:
         """为任务准备 cwd：代码任务用 worktree，其它用主仓库（只读）。
 
@@ -129,7 +134,7 @@ class Workspace:
             return {"branch": branch, "files": [], "diffstat": "",
                     "commit": "", "patch": "", "note": "没有改动"}
         self._git(self.tree, "add", "-A")
-        ident = git_identity_env(self.ident)
+        ident = git_author_env(self.identity_for(task))
         author = ["-c", f"user.name={ident.get('GIT_AUTHOR_NAME', 'Plana')}",
                   "-c", f"user.email={ident.get('GIT_AUTHOR_EMAIL', 'plana@local')}"]
         commit = self._git(self.tree, *author,
@@ -163,13 +168,15 @@ class Workspace:
         """把任务分支推到 GitHub（只在 git_identity 配了 token 时可用）。
 
         认证走当前角色自己的 PAT（pushurl 改 HTTPS + extraheader，见
-        dsh.git_identity_env），推的是 origin 上的任务分支，永远不碰
-        main。返回 {"ok", "error"}。
+        dsh.git_push_env），推的是 origin 上的任务分支，永远不碰 main。
+        返回 {"ok", "error"}。
         """
         if task.get("kind") != "code" or not self.ready:
             return {"ok": False, "error": "非代码任务或工作区未就绪"}
-        ident = git_identity_env(self.ident)
-        if "DIGITAL_GITHUB_TOKEN" not in ident:
+        self_ident = self.identity_for(task)
+        ident = git_push_env(self_ident,
+                             str(self_ident.get("base_repo", "") or self.cfg.get("repo", "")))
+        if not ident.get("GIT_CONFIG_VALUE_1"):
             return {"ok": False, "error": "git_identity 未配置 token"}
         branch = task.get("branch") or f"digital/{task['id']}"
         env = dict(os.environ)

@@ -20,12 +20,20 @@ import threading
 import time
 from pathlib import Path
 
+import characters
 from relay import tokens as token_ledger
 
 STATE_DIR = Path(__file__).resolve().parent.parent / "state"
 
-CHAT_MAX = 60            # 桌面聊天窗口保留的消息条数
+CHAT_MAX = 240           # 桌面聊天窗口保留的消息条数（3 个会话共用这个上限）
 FLUSH_MIN_INTERVAL = 0.4  # 两次落盘的最小间隔（秒），避免高频更新打盘
+
+
+def conversation_of(character: str | None, conversation: str | None = None) -> tuple[str, str]:
+    """归一化消息归属：缺 character -> plana；缺 conversation -> 该角色的私信。"""
+    char_id = characters.normalize_id(character)
+    text = str(conversation or "").strip()
+    return char_id, (text or f"{char_id}_dm")
 
 
 class CommandInbox:
@@ -80,7 +88,8 @@ class StateHub:
         self._dirty = False
         self.data: dict = {
             "presence": {},
-            "brain": {},
+            "brain": {},       # 兼容旧 UI：镜像主角色（plana）的当前轮
+            "brains": {},      # 每个角色一份：{plana: {...}, arona: {...}}
             "digital": {},
             "workspace": {},
             "inbox": {},
@@ -111,6 +120,11 @@ class StateHub:
             except ValueError:
                 continue
             if isinstance(item, dict) and item.get("text"):
+                # 旧条目没有 character/conversation：按 plana 的私信补上
+                char_id, conversation = conversation_of(
+                    item.get("character"), item.get("conversation"))
+                item["character"] = char_id
+                item["conversation"] = conversation
                 messages.append(item)
         # 文件太长就顺手裁掉旧的一半（只在启动时做，避免运行时写放大）
         if len(lines) > CHAT_MAX * 2:
@@ -142,13 +156,51 @@ class StateHub:
             self.data["approvals"] = list(items)
             self._dirty = True
 
-    def push_chat(self, role: str, text: str, source: str = "") -> None:
-        """桌面聊天窗口的一条消息（role: user/assistant），并落盘。"""
+    def set_brains(self, character: str, **fields) -> None:
+        """写某个角色的当前轮状态（桌面端按会话显示"正在想……"）。
+
+        plana 同时镜像进旧 `brain` 段：老 UI / 老脚本不用改。
+        """
+        char_id = characters.normalize_id(character)
+        with self._lock:
+            brains = self.data.setdefault("brains", {})
+            entry = brains.setdefault(char_id, {})
+            entry.update(fields)
+            entry["updated"] = time.time()
+            if char_id == characters.LEGACY_CHARACTER_ID:
+                self.data.setdefault("brain", {}).update(fields)
+                self.data["brain"]["updated"] = entry["updated"]
+            self._dirty = True
+
+    def set_character_inbox(self, character: str, **fields) -> None:
+        """按角色写收件箱快照；plana 同时镜像到旧的顶层字段。"""
+        char_id = characters.normalize_id(character)
+        with self._lock:
+            inbox = self.data.setdefault("inbox", {})
+            characters_map = inbox.setdefault("characters", {})
+            entry = characters_map.setdefault(char_id, {})
+            entry.update(fields)
+            entry["updated"] = time.time()
+            if char_id == characters.LEGACY_CHARACTER_ID:
+                inbox.update(fields)
+            self._dirty = True
+
+    def push_chat(self, role: str, text: str, source: str = "",
+                  character: str | None = None,
+                  conversation: str | None = None) -> None:
+        """桌面聊天窗口的一条消息（role: user/assistant），并落盘。
+
+        character/conversation 决定它属于哪个角色的哪条会话流水；缺省是
+        plana 的私信（旧调用行为不变）。模型上下文不按会话拆——每条消息
+        都进对应角色那一条合并上下文（见 runtime/runtime.py）。
+        """
         text = str(text or "").strip()
         if not text:
             return
+        char_id, conversation = conversation_of(character, conversation)
         entry = {"role": str(role), "text": text,
-                 "source": str(source), "ts": time.time()}
+                 "source": str(source), "ts": time.time(),
+                 "character": char_id, "conversation": conversation}
         with self._lock:
             chat = self.data.setdefault("chat", [])
             chat.append(entry)

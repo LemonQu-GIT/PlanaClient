@@ -55,34 +55,42 @@ def estimate_messages_tokens(messages) -> int:
     return total
 
 
-def record_llm_usage(prompt: int, completion: int) -> None:
-    """记账一次请求（真实 usage 或估算值，调用方决定）。"""
+def record_llm_usage(prompt: int, completion: int,
+                     character: str | None = None) -> None:
+    """记账一次请求（真实 usage 或估算值，调用方决定）。
+
+    character 缺省 = plana（旧调用行为不变）；多角色时各记各的池。
+    """
     with _lock:
         _stats["prompt"] += max(0, int(prompt))
         _stats["completion"] += max(0, int(completion))
         _stats["requests"] += 1
-    # 同步进两类 token 账本的 ollama 栏（state/tokens.json，桌面端展示）
-    tokens.add("ollama", prompt=prompt, completion=completion, requests=1)
+    # 同步进 token 账本的 ollama 栏（state/tokens.json，桌面端展示）
+    tokens.add("ollama", prompt=prompt, completion=completion, requests=1,
+               character=character)
 
 
 def record_response_usage(response, prompt_est: int = 0,
-                          completion_est: int = 0) -> None:
+                          completion_est: int = 0,
+                          character: str | None = None) -> None:
     """非流式响应记账：优先取 response.usage，没有则退回调用方给的估算值。"""
     usage = getattr(response, "usage", None)
     if usage is not None and (getattr(usage, "total_tokens", 0) or 0):
         record_llm_usage(getattr(usage, "prompt_tokens", 0) or 0,
-                         getattr(usage, "completion_tokens", 0) or 0)
+                         getattr(usage, "completion_tokens", 0) or 0,
+                         character=character)
     else:
-        record_llm_usage(prompt_est, completion_est)
+        record_llm_usage(prompt_est, completion_est, character=character)
 
 
-def record_chunk_usage(chunk) -> int | None:
+def record_chunk_usage(chunk, character: str | None = None) -> int | None:
     """流式 chunk 记账：部分兼容端点在最后一个 chunk（choices 为空）附带
     usage。带有效 usage 返回 1（调用方据此跳过估算），否则 None。"""
     usage = getattr(chunk, "usage", None)
     if usage is not None and (getattr(usage, "total_tokens", 0) or 0):
         record_llm_usage(getattr(usage, "prompt_tokens", 0) or 0,
-                         getattr(usage, "completion_tokens", 0) or 0)
+                         getattr(usage, "completion_tokens", 0) or 0,
+                         character=character)
         return 1
     return None
 

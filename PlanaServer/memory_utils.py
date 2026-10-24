@@ -23,14 +23,17 @@ _ENTRY_RE = re.compile(r"^- \[(\d+)\]\[(\w+)\]\[(\d{4}-\d{2}-\d{2})\] (.+)$")
 _PLAIN_RE = re.compile(r"^- (.+)$")
 
 _MD_HEADER = """\
-# 普拉娜的长期记忆
+# {name}的长期记忆
 
 <!-- 每行一条，格式：- [重要度1-10][类型][日期] 内容；可直接手动增删改，重启后生效 -->
 """
 
 
 class MemoryManager:
-    def __init__(self, path: str | None = None):
+    def __init__(self, path: str | None = None, *,
+                 character: str = "plana", display_name: str = "普拉娜"):
+        self.character = str(character or "plana")
+        self.display_name = str(display_name or "普拉娜")
         self.path = path or config["llm"].get("memory_dir", "./memory")
         self.memory_file = os.path.join(self.path, "memory.md")
         self.entries: list[dict] = []
@@ -96,7 +99,7 @@ class MemoryManager:
                          f"memory.md", "INFO", save=False)
 
     def save(self):
-        lines = [_MD_HEADER, ""]
+        lines = [_MD_HEADER.replace("{name}", self.display_name), ""]
         for m in sorted(self.entries,
                         key=lambda x: (-x["importance"], x["created"])):
             lines.append(
@@ -117,7 +120,7 @@ class MemoryManager:
                                  key=lambda x: (-x["importance"],
                                                 x["created"]))]
         return ("[长期记忆]\n"
-                "以下是你真实记得的关于先生（用户）的事，"
+                "以下是你真实记得的关于老师（用户）的事，"
                 "对话时可以自然引用，但不要逐条复述：\n" + "\n".join(lines))
 
     # ---------- 抽取 ----------
@@ -133,7 +136,7 @@ class MemoryManager:
 
         mem_sys_prompt = f"""你是一个AI伙伴的长期记忆管理器。
 你的任务是从用户和AI的对话中提取值得长期保存的信息。
-注意：AI伙伴是《蔚蓝档案》中的普拉娜，会把用户称作"先生"。因此"先生"实际是指用户本人。你可能需要把所有的"先生"换成"用户"以便长期记忆的保存。
+注意：AI伙伴是《蔚蓝档案》中的{self.display_name}，会把用户称作"老师"（旧文本里也可能写作"先生"）。因此"老师/先生"实际是指用户本人。你可能需要把所有的"老师/先生"换成"用户"以便长期记忆的保存。
 应该保存：
 - 用户身份信息
 - 用户长期兴趣
@@ -166,7 +169,7 @@ class MemoryManager:
             {"role": "system", "content": mem_sys_prompt},
             {"role": "user",
              "content": f"用户输入：{userInput}\nAI回复：{llmInput}"},
-        ])
+        ], character=self.character)
 
         if not reply:
             return []

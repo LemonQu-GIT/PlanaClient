@@ -71,9 +71,13 @@ class WorldMemory:
     """房间实体表 + 观测合并 + 给 LLM 的文本摘要。"""
 
     def __init__(self, base_dir: str | None = None,
-                 room_id: str | None = None):
+                 room_id: str | None = None, character=None):
         self.base = base_dir or str(
             config.get("llm", {}).get("memory_dir", "./memory"))
+        # 世界记忆是共享的，但"眼睛"属于有 AR 画面的那个角色（普拉娜）；
+        # character 只用于提示词里的人称，不影响数据归属。
+        self.character = character
+        self.display_name = str(getattr(character, "display_name", "") or "普拉娜")
         os.makedirs(self.base, exist_ok=True)
         self.path = os.path.join(self.base, _FILE)
         self._lock = threading.RLock()
@@ -288,10 +292,11 @@ class WorldMemory:
         try:
             reply = ai_utils.generate_response([
                 {"role": "system",
-                 "content": "你是普拉娜的眼睛，负责把检测框翻译成简短的物体描述。"},
+                 "content": f"你是{self.display_name}的眼睛，负责把检测框翻译成简短的物体描述。"},
                 {"role": "user", "content": [
                     {"type": "text", "text": prompt},
-                    ai_utils.image_part(base64.b64decode(image_b64))]}])
+                    ai_utils.image_part(base64.b64decode(image_b64))]}],
+                character="plana")
             parsed = ai_utils.format_response(reply or "")
         except Exception as error:
             ai_utils.log(f"world: 语义扫描失败（只保留类别/坐标）: {error}",

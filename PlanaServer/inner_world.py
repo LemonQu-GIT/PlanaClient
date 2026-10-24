@@ -51,6 +51,7 @@ import time
 from datetime import datetime
 
 import ai_utils
+import characters
 from world_memory import WorldMemory
 
 config = ai_utils.config
@@ -603,12 +604,20 @@ class VisualMemory:
     工具按日期/关键词检索。低重要度旧条目按保留期淘汰。
     """
 
-    def __init__(self, data: list | None = None):
+    def __init__(self, data: list | None = None, base_dir: str | None = None,
+                 read_only: bool = False):
         self.entries: list[dict] = list(data or [])
         self.last_snapshot_ts: float = 0.0
+        # 每个角色自己的 visual/；read_only 用于"复用别人的视觉记忆"
+        # （阿罗娜看普拉娜看过的画面：只读，绝不 prune/覆盖对方的相册）
+        self.base_dir = str(base_dir) if base_dir else None
+        self.read_only = bool(read_only)
+
+    def _base(self) -> str:
+        return self.base_dir or config["llm"].get("memory_dir", "./memory")
 
     def _paths(self) -> tuple[str, str]:
-        base = config["llm"].get("memory_dir", "./memory")
+        base = self._base()
         return (os.path.join(base, _SCENES_FILE),
                 os.path.join(base, _ALBUM_DIR))
 
@@ -623,6 +632,8 @@ class VisualMemory:
             pass
 
     def save(self) -> None:
+        if self.read_only:
+            return
         path, album = self._paths()
         os.makedirs(album, exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
@@ -640,6 +651,8 @@ class VisualMemory:
         entry = {"t": datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M"),
                  "day": dt.strftime("%Y-%m-%d"), "hm": dt.strftime("%H:%M"),
                  "desc": str(desc).strip(), "imp": int(importance), "img": None}
+        if self.read_only:
+            return entry
         if frame and importance >= _cfg("album_importance"):
             name = dt.strftime("%Y%m%d_%H%M%S") + ".jpg"
             try:
@@ -719,15 +732,16 @@ class Reflections:
     这就是 Experience → Reflection → Memory → Policy Update 里的最后一环。
     """
 
-    def __init__(self, policies: list | None = None):
+    def __init__(self, policies: list | None = None, base_dir: str | None = None):
         self.policies: list[dict] = list(policies or [])
+        self.base_dir = str(base_dir) if base_dir else None
 
     def to_dict(self) -> dict:
         return {"policies": self.policies}
 
     def _path(self) -> str:
-        return os.path.join(config["llm"].get("memory_dir", "./memory"),
-                            _REFLECTIONS_FILE)
+        base = self.base_dir or config["llm"].get("memory_dir", "./memory")
+        return os.path.join(base, _REFLECTIONS_FILE)
 
     def add(self, what: str, learned: str | None, policy: str | None) -> None:
         """记录一次反思：原文落 reflections.md，准则进 policies（模糊去重）。"""
@@ -769,19 +783,30 @@ class Reflections:
 class InnerWorld:
     """六个子系统的聚合门面：加载/落盘、事件入口、提示词组装、LLM 反思与观察。
 
-    ai_main 持有一个实例；模块级 get_world() 供 recall_scenes 工具迟到取用。
+    Phase 0：每个角色一个实例（情绪/关系/时间感/反思/好奇各一套），
+    `character` 决定记忆目录、显示名与"好奇/观察"是否开启；世界记忆默认
+    共享同一个 WorldMemory（memory/world.json），可由 runtime 注入。
     """
 
-    def __init__(self):
-        base = config["llm"].get("memory_dir", "./memory")
+    def __init__(self, character=None, *, registry=None,
+                 base_dir: str | None = None, world_dir: str | None = None,
+                 shared_world=None):
+        registry = registry or characters.load()
+        self.character = character or registry.get()
+        self.char_id = self.character.id
+        self.display_name = self.character.display_name
+        self.curiosity_enabled = bool(self.character.curiosity)
+        self.observe_enabled = bool(self.character.observe)
+        base = str(base_dir or self.character.memory_dir)
         os.makedirs(base, exist_ok=True)
         os.makedirs(os.path.join(base, _VISUAL_DIR), exist_ok=True)
+        self.base_dir = base
 
         state = self._read_json(os.path.join(base, _INNER_STATE_FILE))
         self.emotions = Emotions(state.get("emotions"))
         self.relationship = Relationship(
             state.get("relationship"), seed_entries=self._count_memories())
-        self.reflections = Reflections(state.get("policies"))
+        self.reflections = Reflections(state.get("policies"), base_dir=base)
         # 一次性备注标记跨重启保留（当天内不重复打扰）；TimeSense 共享同一 dict
         self._noted_flags: dict = state.get("noted_flags") or {}
 
@@ -791,14 +816,28 @@ class InnerWorld:
         self.curiosity = CuriosityBoard(curiosity.get("questions"))
         self.curiosity.load_timers(curiosity)
 
-        self.visual = VisualMemory()
+        # 视觉记忆：自己的 visual/；配置了 visual_from 时只读复用别人的
+        # （阿罗娜复用普拉娜的快照，省一次视觉 LLM 调用）
+        visual_source = self.character.visual_from
+        if visual_source and visual_source != self.char_id:
+            source = registry.get(visual_source)
+            self.visual = VisualMemory(base_dir=source.memory_path,
+                                       read_only=True)
+        else:
+            self.visual = VisualMemory(base_dir=base)
         self.visual.load()
 
-        self.manager = None   # ai_main 注入 MemoryManager，解答好奇问题时写记忆
-        # 世界记忆：房间实体 + 空间坐标（world.json，与 memory.md 分开）
-        self.world = WorldMemory()
-        global _WORLD
-        _WORLD = self
+        self.manager = None   # runtime 注入 MemoryManager，解答好奇问题时写记忆
+        # 世界记忆：房间实体 + 空间坐标（world.json，与 memory.md 分开，全局共享）
+        if shared_world is not None:
+            self.world = shared_world
+        else:
+            root = str(world_dir or config["llm"].get("memory_dir", "./memory"))
+            self.world = WorldMemory(root, character=self.character)
+        _WORLDS[self.char_id] = self
+        if self.character.perceives_ar:
+            global _WORLD
+            _WORLD = self
 
     # ---------- 存取 ----------
 
@@ -810,17 +849,16 @@ class InnerWorld:
         except (OSError, json.JSONDecodeError):
             return {}
 
-    @staticmethod
-    def _count_memories() -> int:
+    def _count_memories(self) -> int:
         try:
-            base = config["llm"].get("memory_dir", "./memory")
-            with open(os.path.join(base, "memory.md"), "r", encoding="utf-8") as f:
+            with open(os.path.join(self.base_dir, "memory.md"), "r",
+                      encoding="utf-8") as f:
                 return sum(1 for line in f if line.startswith("- ["))
         except OSError:
             return 0
 
     def save(self) -> None:
-        base = config["llm"].get("memory_dir", "./memory")
+        base = self.base_dir
         state = {"emotions": self.emotions.to_dict(),
                  "relationship": self.relationship.to_dict(),
                  "policies": self.reflections.policies,
@@ -855,7 +893,7 @@ class InnerWorld:
     # ---------- 提示词组装 ----------
 
     def _inner_block(self) -> str:
-        parts = [f"[普拉娜的内心状态（持续存在，不是每轮重置）]\n{self.emotions.describe()}",
+        parts = [f"[{self.display_name}的内心状态（持续存在，不是每轮重置）]\n{self.emotions.describe()}",
                  f"[你和老师的关系]\n{self.relationship.describe()}"]
         habits = self.time.describe()
         if habits:
@@ -951,31 +989,39 @@ class InnerWorld:
     # ---------- 空闲轮：观察（情景记忆 + 好奇扫描，一次 LLM 调用）----------
 
     def observe_due(self, now: float | None = None) -> bool:
-        if not _cfg("enabled"):
+        if not _cfg("enabled") or not self.observe_enabled:
             return False
         now = now or time.time()
         return (now - self.visual.last_snapshot_ts >= _cfg("visual_snapshot_sec")
-                or now - self.curiosity.last_scan_ts >= _cfg("curiosity_scan_sec"))
+                or (self.curiosity_enabled
+                    and now - self.curiosity.last_scan_ts
+                    >= _cfg("curiosity_scan_sec")))
 
     def observe(self, frame: bytes) -> dict:
         """看一眼画面：写情景记忆 + 扫描好奇点。同步函数（to_thread 调用）。
 
         返回 {"scene": entry|None, "new_questions": [str], "confirmed": [id]}。
         """
-        if not _cfg("enabled"):
+        if not _cfg("enabled") or not self.observe_enabled:
+            return {"scene": None, "new_questions": [], "confirmed": []}
+        if self.visual.read_only:
+            # 复用别人视觉记忆的角色不自己看图（没有身体/画面）
             return {"scene": None, "new_questions": [], "confirmed": []}
         now = time.time()
-        qs = self.curiosity.open_questions()
+        qs = self.curiosity.open_questions() if self.curiosity_enabled else []
         qs_text = "\n".join(
             f"- id={q['id']}：{q['question']}（见过{q.get('seen_count', 0)}次）"
             for q in qs[:8]) or "（还没有）"
         memory = self.manager.get_memory_prompt() if self.manager else ""
         memory = memory[:4000]
 
-        sys_prompt = (
-            "你是普拉娜的眼睛与好奇心。普拉娜是《蔚蓝档案》中什亭之匣的OS，"
-            "一个安静、话少、有点毒舌的白色头发少女AI，挂在老师的手机AR画面里。"
-            "这是她此刻看到的画面：老师面前的真实环境 + 她自己的虚拟形象。")
+        if self.character.perceives_ar:
+            eye_desc = (f"你是{self.display_name}的眼睛与好奇心。{self.display_name}"
+                        "挂在老师的手机AR画面里，这是她此刻看到的画面："
+                        "老师面前的真实环境 + 她自己的虚拟形象。")
+        else:
+            eye_desc = f"你是{self.display_name}的眼睛与好奇心。"
+        sys_prompt = eye_desc
         user_prompt = (
             f"现在是 {datetime.now().strftime('%Y-%m-%d %H:%M')}。\n"
             f"[你的长期记忆（已知信息）]\n{memory or '（空）'}\n"
@@ -987,7 +1033,7 @@ class InnerWorld:
             "那句话，不要编号）。没有就给空列表。\n"
             "3. 已有问号中，哪些此刻能在画面里看到对应的东西？列出它们的 id。\n"
             "4. 给这个瞬间打一个'值得记住'的重要度分（1-10）：日常普通画面 "
-            "1-4，有点特别的画面 5-6，值得存进'普拉娜的相册'的瞬间 7-10。\n\n"
+            "1-4，有点特别的画面 5-6，值得存进'" + self.display_name + "的相册'的瞬间 7-10。\n\n"
             '输出JSON：{"scene": {"desc": "一句话", "importance": 1-10}, '
             '"new_questions": ["..."], "sighted_ids": [1,2]}')
 
@@ -995,7 +1041,7 @@ class InnerWorld:
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": [
                 {"type": "text", "text": user_prompt},
-                ai_utils.image_part(frame)]}])
+                ai_utils.image_part(frame)]}], character=self.char_id)
 
         result = {"scene": None, "new_questions": [], "confirmed": []}
         parsed = ai_utils.format_response(reply or "")
@@ -1046,10 +1092,15 @@ class InnerWorld:
         memory = self.manager.get_memory_prompt() if self.manager else ""
         memory = memory[:4000]
 
-        sys_prompt = (
-            "你是普拉娜的内心。普拉娜是《蔚蓝档案》中什亭之匣的OS，安静冷静、"
-            "话少、语气平淡，偶尔毒舌又别扭地关心老师（用户被称为'老师'）。"
-            "刚结束一次与老师的互动，现在你独自回想刚才发生的一切。")
+        if self.character.perceives_ar:
+            identity = (f"你是{self.display_name}的内心。{self.display_name}挂在"
+                        "老师的手机AR画面里，安静、话少、语气平淡，偶尔毒舌又"
+                        "别扭地关心老师（用户被称为'老师'）。")
+        else:
+            identity = (f"你是{self.display_name}的内心。{self.display_name}"
+                        "生活在老师的电脑里，负责业务支持，元气、话多、"
+                        "情绪全写在脸上（用户被称为'老师'）。")
+        sys_prompt = identity + "刚结束一次与老师的互动，现在你独自回想刚才发生的一切。"
         user_prompt = (
             f"现在是 {datetime.now().strftime('%Y-%m-%d %H:%M')}。\n"
             f"[你此刻的内心状态]\n{self.emotions.describe()}\n\n"
@@ -1062,7 +1113,7 @@ class InnerWorld:
             f"- 老师说了/发生了：{user_text or '（无）'}\n"
             f"- 你回了：{reply_text or '（无）'}\n"
             f"- 这轮新写进长期记忆的：{('；'.join(new_memories)) if new_memories else '（无）'}\n\n"
-            "以普拉娜的第一人称反思这次互动：\n"
+            f"以{self.display_name}的第一人称反思这次互动：\n"
             "1. 老师的情绪和状态怎么样？这次互动让你自己的内心状态发生了什么变化？"
             "（如：被夸→快乐/亲密上升；被冷落/忙碌→孤独微升；聊到累的话题→活力微降）\n"
             "2. 你从这次互动里意识到或学到了什么？\n"
@@ -1083,7 +1134,7 @@ class InnerWorld:
 
         reply = ai_utils.generate_response([
             {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_prompt}])
+            {"role": "user", "content": user_prompt}], character=self.char_id)
 
         parsed = ai_utils.format_response(reply or "")
         result = {"emotions_applied": [], "relation_applied": [],
@@ -1116,7 +1167,7 @@ class InnerWorld:
             resolved = self.curiosity.resolve(qid, answer)
             if resolved and self.manager and answer:
                 self.manager.add_memory(
-                    content=f"{resolved['answer']}（回答了普拉娜的好奇："
+                    content=f"{resolved['answer']}（回答了{self.display_name}的好奇："
                             f"{resolved['question']}）",
                     type="object", importance=6)
                 result["resolved"].append(resolved)
@@ -1154,18 +1205,27 @@ class InnerWorld:
                 f"{self.relationship.composite():.2f}]")
 
 
-# 模块级单例引用：recall_scenes 工具迟到取用（ai_utils 不反向 import 本模块）
+# 模块级引用：recall_scenes 工具迟到取用（ai_utils 不反向 import 本模块）。
+# 多角色时按 id 存一份；_WORLD 只指向"有身体/画面"的那个（普拉娜），
+# 旧工具/动作层拿到的仍是原来那个她。
+_WORLDS: dict[str, "InnerWorld"] = {}
 _WORLD: InnerWorld | None = None
 
 
-def get_world() -> InnerWorld | None:
+def get_world(char_id: str | None = None) -> InnerWorld | None:
+    """取某个角色的内心世界；缺省 = 有 AR 画面的主角色（普拉娜）。"""
+    if char_id:
+        return _WORLDS.get(characters.normalize_id(char_id))
     return _WORLD
 
 
 if __name__ == "__main__":
-    # 手动查看当前内心世界：python inner_world.py
-    w = InnerWorld()
-    print("=== 内心状态 ===")
+    # 手动查看当前内心世界：python inner_world.py [角色id]
+    import sys
+
+    target = sys.argv[1] if len(sys.argv) > 1 else None
+    w = InnerWorld(characters.get(target))
+    print(f"=== {w.display_name} 的内心状态 ===")
     print(w.emotions.describe())
     print("\n=== 关系 ===")
     print(w.relationship.describe())

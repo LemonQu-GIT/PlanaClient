@@ -157,9 +157,16 @@ AI 主循环随 server.py 自动启动，完整对话逻辑已接入：
 
 - 用户说话：手机麦克风 → 端侧 VAD 切句 → Qwen3-ASR 转写（asr_api.py）→ 触发 AI
 - 摸头说话：手贴近模型头部 → Godot 检测 → `/control` 上报 → 触发 AI
-- 主动说话：空闲时按画面自主决策（间隔由 `llm.talk_frequency` 控制）
-- 长期记忆：`memory/memory.md` 每轮全量注入对话 prompt，可直接手动编辑（重启生效）
+- 主动说话：空闲时按画面自主决策（间隔由 `llm.talk_frequency` 控制；两人共享主动冷却 `llm.proactive_cooldown_sec`）
+- 长期记忆：`memory/{角色}/memory.md` 每轮全量注入该角色的对话 prompt，可直接手动编辑（重启生效）
 - 所有可调参数集中在 `configs/config.json`（首次运行自动生成，改完重启对应进程生效），LLM 段的端点/模型/记忆开关都在里面
+
+**多角色（Phase 0/1）**：注册表在 `PlanaServer/characters.py`，配置在 `configs/config.json` 的顶层 `characters` 段。每个角色一套人设 prompt、长期记忆与内心世界（`memory/{角色}/`）、chat/control 上下文（私信+群聊合并成一条）、token 池（各 40w/日）、GitHub 身份、邮箱身份；世界记忆（`memory/world.json`）、数字身体任务队列、端口是共享的。老配置没有 `characters` 段时自动折算成"只有普拉娜"，行为不变；已有记忆会在首次启动时自动挪进 `memory/plana/`。
+
+- 普拉娜：AR 里的现实身体（画面/摸头/戳/语音）+ 桌面私信 + 群聊；手机不在时也能通过桌面说话
+- 阿罗娜：什亭之匣的主 OS、普拉娜的姊妹，生活在电脑里做业务支持；没有 AR 身体，不看 AR 画面、没有表情/视线
+- PlanaDesktop 三个会话：普拉娜私信 / 阿罗娜私信（互不可见）/ 三人群聊（老师 + 两人；拌嘴模式开着，靠 prompt 自律收住）
+
 
 **③ asr_api（Qwen3-ASR 语音识别，AI 主循环用）**
 

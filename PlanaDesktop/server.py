@@ -28,7 +28,7 @@ import uuid
 ROOT = Path(__file__).resolve().parent
 SERVER_DIR = ROOT.parent / "PlanaServer"
 STATE_DIR = Path(os.environ.get("PLANA_STATE_DIR") or (SERVER_DIR / "state"))
-MEMORY_FILE = SERVER_DIR / "memory" / "memory.md"
+MEMORY_DIR = SERVER_DIR / "memory"
 CONFIG_FILE = SERVER_DIR / "configs" / "config.json"
 ICON_FILE = ROOT / "assets" / "plana.ico"
 # 任务栏按 AppUserModelID 分组；不设的话会落到 python.exe 的图标上
@@ -307,7 +307,7 @@ class DesktopHandler(SimpleHTTPRequestHandler):
         if route.path == "/api/journal":
             return self._handle_journal(route.query)
         if route.path == "/api/memory":
-            return self._handle_memory()
+            return self._handle_memory(route.query)
         if route.path == "/api/health":
             return self._send_json({"ok": True, "state_dir": str(STATE_DIR)})
         return super().do_GET()
@@ -318,7 +318,31 @@ class DesktopHandler(SimpleHTTPRequestHandler):
         payload = self._read_json(STATE_DIR / "state.json", fallback=self._empty_state())
         payload["services"] = {**(payload.get("services") or {}),
                                **service_probe.snapshot()}
+        payload["characters"] = self._characters()
         return self._send_json(payload)
+
+    @staticmethod
+    def _characters() -> dict:
+        """角色显示名/头像（配置驱动；配置读不到时退回只有普拉娜）。"""
+        fallback = {"plana": {"display_name": "普拉娜", "avatar": "plana.png",
+                              "conversation": "plana_dm"}}
+        try:
+            config = json.loads(CONFIG_FILE.read_text("utf-8"))
+        except (OSError, ValueError):
+            return fallback
+        raw = config.get("characters")
+        if not isinstance(raw, dict) or not raw:
+            return fallback
+        result = {}
+        for char_id, item in raw.items():
+            if not isinstance(item, dict) or not item.get("enabled", True):
+                continue
+            result[str(char_id)] = {
+                "display_name": str(item.get("display_name") or char_id),
+                "avatar": str(item.get("avatar") or f"{char_id}.png"),
+                "conversation": str(item.get("conversation") or f"{char_id}_dm"),
+            }
+        return result or fallback
 
     def _handle_journal(self, query: str):
         params = urllib.parse.parse_qs(query)
@@ -335,9 +359,16 @@ class DesktopHandler(SimpleHTTPRequestHandler):
                 entries = entries[index + 1:]
         return self._send_json({"items": entries[-limit:]})
 
-    def _handle_memory(self):
+    def _handle_memory(self, query: str = ""):
+        params = urllib.parse.parse_qs(query)
+        character = (params.get("character") or ["plana"])[0]
+        character = re.sub(r"[^a-z0-9_]", "", str(character).lower()) or "plana"
+        # 多角色：memory/{char}/memory.md；老路径 memory/memory.md 作为兜底
+        candidates = [MEMORY_DIR / character / "memory.md",
+                      MEMORY_DIR / "memory.md"]
+        path = next((item for item in candidates if item.is_file()), candidates[0])
         items = []
-        text = self._read_text(MEMORY_FILE)
+        text = self._read_text(path)
         for line in text.splitlines():
             match = _MEMORY_RE.match(line.strip())
             if match:
@@ -345,7 +376,8 @@ class DesktopHandler(SimpleHTTPRequestHandler):
                               "type": match.group(2),
                               "created": match.group(3),
                               "content": match.group(4).strip()})
-        return self._send_json({"items": items, "path": str(MEMORY_FILE)})
+        return self._send_json({"items": items, "path": str(path),
+                                "character": character})
 
     # ---------------------------------------------------------------- POST ----
 
@@ -381,10 +413,13 @@ class DesktopHandler(SimpleHTTPRequestHandler):
 
     @staticmethod
     def _empty_state() -> dict:
-        return {"presence": {}, "brain": {}, "digital": {}, "workspace": {},
-                "inbox": {}, "services": {}, "approvals": [], "chat": [],
+        return {"presence": {}, "brain": {}, "brains": {}, "digital": {},
+                "workspace": {}, "inbox": {"characters": {}}, "services": {},
+                "approvals": [], "chat": [],
                 "settings": {"super_mode": False},
-                "tasks": [], "tokens": {"ollama": {}, "harness": {}}, "ts": 0}
+                "tasks": [], "tokens": {"characters": {}, "ollama": {},
+                                        "harness": {}},
+                "characters": {}, "ts": 0}
 
     @staticmethod
     def _read_json(path: Path, fallback: dict) -> dict:

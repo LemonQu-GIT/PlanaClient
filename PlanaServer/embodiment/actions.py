@@ -105,11 +105,12 @@ async def _motion_choreography() -> None:
             ai_utils.log(f"embodiment choreography error: {error}", "ERROR")
 
 
-async def speak(text: str) -> bool:
+async def speak(text: str, character=None) -> bool:
     """统一说话出口：GPT-SoVITS 合成 -> 推流手机 + 口型 + 说话动作。
 
     对话模型直接用 tts.text_lang（默认 zh）回复并按同一语言合成——日语参考
     音频跨语言合成中文，不经过翻译。说话期间持有 _speak_lock（动作编排据此让位）。
+    character：哪个角色的声音（每个角色一套 TTS 权重；缺省普拉娜）。
     """
     if not text:
         return False
@@ -123,7 +124,7 @@ async def speak(text: str) -> bool:
         await control_channel.show_dialog(speak_text)
         drive, rest = _make_mouth_driver()
         async with _brain.thinking("TTS 合成语音"):
-            pcm = await tts_client.synthesize_pcm(speak_text)
+            pcm = await tts_client.synthesize_pcm(speak_text, character=character)
         if not pcm:
             ai_utils.log("embodiment: TTS failed (GPT-SoVITS API started? "
                          "see relay/tts_client.py header)", "ERROR")
@@ -200,29 +201,36 @@ async def resume_head_look() -> None:
     await set_head_look(True)
 
 
-async def apply_expression(name: str, value: float = 1.0) -> bool:
-    """LLM expression 行为出口：按 ai_utils.expression_dict 设置表情。
+async def apply_expression(name: str, value: float = 1.0,
+                           character=None) -> bool:
+    """LLM expression 行为出口：按角色自己的表情目录设置表情。
 
-    每次设置先把目录内其他表情键渐变归零再上目标键（表情互不残留），
+    每个角色一套表情目录（characters.Character.expression，键是 PlanaModel 的
+    形态键名）；换表情先把目录内其他键渐变归零再上目标键（表情互不残留），
     "default" 恢复默认脸（全部归零）。目录的 blink 字段经 set_blink 命令
     同步给 Godot：闭眼类表情（blink=False）暂停随机眨眼。返回是否命中已知表情名。
     """
+    import characters as _characters
+
+    char = character or _characters.get()
+    catalog = char.expression or {}
     name = str(name)
-    entry = ai_utils.expression_dict.get(name)
+    entry = catalog.get(name)
     if entry is None:
-        ai_utils.log(f"embodiment: 未知表情 {name}", "WARNING", save=False)
+        ai_utils.log(f"embodiment: 角色 {char.id} 没有表情 {name}", "WARNING",
+                     save=False)
         return False
     try:
         value = max(0.0, min(float(value), 1.0))
     except (TypeError, ValueError):
         value = 1.0
     if name == "default":
-        for item in ai_utils.expression_dict.values():
+        for item in catalog.values():
             if "shape" in item:
                 await control_channel.set_expression(item["shape"], 0.0, EXPR_FADE_SEC)
     else:
         shape = entry["shape"]
-        for item in ai_utils.expression_dict.values():   # 旧表情先归零，避免多键残留叠加
+        for item in catalog.values():   # 旧表情先归零，避免多键残留叠加
             other = item.get("shape")
             if other and other != shape:
                 await control_channel.set_expression(other, 0.0, EXPR_FADE_SEC)

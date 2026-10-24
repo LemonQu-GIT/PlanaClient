@@ -64,7 +64,9 @@ class TaskStore:
     def create(self, *, kind: str, title: str, prompt: str,
                source: dict | None = None, permission: str = "",
                mode: str = "oneshot", workspace: str = "",
-               self_initiated: bool = False) -> dict:
+               self_initiated: bool = False,
+               character: str = "plana", agent: str = "",
+               skip_pr: bool = False) -> dict:
         now = time.time()
         task = {
             "id": new_task_id(),
@@ -79,6 +81,11 @@ class TaskStore:
             "workspace": str(workspace),
             "source": source or {"kind": "user"},
             "self_initiated": bool(self_initiated),
+            # 谁发起的这个任务：决定 token 扣谁的池、commit/push/PR 用谁的 GitHub 身份
+            "character": str(character or "plana"),
+            "agent": str(agent or ""),
+            # True = 这件事只改角色自己的 GitHub 仓库，收尾不要往老师主仓库开 PR
+            "skip_pr": bool(skip_pr),
             "state": "queued",
             "steps": [],
             "result": {},
@@ -123,6 +130,8 @@ class TaskStore:
             "created": task.get("created"),
             "updated": task.get("updated"),
             "permission": task.get("permission"),
+            "character": task.get("character", "plana"),
+            "agent": task.get("agent", ""),
             "branch": task.get("branch", ""),
             "source": {k: source.get(k) for k in ("kind", "from", "subject")
                        if source.get(k) is not None},

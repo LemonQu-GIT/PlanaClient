@@ -198,3 +198,11 @@ body{display:block;background:#fff}.app-shell{width:100vw;height:100vh;max-width
 .connection-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:16px}
 .connection-grid .task-row{border-top:0;padding:9px 0}
 @media(max-width:660px){.connection-grid{grid-template-columns:1fr}}
+
+/* 多角色（Phase 1）：会话未读角标 + 记忆页角色切换 */
+.conversation-count{margin-left:auto;align-self:center;min-width:18px;padding:2px 5px;border-radius:9px;background:#4f7de8;color:#fff;font-size:9px;font-weight:600;text-align:center}
+.memory-tabs{display:flex;gap:6px;margin:-4px 0 12px}
+.memory-tab{border:1px solid #e8eaee;background:#fff;border-radius:14px;padding:5px 10px;font-size:9px;color:#777f8c;cursor:pointer}
+.memory-tab.active{background:#edf2ff;border-color:#cfdbf7;color:#3f6edb;font-weight:600}
+:root[data-theme="dark"] .memory-tab{background:#1c1c1c;border-color:#2a2a2a;color:#aaa}
+:root[data-theme="dark"] .memory-tab.active{background:#1e2a44;border-color:#2e4570;color:#9db8ef}

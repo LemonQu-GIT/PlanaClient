@@ -17,6 +17,7 @@
 import asyncio
 import time
 
+import characters
 from relay import tokens
 from relay.log_util import log
 
@@ -31,12 +32,32 @@ def _short(value, limit: int = 160) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
+def _is_self_repo_task(task: dict, char, cfg: dict | None = None) -> bool:
+    """任务是不是在给角色自己的 GitHub 仓库干活（个人主页等）。
+
+    这类任务的产物应该由 github_tool.file-put 直接传到角色自己的仓库，
+    不能被任务收尾的"自动 push 任务分支 + PR 到老师主仓库"误伤。
+    """
+    agent = str(getattr(char, "git_agent", "") or "").strip()
+    if not agent:
+        return False
+    markers = {f"{agent}/", f"github.com/{agent}"}
+    if cfg:
+        account = str(resolve_git_identity(cfg, agent).get("name", "") or "")
+        if account:
+            markers |= {f"{account}/", f"github.com/{account}"}
+    text = f"{task.get('title', '')}\n{task.get('prompt', '')}"
+    return any(marker in text for marker in markers)
+
+
 class DigitalRuntime:
-    def __init__(self, cfg: dict, state, journal, *, on_report=None):
+    def __init__(self, cfg: dict, state, journal, *, on_report=None,
+                 registry=None):
         self.cfg = cfg
         self.state = state
         self.journal = journal
         self.on_report = on_report
+        self.characters = registry or characters.load()
         self.tasks = TaskStore()
         self.runner = DshRunner(cfg)
         self.workspace = Workspace(cfg)
@@ -132,29 +153,39 @@ class DigitalRuntime:
     async def enqueue(self, *, kind: str, title: str, prompt: str,
                       source: dict | None = None,
                       self_initiated: bool = False,
-                      mode: str = "oneshot") -> dict:
-        """投一个任务。返回任务 dict；被拒绝时返回 {"error": ...}。"""
+                      mode: str = "oneshot",
+                      character: str | None = None,
+                      skip_pr: bool = False) -> dict:
+        """投一个任务。返回任务 dict；被拒绝时返回 {"error": ...}。
+
+        character：谁发起的（决定 git 身份与 token 池）；缺省 plana。
+        skip_pr：只改角色自己的 GitHub 仓库时置 True（收尾不开 PR 到主仓库）。
+        """
         if self.status == "disabled":
             return {"error": "数字身体未启用（config digital.enabled=false）"}
+        char = self.characters.get(character)
         force_full = bool(self.super_mode_provider())
         decision = guard.decide(kind, self_initiated=self_initiated,
                                source_kind=(source or {}).get("kind", "user"),
                                force_full=force_full)
         if not decision["allowed"]:
             self.journal.record("task", title or "（任务）", decision["reason"],
-                                status="error", source=(source or {}).get("kind", ""))
+                                status="error", source=(source or {}).get("kind", ""),
+                                character=char.id)
             return {"error": decision["reason"]}
 
-        denied = self._budget_denied(kind, self_initiated)
+        denied = self._budget_denied(kind, self_initiated, char)
         if denied:
             self.journal.record("task", title or "（任务）", denied,
-                                status="error", source=(source or {}).get("kind", ""))
+                                status="error", source=(source or {}).get("kind", ""),
+                                character=char.id)
             return {"error": denied}
 
         task = self.tasks.create(
             kind=kind, title=title, prompt=prompt, source=source,
             permission=decision["mode"], mode=mode,
-            workspace=str(self.workspace.tree), self_initiated=self_initiated)
+            workspace=str(self.workspace.tree), self_initiated=self_initiated,
+            character=char.id, agent=char.git_agent, skip_pr=skip_pr)
         # 普通模式下任务明确指向工作区之外：先要授权，别让她跑一半再道歉
         if decision["mode"] != "danger-full-access":
             outside = guard.outside_paths(prompt, str(self.workspace.repo))
@@ -175,17 +206,26 @@ class DigitalRuntime:
             self._queue.put_nowait(task["id"])
             self.journal.record("task", "任务已排队", task["title"],
                                 status="queued", task_id=task["id"],
-                                source=(source or {}).get("kind", ""))
+                                source=(source or {}).get("kind", ""),
+                                character=task.get("character", ""))
         self._publish()
         return task
 
-    def _budget_denied(self, kind: str, self_initiated: bool) -> str:
+    def _budget_denied(self, kind: str, self_initiated: bool,
+                       char=None) -> str:
+        """按角色分池的预算检查：各角色 40w/日（数字身体 harness 消耗）。
+
+        口径沿用旧版：只看 dsh 子进程的 harness 用量（不是 ollama 的对话消耗），
+        只是从"全局一个池"改成"每个角色一个池"。
+        """
+        char = char or self.characters.get()
         cfg = self.cfg
-        budget = int(cfg.get("daily_token_budget", 0) or 0)
+        budget = int(getattr(char, "daily_token_budget", 0) or 0)
         if budget > 0 and kind != "observe":
-            used = int(tokens.snapshot()["harness"]["today"])
+            used = int(tokens.today(char.id, "harness"))
             if used >= budget:
-                return f"今日数字身体 token 已用 {used}，超过预算 {budget}，只接受只读任务"
+                return (f"{char.display_name}今日数字身体 token 已用 {used}，"
+                        f"超过预算 {budget}，只接受只读任务")
         if self_initiated:
             limit = int((cfg.get("self_initiated") or {}).get("daily_tasks", 0) or 0)
             if limit > 0:
@@ -309,12 +349,14 @@ class DigitalRuntime:
             # 超级模式：排队期间被打开也算数，统一走完全权限
             self.tasks.update(task, permission="danger-full-access")
         cwd = await self.workspace.prepare(task)
-        prompt = prompts.build_prompt(task, self.cfg)
+        prompt = prompts.build_prompt(
+            task, self.cfg, self.characters.get(task.get("character")))
         self.tasks.update(task, state="running", workspace=cwd,
                           full_prompt=prompt, error=None)
-        tokens.bump_requests("harness")
+        tokens.bump_requests("harness", character=task.get("character"))
         self.journal.record("task", "开始执行", task["title"], status="running",
-                            task_id=task["id"])
+                            task_id=task["id"],
+                            character=task.get("character", ""))
         self._publish()
 
         started = time.monotonic()
@@ -323,6 +365,12 @@ class DigitalRuntime:
             total_timeout=float(self.cfg.get("task_timeout_sec", 900) or 900),
             idle_timeout=float(self.cfg.get("idle_timeout_sec", 180) or 180))
 
+        # 给角色自己的仓库干活：上传走 github_tool，收尾不要往老师主仓库开 PR
+        if not task.get("skip_pr") and _is_self_repo_task(
+                task, self.characters.get(task.get("character")), self.cfg):
+            task["skip_pr"] = True
+            log(f"digital: 任务 {task['id']} 目标是角色自己的仓库，跳过自动 PR",
+                "INFO", save=False)
         extra = await self.workspace.finalize(task)
         elapsed = time.monotonic() - started
         usage = result.get("usage") or {}
@@ -387,7 +435,7 @@ class DigitalRuntime:
             "task", task["title"] + (" 完成" if ok else " 失败"),
             (payload["text"] or error)[:800],
             status=("pending" if hits else ("ok" if ok else "error")),
-            task_id=task["id"],
+            task_id=task["id"], character=task.get("character", ""),
             tokens=usage.get("total", 0), elapsed=round(elapsed, 1))
         self._current_id = ""
         self.state.update("digital", current_step="", current_tool="")
@@ -408,8 +456,13 @@ class DigitalRuntime:
         commit 已用当前角色（普拉娜/阿罗娜）的 GitHub 身份落盘，push 走
         她自己的 PAT，PR 由她的账号创建——整个过程对桌主的全局
         git/gh 配置零依赖。
+
+        task.skip_pr 为真（给角色自己的仓库干活）时直接跳过：那种产物由
+        github_tool 直接上传，不属于老师主仓库的改动。
         """
-        ident = resolve_git_identity(self.cfg)
+        if task.get("skip_pr"):
+            return ""
+        ident = resolve_git_identity(self.cfg, task.get("agent"))
         token = str(ident.get("token", "") or "").strip()
         repo = str(ident.get("base_repo", "") or "").strip()
         branch = extra.get("branch") or f"digital/{task['id']}"
@@ -457,10 +510,7 @@ class DigitalRuntime:
             elif phase == "step_end":
                 usage = event.get("usage") or {}
                 if usage:
-                    tokens.add("harness",
-                               prompt=int(usage.get("inputTokens", 0) or 0),
-                               completion=int(usage.get("outputTokens", 0) or 0),
-                               total=int(usage.get("totalTokens", 0) or 0))
+                    self._account_usage(task, usage)
                     step = {"type": "usage",
                             "summary": f"累计 {usage.get('totalTokens', 0)} tokens",
                             "usage": usage}
@@ -504,6 +554,32 @@ class DigitalRuntime:
                 pass
 
     @staticmethod
+    def _account_usage(task: dict, usage: dict) -> None:
+        """把 dsh 的 step_end.usage 记进 token 账本。
+
+        dsh 每条 step_end 给的 usage 是**本次会话的累计值**（totalTokens 随步骤
+        单调增长），不是单步增量；逐条累加会把 10 万 token 的任务记成几百万。
+        这里只记相对上次记录的增长；会话重置（数值变小）时按新值重新计。
+        """
+        mark = task.setdefault("_usage_mark", {})
+        total = max(0, int(usage.get("totalTokens", 0) or 0))
+        prompt = max(0, int(usage.get("inputTokens", 0) or 0))
+        completion = max(0, int(usage.get("outputTokens", 0) or 0))
+        prev_total = max(0, int(mark.get("total", 0) or 0))
+        if total < prev_total:
+            delta_total, delta_prompt, delta_completion = total, prompt, completion
+        else:
+            delta_total = total - prev_total
+            delta_prompt = max(0, prompt - int(mark.get("input", 0) or 0))
+            delta_completion = max(0, completion - int(mark.get("output", 0) or 0))
+        if delta_total or delta_prompt or delta_completion:
+            tokens.add("harness", prompt=delta_prompt,
+                       completion=delta_completion, total=delta_total,
+                       character=task.get("character"))
+        mark.update({"total": total, "input": prompt,
+                     "output": completion})
+
+    @staticmethod
     def _tool_summary(payload) -> str:
         """工具输入里挑最有信息量的一两个字段做摘要（不把整段命令塞进状态）。"""
         if isinstance(payload, dict):
@@ -528,6 +604,7 @@ class DigitalRuntime:
             if task:
                 current = self.tasks.view(task)
         stats = self.tasks.today_stats()
+        token_snap = tokens.snapshot()
         self.state.update(
             "digital",
             status=self.status,
@@ -536,7 +613,10 @@ class DigitalRuntime:
             queued=self._queue.qsize(),
             current=current,
             today=stats,
-            tokens_today=int(tokens.snapshot()["harness"]["today"]),
+            tokens_today=int(token_snap["harness"]["today"]),
+            tokens_by_character={
+                char_id: int(view.get("today", 0))
+                for char_id, view in (token_snap.get("characters") or {}).items()},
         )
         self.state.update("workspace", **self.workspace.snapshot())
         self.state.set_approvals(list(self._approvals.values()))

@@ -2,7 +2,21 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const planaAvatar = "./assets/plana.png";
 
-// 当前对话 id（以后有多段对话时，超级模式的"第一次警告"按对话分别记）
+// 角色与会话（Phase 1）：三个会话 = 普拉娜私信 / 阿罗娜私信 / 三人群聊。
+// 名字与头像来自 state.characters（PlanaDesktop/server.py 从 config.json 读），
+// 配置读不到时用下面的兜底。
+const CHARACTER_FALLBACKS = {
+  plana: { display_name: "普拉娜", avatar: "plana.png" },
+  arona: { display_name: "阿罗娜", avatar: "arona.png" },
+};
+const GROUP_CONVERSATION = "group";
+let activeConversation =
+  new URLSearchParams(location.search).get("conversation") ||
+  localStorage.getItem("plana-active-conversation") ||
+  "plana_dm";
+let memoryCharacter = "plana";
+
+// 当前对话 id（超级模式的"第一次警告"按会话分别记）
 const CONVERSATION_ID = "plana";
 const SUPER_WARN_KEY = `plana-super-warned-${CONVERSATION_ID}`;
 
@@ -16,6 +30,7 @@ let memory = []; // /api/memory
 let lastJournalId = "";
 let lastSignature = "";
 let lastChatCount = -1;
+let lastChatShell = "";
 let activeView = "presence";
 // 便于调试/截图：?view=chat / presence / tasks …（默认仍是状态总览）
 const _requestedView = new URLSearchParams(location.search).get("view");
@@ -70,6 +85,103 @@ function clock(ts) {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
+// ---------------------------------------------------------------- 角色/会话 ----
+
+function characterInfo(characterId) {
+  const id = String(characterId || "plana").toLowerCase();
+  const configured = (state.characters || {})[id] || {};
+  const fallback = CHARACTER_FALLBACKS[id] || CHARACTER_FALLBACKS.plana;
+  const avatar = configured.avatar || fallback.avatar;
+  return {
+    id,
+    name: configured.display_name || fallback.display_name || id,
+    avatar: avatar.startsWith("./") || avatar.startsWith("http")
+      ? avatar
+      : `./assets/${avatar}`,
+  };
+}
+
+function conversationList() {
+  const configured = state.characters || {};
+  const ids = Object.keys(configured);
+  const ordered = [
+    ...["plana", "arona"].filter((id) => ids.includes(id)),
+    ...ids.filter((id) => !["plana", "arona"].includes(id)),
+  ];
+  const list = ordered.map((id) => ({
+    id: configured[id].conversation || `${id}_dm`,
+    character: id,
+    kind: "dm",
+  }));
+  if (list.length === 0) list.push({ id: "plana_dm", character: "plana", kind: "dm" });
+  // 有第二个角色才有群聊（单角色部署保持和以前一样：只有普拉娜私信）
+  if (ordered.length > 1) list.push({ id: GROUP_CONVERSATION, character: "", kind: "group" });
+  return list;
+}
+
+function conversationInfo(conversationId) {
+  return conversationList().find((item) => item.id === conversationId) || conversationList()[0];
+}
+
+function conversationTitle(conversation) {
+  if (!conversation) return "私人对话";
+  if (conversation.kind === "group") return "三人群聊";
+  return characterInfo(conversation.character).name;
+}
+
+function conversationSubtitle(conversation) {
+  if (!conversation) return "端到端私密空间";
+  if (conversation.kind === "group") {
+    const names = conversationList()
+      .filter((item) => item.kind === "dm")
+      .map((item) => characterInfo(item.character).name);
+    return `老师 + ${names.join(" + ")}`;
+  }
+  if (conversation.character === "plana") return "端到端私密空间 · 与 AR 共用同一段记忆";
+  return "业务支持 · 生活在电脑里";
+}
+
+function chatForConversation(conversationId) {
+  return (state.chat || []).filter(
+    (message) => (message.conversation || "plana_dm") === conversationId,
+  );
+}
+
+function lastMessageOf(conversationId) {
+  return [...chatForConversation(conversationId)].reverse()[0];
+}
+
+function seenKey(conversationId) {
+  return `plana-seen-${conversationId}`;
+}
+
+function unreadCount(conversationId) {
+  const seen = Number(localStorage.getItem(seenKey(conversationId)) || 0);
+  return chatForConversation(conversationId).filter(
+    (message) => message.role !== "user" && (message.ts || 0) > seen,
+  ).length;
+}
+
+function markConversationSeen(conversationId) {
+  const chat = chatForConversation(conversationId);
+  const last = chat.length ? chat[chat.length - 1].ts || Date.now() / 1000 : Date.now() / 1000;
+  try {
+    localStorage.setItem(seenKey(conversationId), String(last));
+  } catch (error) {
+    /* localStorage 不可用时忽略未读 */
+  }
+}
+
+function setActiveConversation(conversationId) {
+  activeConversation = conversationId;
+  try {
+    localStorage.setItem("plana-active-conversation", conversationId);
+  } catch (error) {
+    /* ignore */
+  }
+  markConversationSeen(conversationId);
+}
+
 // 聊天区时间分隔：今天只有时间，昨天加“昨天”，更早加“X月X日”
 function chatTimeLabel(ts) {
   const date = new Date(ts * 1000);
@@ -97,6 +209,9 @@ function signature(current) {
   const tokens = current.tokens || {};
   const pick = (entry) => [entry?.today, entry?.total, entry?.session];
   const inbox = current.inbox || {};
+  const tokenCharacters = Object.entries(tokens.characters || {}).map(
+    ([key, value]) => [key, value?.today, value?.total],
+  );
   return JSON.stringify({
     presence: [
       current.presence?.mode,
@@ -111,6 +226,12 @@ function signature(current) {
       current.brain?.stage,
       current.brain?.status,
     ],
+    brains: Object.entries(current.brains || {}).map(([key, value]) => [
+      key,
+      value?.round,
+      value?.status,
+      value?.stage,
+    ]),
     digital: [
       current.digital?.status,
       current.digital?.current?.id,
@@ -124,13 +245,28 @@ function signature(current) {
     tasks,
     approvals,
     tokens: [pick(tokens.ollama), pick(tokens.harness)],
-    inbox: [inbox.address, inbox.unread, (inbox.last || []).length],
+    tokenCharacters,
+    inbox: [
+      inbox.address,
+      inbox.unread,
+      (inbox.last || []).length,
+      Object.entries(inbox.characters || {}).map(([key, value]) => [
+        key,
+        value?.address,
+        value?.configured,
+        value?.waiting_code,
+      ]),
+    ],
     services: Object.entries(current.services || {}).map(([key, item]) => [
       key,
       item?.online,
     ]),
     workspace: current.workspace,
-    chat: (current.chat || []).length,
+    chat: (current.chat || []).map((item) => [
+      item.conversation || "plana_dm",
+      item.ts,
+    ]),
+    characters: Object.keys(current.characters || {}),
     superMode: !!current.settings?.super_mode,
   });
 }
@@ -139,35 +275,68 @@ function signature(current) {
 
 function renderConversations() {
   const list = $("#conversation-list");
-  const chat = state.chat || [];
-  const last = [...chat].reverse().find((item) => item.role === "assistant");
-  const preview = last ? last.text.replace(/\s+/g, " ").slice(0, 40) : "……在。";
-  list.innerHTML = `<button class="conversation active" data-conversation="plana" title="${last ? escapeHtml(last.text.slice(0, 200)) : ""}">
-    <img class="avatar" src="${planaAvatar}" alt="">
-    <span class="conversation-copy"><strong>普拉娜</strong><span>${escapeHtml(preview)}</span></span>
-    <span class="conversation-time">${last ? clock(last.ts) : ""}</span></button>`;
-  $(".conversation", list)?.addEventListener("click", () => {
-    activeView = "chat";
-    render();
-  });
+  const conversations = conversationList();
+  // 角色列表要等 /api/state 回来才有；在那之前别把 URL 里指定的会话重置掉
+  if (
+    Object.keys(state.characters || {}).length &&
+    !conversations.some((item) => item.id === activeConversation)
+  ) {
+    setActiveConversation(conversations[0].id);
+  }
+  list.innerHTML = conversations
+    .map((conversation) => {
+      const isGroup = conversation.kind === "group";
+      const info = isGroup
+        ? { name: "三人群聊", avatar: "" }
+        : characterInfo(conversation.character);
+      const last = lastMessageOf(conversation.id);
+      const preview = last
+        ? last.text.replace(/\s+/g, " ").slice(0, 40)
+        : "……在。";
+      const unread = unreadCount(conversation.id);
+      const groupPartners = conversationList()
+        .filter((item) => item.kind === "dm")
+        .map((item) => item.character);
+      const avatar = isGroup
+        ? `<span class="avatar-stack" aria-hidden="true"><img src="${characterInfo(groupPartners[0] || "plana").avatar}" alt=""><img src="${characterInfo(groupPartners[1] || groupPartners[0] || "arona").avatar}" alt=""></span>`
+        : `<img class="avatar" src="${info.avatar}" alt="">`;
+      return `<button class="conversation ${conversation.id === activeConversation ? "active" : ""}" data-conversation="${conversation.id}" title="${last ? escapeHtml(last.text.slice(0, 200)) : ""}">
+    ${avatar}
+    <span class="conversation-copy"><strong>${escapeHtml(info.name)}</strong><span>${escapeHtml(preview)}</span></span>
+    ${
+      unread
+        ? `<span class="conversation-count">${unread > 99 ? "99+" : unread}</span>`
+        : `<span class="conversation-time">${last ? clock(last.ts) : ""}</span>`
+    }</button>`;
+    })
+    .join("");
+  $$(".conversation", list).forEach((button) =>
+    button.addEventListener("click", () => {
+      setActiveConversation(button.dataset.conversation);
+      activeView = "chat";
+      render();
+    }),
+  );
 }
 
-function bubble(message, { showAvatar = true, showName = true } = {}) {
+function bubble(message, { showAvatar = true, showName = true, characterId } = {}) {
   const isUser = message.role === "user";
+  const info = characterInfo(characterId || message.character);
   const article = document.createElement("article");
   article.className = `message ${isUser ? "user" : "assistant"}`;
+  article.dataset.character = isUser ? "teacher" : info.id;
   if (!isUser) {
     if (showAvatar) {
       const avatar = document.createElement("img");
       avatar.className = "message-avatar";
-      avatar.src = planaAvatar;
-      avatar.alt = "普拉娜";
+      avatar.src = info.avatar;
+      avatar.alt = info.name;
       article.append(avatar);
     }
     if (showName) {
       const author = document.createElement("span");
       author.className = "message-author";
-      author.textContent = "普拉娜";
+      author.textContent = info.name;
       article.append(author);
     }
   }
@@ -260,17 +429,43 @@ function updateChatHeader() {
   if (button) button.classList.toggle("on", superModeOn());
 }
 
+function thinkingNames(conversationId) {
+  const conversation = conversationInfo(conversationId);
+  const brains = state.brains || {};
+  const ids =
+    conversation.kind === "group"
+      ? conversationList()
+          .filter((item) => item.kind === "dm")
+          .map((item) => item.character)
+      : [conversation.character];
+  return ids
+    .filter((id) => brains[id]?.status === "running")
+    .map((id) => characterInfo(id).name);
+}
+
+function chatShellKey() {
+  return `${activeConversation}|${JSON.stringify(state.characters || {})}`;
+}
+
 function renderChat() {
-  $("#topbar-label").textContent = "私人对话";
-  $("#topbar-sub").textContent = "端到端私密空间";
+  const conversation = conversationInfo(activeConversation);
+  lastChatShell = chatShellKey();
+  const title = conversationTitle(conversation);
+  const info =
+    conversation.kind === "group"
+      ? { avatar: characterInfo("plana").avatar }
+      : characterInfo(conversation.character);
+  $("#topbar-label").textContent = title;
+  $("#topbar-sub").textContent = conversationSubtitle(conversation);
   const root = $("#view-root");
   root.innerHTML = `<section class="chat-view">
-    <div class="chat-heading"><div class="chat-title-pill"><img src="${planaAvatar}" alt=""><strong>普拉娜</strong><span>⌄</span></div>
+    <div class="chat-heading"><div class="chat-title-pill"><img src="${info.avatar}" alt=""><strong>${escapeHtml(title)}</strong><span>⌄</span></div>
       <div class="chat-heading-actions"><button class="super-toggle ${superModeOn() ? "on" : ""}" id="super-toggle" title="超级模式：数字身体获得完全权限（点击开启 / 关闭）">⚡ 超级模式</button><button class="small-action" title="刷新" aria-label="刷新" id="chat-refresh"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg></button></div></div>
-    <div class="messages" id="messages"><div class="date-divider">本地会话 · 与 AR 共用同一段记忆</div></div>
-    <div class="composer-wrap"><form class="composer" id="message-form"><button class="composer-add" type="button" id="attach-button" aria-label="添加附件">+</button><textarea id="message-input" rows="1" placeholder="给普拉娜发消息" aria-label="消息内容"></textarea><div class="composer-right"><button class="composer-tool" type="button" id="emoji-button" aria-label="表情"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5s1.2 2 3.5 2 3.5-2 3.5-2M9 9.5h.01M15 9.5h.01"/></svg></button><button class="send-button" type="submit" aria-label="发送消息"><svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button></div></form></div>
+    <div class="messages" id="messages"><div class="date-divider">${conversation.kind === "group" ? `本地群聊 · ${escapeHtml(conversationSubtitle(conversation))}` : conversation.character === "plana" ? "本地会话 · 与 AR 共用同一段记忆" : "本地会话 · 生活在这台电脑里"}</div></div>
+    <div class="composer-wrap"><form class="composer" id="message-form"><button class="composer-add" type="button" id="attach-button" aria-label="添加附件">+</button><textarea id="message-input" rows="1" placeholder="${conversation.kind === "group" ? "在群里说点什么" : `给${escapeHtml(title)}发消息`}" aria-label="消息内容"></textarea><div class="composer-right"><button class="composer-tool" type="button" id="emoji-button" aria-label="表情"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5s1.2 2 3.5 2 3.5-2 3.5-2M9 9.5h.01M15 9.5h.01"/></svg></button><button class="send-button" type="submit" aria-label="发送消息"><svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button></div></form></div>
   </section>`;
   lastChatCount = -1; // 重新进入聊天页时强制重画消息列表
+  markConversationSeen(activeConversation);
   renderChatMessages();
   $("#message-form").addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -281,7 +476,11 @@ function renderChat() {
     input.style.height = "auto";
     syncChatSpace();
     try {
-      await sendCommand({ type: "chat", text: value });
+      await sendCommand({
+        type: "chat",
+        text: value,
+        conversation: activeConversation,
+      });
       toast("消息已送达");
       setTimeout(poll, 400);
     } catch (error) {
@@ -324,16 +523,21 @@ function syncChatSpace() {
 function renderChatMessages() {
   const box = $("#messages");
   if (!box) return;
-  const chat = state.chat || [];
-  if (chat.length === lastChatCount) return;
-  lastChatCount = chat.length;
+  const chat = chatForConversation(activeConversation);
+  const thinking = thinkingNames(activeConversation);
+  // 消息条数/正在思考的人/会话三者都没变才跳过（否则"正在想……"不出现）
+  const renderKey = `${activeConversation}|${chat.length}|${thinking.join(",")}`;
+  if (renderKey === lastChatCount) return;
+  lastChatCount = renderKey;
   const pinned = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
   // 只清消息和时间分隔；顶部那条“本地会话”静态分隔不能删
   $$("article.message, .date-divider.chat-time", box).forEach((node) =>
     node.remove(),
   );
-  // 连续的普拉娜消息成一组：名称只挂在组内第一条，头像只挂在组内最后一条左侧；
+  // 连续且同一角色的消息成一组：名称只在组内第一条、头像只挂在组内最后一条；
   // 与上一条相隔超过 4 分钟时，先插一条居中的时间分隔
+  const speakerOf = (message) =>
+    message.role === "user" ? "teacher" : message.character || "plana";
   chat.forEach((message, index) => {
     const prev = chat[index - 1];
     if (prev?.ts && message.ts && message.ts - prev.ts > 240) {
@@ -342,34 +546,39 @@ function renderChatMessages() {
       divider.textContent = chatTimeLabel(message.ts);
       box.append(divider);
     }
-    const inGroup = (item) => item?.role === "assistant";
+    if (message.role === "user") {
+      box.append(bubble(message));
+      return;
+    }
+    const sameAsPrev = prev && speakerOf(prev) === speakerOf(message);
+    const next = chat[index + 1];
+    const sameAsNext = next && speakerOf(next) === speakerOf(message);
     box.append(
-      message.role === "assistant"
-        ? bubble(message, {
-            showName: !inGroup(chat[index - 1]),
-            showAvatar: !inGroup(chat[index + 1]),
-          })
-        : bubble(message),
+      bubble(message, {
+        showName: !sameAsPrev,
+        showAvatar: !sameAsNext,
+        characterId: message.character || "plana",
+      }),
     );
   });
-  const brain = state.brain || {};
-  if (brain.status === "running") {
+  if (thinking.length) {
     const typing = document.createElement("div");
     typing.className = "typing-line";
-    typing.innerHTML = "<i></i><i></i><i></i><span>普拉娜正在想……</span>";
+    typing.innerHTML = `<i></i><i></i><i></i><span>${escapeHtml(thinking.join("、"))}正在想……</span>`;
     box.append(typing);
   }
   if (pinned) box.scrollTop = box.scrollHeight;
+  markConversationSeen(activeConversation);
 }
 
 // ---------------------------------------------------------------- 模块 ----
 
 const pageInfo = {
-  presence: ["状态总览", "Plana 此刻的状态、连接与运行情况。"],
+  presence: ["状态总览", "每个角色此刻的状态、连接与运行情况。"],
   tasks: ["任务队列", "数字身体正在做什么、排队什么、卡在哪一步。"],
   workspace: ["工作区", "主仓库与独立工作副本（她改代码不会碰到主仓库）。"],
   inbox: ["收件箱", "邮箱通道收到的信件与任务入口。"],
-  memory: ["记忆", "普拉娜长期记住的内容（memory.md）。"],
+  memory: ["记忆", "每个角色一套长期记忆（memory/{角色}/memory.md）。"],
   permissions: ["权限中心", "需要你批准的系统级操作与受保护文件改动。"],
   activity: ["活动记录", "真实工具调用与运行事件，按时间倒序。"],
 };
@@ -413,18 +622,33 @@ function statePill(value) {
 
 function tokenCard() {
   const tokens = state.tokens || {};
-  const ollama = tokens.ollama || {};
-  const harness = tokens.harness || {};
-  const block = (name, hint, entry) => `<div class="token-block">
-      <h3>${name}</h3><div class="hint">${hint}</div>
+  const perCharacter = tokens.characters || {};
+  const ids = Object.keys(perCharacter).length
+    ? Object.keys(perCharacter)
+    : ["plana"];
+  const block = (id) => {
+    const info = characterInfo(id);
+    // 旧版 state.json 没有 characters 分账：用顶层 ollama/harness 兜底
+    const legacy = {
+      ollama: tokens.ollama || {},
+      harness: tokens.harness || {},
+      today:
+        Number(tokens.ollama?.today || 0) + Number(tokens.harness?.today || 0),
+    };
+    const entry = perCharacter[id] || legacy;
+    const ollama = entry.ollama || {};
+    const harness = entry.harness || {};
+    const total = Number(ollama.total || 0) + Number(harness.total || 0);
+    const session = Number(ollama.session || 0) + Number(harness.session || 0);
+    return `<div class="token-block">
+      <h3>${escapeHtml(info.name)}</h3>
+      <div class="hint">对话 ${fmt(ollama.today)} · 数字身体 ${fmt(harness.today)}</div>
       <div class="token-values"><strong>${fmt(entry.today)}</strong><span>今日</span>
-        <strong>${fmt(entry.total)}</strong><span>累计</span>
-        <strong>${fmt(entry.session)}</strong><span>本进程</span></div></div>`;
-  return `<article class="card wide">${cardTitle("Token 使用", "今日 / 累计 / 本进程")}
-    <div class="token-grid">
-      ${block("Ollama · 本地大脑与对话", "记忆抽取 / 反思 / 观察 / 决策", ollama)}
-      ${block("DeepSeek Harness · 数字身体", "dsh 子进程的工具调用", harness)}
-    </div></article>`;
+        <strong>${fmt(total)}</strong><span>累计</span>
+        <strong>${fmt(session)}</strong><span>本进程</span></div></div>`;
+  };
+  return `<article class="card wide">${cardTitle("Token 使用", "按角色分池 · 今日 / 累计 / 本进程")}
+    <div class="token-grid">${ids.map(block).join("")}</div></article>`;
 }
 
 function taskSteps(task) {
@@ -459,7 +683,8 @@ function taskRow(task) {
   const icon = task.kind === "code" ? "⌘" : task.kind === "system" ? "◇" : "◌";
   const kind = KIND_LABELS[task.kind] || task.kind || "";
   const source = task.source?.kind || "user";
-  const meta = `${kind} · ${source}${task.branch ? ` · ${task.branch}` : ""}`;
+  const owner = characterInfo(task.character || "plana").name;
+  const meta = `${owner} · ${kind} · ${source}${task.branch ? ` · ${task.branch}` : ""}`;
   return `<div class="task-row"><span class="task-icon">${icon}</span>
     <div class="task-copy"><strong title="${escapeHtml(task.title || "")}">${escapeHtml(task.title || "")}</strong>
       <span class="task-sub">${escapeHtml(meta)}</span>
@@ -510,8 +735,30 @@ function renderModule(view) {
         : digital.status === "unavailable"
           ? "● 数字身体未就绪"
           : "● 数字身体启动中";
+    const roleRows = conversationList()
+      .filter((item) => item.kind === "dm")
+      .map((item) => {
+        const brainState = (state.brains || {})[item.character] || {};
+        const info = characterInfo(item.character);
+        const statusLabel =
+          brainState.status === "running"
+            ? "思考中"
+            : brainState.status === "sleep"
+              ? "休眠"
+              : brainState.status === "away"
+                ? "无人可见"
+                : "待机";
+        const klass =
+          brainState.status === "running"
+            ? "green"
+            : brainState.status === "away"
+              ? "gray"
+              : "";
+        return `<div class="task-row"><img class="avatar" src="${info.avatar}" alt=""><span class="task-copy"><strong>${escapeHtml(info.name)}</strong><span>${escapeHtml(brainState.stage || brainState.wait || "等待新的安排")}</span></span><span class="pill ${klass}">${statusLabel}</span></div>`;
+      })
+      .join("");
     root.innerHTML = `${moduleHeader(view)}
-      <div class="status-hero"><img src="${planaAvatar}" alt="普拉娜">
+      <div class="status-hero"><img src="${characterInfo("plana").avatar}" alt="普拉娜">
         <div><h2>我在这里，老师。</h2><p>${modeLabel} · ${escapeHtml(presence.mood || brain.stage || "等待新的安排")}</p></div>
         <span class="status-chip">${digitalLabel}</span></div>
       <div class="card-grid">
@@ -521,6 +768,7 @@ function renderModule(view) {
             <div class="metric"><strong>${escapeHtml(brain.stage || "休眠")}</strong><span>当前阶段</span></div>
             <div class="metric"><strong>${escapeHtml(brain.trigger || "—")}</strong><span>本轮触发</span></div>
           </div>
+          ${roleRows}
           <div class="task-row"><span class="task-copy"><strong>权限模式</strong><span>${superModeOn() ? "超级模式：任意路径可读写，无需审批" : "普通模式：只读工作区，代码任务写独立副本"}</span></span><span class="pill ${superModeOn() ? "amber" : "green"}">${superModeOn() ? "超级" : "普通"}</span></div></article>
         <article class="card">${cardTitle("数字身体", digital.status || "")}
           <div class="task-row"><span class="task-icon">⌘</span><span class="task-copy">
@@ -601,15 +849,41 @@ function renderModule(view) {
               : '<div class="empty-state">还没有收到邮件。任务类邮件需要在主题或正文带上 #plana-token。</div>'
           }</article>
         <article class="card wide">${cardTitle("通道状态")}
-          <div class="task-row"><span class="task-icon">✉</span><span class="task-copy"><strong>${escapeHtml(inbox.address || "未配置邮箱")}</strong><span>IMAP 轮询 + SMTP 线程化回信</span></span><span class="pill ${inbox.address ? "green" : "gray"}">${inbox.address ? "监听中" : "未配置"}</span></div>
-          <div class="task-row"><span class="task-icon">⌘</span><span class="task-copy"><strong>桌面聊天</strong><span>本窗口的消息与 AR 语音共用同一段对话记忆</span></span><span class="pill green">已连接</span></div></article>
+          ${
+            Object.entries(inbox.characters || {})
+              .map(([id, value]) => {
+                const info = characterInfo(id);
+                const stateLabel = value.configured
+                  ? "监听中"
+                  : value.waiting_code
+                    ? "等授权码"
+                    : "未配置";
+                const klass = value.configured
+                  ? "green"
+                  : value.waiting_code
+                    ? "amber"
+                    : "gray";
+                return `<div class="task-row"><span class="task-icon">✉</span><span class="task-copy"><strong>${escapeHtml(value.address || info.name + " 的邮箱")}</strong><span>${info.name} · IMAP 轮询 + SMTP 线程化回信</span></span><span class="pill ${klass}">${stateLabel}</span></div>`;
+              })
+              .join("") ||
+            `<div class="task-row"><span class="task-icon">✉</span><span class="task-copy"><strong>${escapeHtml(inbox.address || "未配置邮箱")}</strong><span>IMAP 轮询 + SMTP 线程化回信</span></span><span class="pill ${inbox.address ? "green" : "gray"}">${inbox.address ? "监听中" : "未配置"}</span></div>`
+          }
+          <div class="task-row"><span class="task-icon">⌘</span><span class="task-copy"><strong>桌面聊天</strong><span>三个会话共用各自的记忆；私信互不可见</span></span><span class="pill green">已连接</span></div></article>
       </div>`;
   }
 
   if (view === "memory") {
+    const tabs = conversationList()
+      .filter((item) => item.kind === "dm")
+      .map(
+        (item) =>
+          `<button class="memory-tab ${memoryCharacter === item.character ? "active" : ""}" data-memory-character="${item.character}">${escapeHtml(characterInfo(item.character).name)}</button>`,
+      )
+      .join("");
     root.innerHTML = `${moduleHeader(view)}
       <div class="card-grid">
-        <article class="card wide">${cardTitle("长期记忆", `共 ${memory.length} 条`)}
+        <article class="card wide">${cardTitle(`${escapeHtml(characterInfo(memoryCharacter).name)}的长期记忆`, `共 ${memory.length} 条`)}
+          <div class="memory-tabs">${tabs}</div>
           ${
             memory.length
               ? memory
@@ -626,6 +900,13 @@ function renderModule(view) {
               : '<div class="empty-state">还没有记忆。</div>'
           }</article>
       </div>`;
+    $$("[data-memory-character]", root).forEach((button) =>
+      button.addEventListener("click", () => {
+        memoryCharacter = button.dataset.memoryCharacter;
+        memory = [];
+        loadMemory();
+      }),
+    );
   }
 
   if (view === "permissions") {
@@ -747,15 +1028,17 @@ async function poll() {
     const next = await api("/api/state");
     const snap = signature(next);
     if (snap !== lastSignature) {
-      const chatChanged =
-        (next.chat || []).length !== (state.chat || []).length;
       state = next;
       lastSignature = snap;
       updateChrome();
       renderConversations();
       if (activeView === "chat") {
-        updateChatHeader();
-        if (chatChanged) renderChatMessages();
+        if (chatShellKey() !== lastChatShell) {
+          renderChat();   // 角色/会话元数据变了：重建标题、占位符、消息区
+        } else {
+          updateChatHeader();
+          renderChatMessages();
+        }
       } else {
         render();
       }
@@ -770,8 +1053,7 @@ async function poll() {
       if (activeView === "activity") renderModule("activity");
     }
     if (activeView === "memory" && !memory.length) {
-      memory = (await api("/api/memory")).items || [];
-      renderModule("memory");
+      await loadMemory();
     }
   } catch (error) {
     const button = $("#activity-shortcut");
@@ -780,12 +1062,26 @@ async function poll() {
   }
 }
 
+async function loadMemory() {
+  try {
+    memory =
+      (
+        await api(
+          `/api/memory?character=${encodeURIComponent(memoryCharacter)}`,
+        )
+      ).items || [];
+  } catch (error) {
+    memory = [];
+  }
+  if (activeView === "memory") renderModule("memory");
+}
+
 $$(".nav-item").forEach((button) =>
   button.addEventListener("click", () => {
     activeView = button.dataset.view;
     if (activeView === "memory") memory = [];
     render();
-    if (activeView === "memory") poll();
+    if (activeView === "memory") loadMemory();
   }),
 );
 $("#new-chat").addEventListener("click", () => {

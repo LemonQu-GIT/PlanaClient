@@ -38,8 +38,8 @@ _INSTALL_CANDIDATES = (
 )
 
 
-def resolve_git_identity(cfg: dict) -> dict:
-    """从 digital 配置段取"当前角色"的 git 身份。
+def resolve_git_identity(cfg: dict, agent: str | None = None) -> dict:
+    """从 digital 配置段取 git 身份；agent 可覆盖"当前身体"（任务级）。
 
     git_identity 支持两种写法（configs/config.json 的 digital 段）：
       - 按角色分组（多角色共存，普拉娜/阿罗娜各一份）：
@@ -48,51 +48,78 @@ def resolve_git_identity(cfg: dict) -> dict:
       - 旧扁平写法（只有一份身份时）：
         "git_identity": {"name": ..., "email": ..., "token": ...}
 
-    agent 缺省按 "Plana" 取；分组不存在返回空 dict（= 不注入身份）。
+    agent 优先级：显式参数（任务自带的 agent，阿罗娜的任务就传 "Arona"）>
+    digital.agent > "Plana"。分组不存在返回空 dict（= 不注入身份）。
     """
     ident = (cfg or {}).get("git_identity")
     if not isinstance(ident, dict):
         return {}
     if "name" in ident or "email" in ident:   # 旧扁平写法，直接就是身份
         return ident
-    agent = str((cfg or {}).get("agent", "") or "Plana").strip() or "Plana"
-    group = ident.get(agent)
+    name = str(agent or "").strip() \
+        or str((cfg or {}).get("agent", "") or "Plana").strip() or "Plana"
+    group = ident.get(name)
+    if group is None:
+        # 也接受 GitHub 登录名（AronaBlueArchive）——任务书里写的是账号名，
+        # 配置里的分组键是角色名（Arona），两种叫法都该能取到同一身份。
+        for key, value in ident.items():
+            if isinstance(value, dict) and str(
+                    value.get("name", "")).strip().lower() == name.lower():
+                group = value
+                break
     return group if isinstance(group, dict) else {}
 
 
-def git_identity_env(ident: dict) -> dict:
-    """把 git_identity 配置翻译成给 git 子进程的环境变量（供 dsh 与 workspace 共用）。
+def git_author_env(ident: dict) -> dict:
+    """只注入 commit 归属（GIT_AUTHOR/COMMITTER_*），不碰 push。
 
-    commit 归属和 push 认证是两件事，这里一起解决：
-      - GIT_AUTHOR_*/GIT_COMMITTER_* 让 commit 的作者显示为普拉娜的
-        GitHub 账号（靠 email 匹配，用她账号的 noreply 地址）；
-      - worktree 继承的 SSH remote 推上去是桌主的身份，所以用
-        GIT_CONFIG_* 把 push 改成 HTTPS + 她自己的 token 认证，
-        对桌主本机的全局 git 配置零侵入；
-      - token 同时给 DIGITAL_GITHUB_TOKEN，github_tool.py 开 PR 用。
-    配置不完整时返回空 dict（保持桌主身份，什么都不注入）。
+    dsh 的工具 shell 里只应该"能提交、不能推送"：推送统一由父进程的
+    workspace.push_branch 做。否则 `remote.origin.pushurl` 会被继承到角色
+    操作的所有仓库上——比如在自己的主页仓库里 git push，会被改写成推老师
+    的主仓库（2026-10-24 阿罗娜主页事故的第二个隐患）。
     """
     name = str((ident or {}).get("name", "") or "").strip()
     email = str((ident or {}).get("email", "") or "").strip()
-    token = str((ident or {}).get("token", "") or "").strip()
-    repo = str((ident or {}).get("base_repo", "") or "").strip()
     if not (name and email):
         return {}
-    env = {
+    return {
         "GIT_AUTHOR_NAME": name,
         "GIT_COMMITTER_NAME": name,
         "GIT_AUTHOR_EMAIL": email,
         "GIT_COMMITTER_EMAIL": email,
     }
-    if not (token and repo):
+
+
+def git_push_env(ident: dict, repo: str | None = None) -> dict:
+    """commit 归属 + 对指定仓库的 HTTPS token 认证（不强制 pushurl）。
+
+    repo 缺省 = ident.base_repo。只用于父进程里真正要推送的那一次 git 调用；
+    让调用方显式选择目标，避免把别的仓库的 push 改写到老师主仓库。
+    """
+    env = dict(git_author_env(ident))
+    token = str((ident or {}).get("token", "") or "").strip()
+    repo = str(repo or (ident or {}).get("base_repo", "") or "").strip()
+    if not (env and token and repo):
         return env
     basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-    env["DIGITAL_GITHUB_TOKEN"] = token
     env["GIT_CONFIG_COUNT"] = "2"
     env["GIT_CONFIG_KEY_0"] = "remote.origin.pushurl"
     env["GIT_CONFIG_VALUE_0"] = f"https://github.com/{repo}.git"
     env["GIT_CONFIG_KEY_1"] = "http.https://github.com/.extraheader"
     env["GIT_CONFIG_VALUE_1"] = f"AUTHORIZATION: basic {basic}"
+    return env
+
+
+def git_identity_env(ident: dict) -> dict:
+    """完整身份（commit + push 到 base_repo + token 变量）。
+
+    历史接口：workspace.push_branch / 测试用。dsh 子进程现在只用
+    git_author_env（见 DshRunner._apply_git_identity）。
+    """
+    env = git_push_env(ident)
+    token = str((ident or {}).get("token", "") or "").strip()
+    if token and env:
+        env["DIGITAL_GITHUB_TOKEN"] = token
     return env
 
 
@@ -168,23 +195,37 @@ class DshRunner:
 
     # ---------------------------------------------------------------- 启动 ----
 
-    def _env(self, permission: str) -> dict:
+    def _env(self, permission: str, agent: str | None = None) -> dict:
         env = dict(os.environ)
         for key in _ENV_STRIP:
             env.pop(key, None)
         env["DSH_PERMISSION_MODE"] = str(permission)
+        # dsh 的工具 shell 会把名字里含 TOKEN/SECRET 的环境变量过滤掉（实测
+        # DIGITAL_GITHUB_TOKEN 在子进程里读不到），所以身份要再给一个不含敏感
+        # 词的名字：github_tool.py 用 DIGITAL_AGENT 去 config 里取对应 token。
+        env["DIGITAL_AGENT"] = str(
+            agent or (self.cfg.get("agent") or "Plana")).strip() or "Plana"
+        # 工作副本（worktree）里的代码可能是旧的；把主仓库与工具绝对路径给出去，
+        # github_tool 也靠 DIGITAL_REPO 找到主仓库的 configs/config.json。
+        repo = str(self.cfg.get("repo") or "").strip()
+        if repo:
+            env["DIGITAL_REPO"] = repo
+            env["DIGITAL_TOOL"] = str(
+                Path(repo) / "PlanaServer" / "digital" / "github_tool.py")
         if self.exe:
             # 只有直接调 exe 时才需要；走 dsh.cmd 的话它自己会设
             env["ELECTRON_RUN_AS_NODE"] = "1"
-        self._apply_git_identity(env)
+        self._apply_git_identity(env, agent)
         return env
 
-    def _apply_git_identity(self, env: dict) -> None:
-        """把当前角色的 git/GitHub 身份注入子进程环境（configs 里没填就不动）。
+    def _apply_git_identity(self, env: dict, agent: str | None = None) -> None:
+        """把当前角色的 commit 归属注入子进程环境（configs 里没填就不动）。
 
-        具体注入哪些变量、为什么，见模块级 git_identity_env() 的注释。
+        agent = 任务发起的角色（阿罗娜的任务 → "Arona"），缺省跟 digital.agent。
+        **只注入作者身份，不注入 pushurl/token**：dsh 里的 git 只提交，不推送；
+        推送由父进程 workspace.push_branch 用 git_push_env 做，目标仓库明确。
         """
-        env.update(git_identity_env(resolve_git_identity(self.cfg)))
+        env.update(git_author_env(resolve_git_identity(self.cfg, agent)))
 
     def argv(self, task: dict) -> list[str]:
         argv = [*self._prefix(), "--profile", self.profile,
@@ -230,7 +271,8 @@ class DshRunner:
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv, cwd=str(task.get("workspace") or None),
-                env=self._env(task.get("permission", "read-only")),
+                env=self._env(task.get("permission", "read-only"),
+                              task.get("agent")),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 creationflags=CREATE_NO_WINDOW)
@@ -326,6 +368,26 @@ class DshRunner:
                 lines.append(text)
 
     @staticmethod
+    def _absorb_usage(result: dict, usage: dict) -> None:
+        """把 step_end.usage 合并进 result["usage"]。
+
+        dsh 的 usage 是**会话累计值**（totalTokens 单调递增），所以取最大值；
+        如果遇到按步给增量的 dsh 版本（数值回落），再累加兜底。
+        """
+        total = max(0, int(usage.get("totalTokens", 0) or 0))
+        prompt = max(0, int(usage.get("inputTokens", 0) or 0))
+        completion = max(0, int(usage.get("outputTokens", 0) or 0))
+        current = result["usage"]
+        if total >= current["total"]:
+            current["input"] = max(current["input"], prompt)
+            current["output"] = max(current["output"], completion)
+            current["total"] = total
+        else:
+            current["input"] += prompt
+            current["output"] += completion
+            current["total"] += total
+
+    @staticmethod
     def _absorb(result: dict, event: dict) -> None:
         """从事件里汇总会话 ID / 最终答复 / token 用量。"""
         kind = event.get("type")
@@ -336,9 +398,7 @@ class DshRunner:
         elif kind == "status":
             usage = event.get("usage")
             if isinstance(usage, dict):
-                result["usage"]["input"] += int(usage.get("inputTokens", 0) or 0)
-                result["usage"]["output"] += int(usage.get("outputTokens", 0) or 0)
-                result["usage"]["total"] += int(usage.get("totalTokens", 0) or 0)
+                DshRunner._absorb_usage(result, usage)
             reason = event.get("reason")
             if event.get("phase") == "turn_end" and isinstance(reason, dict) \
                     and reason.get("kind") == "error":
