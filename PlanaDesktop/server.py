@@ -28,6 +28,9 @@ ROOT = Path(__file__).resolve().parent
 SERVER_DIR = ROOT.parent / "PlanaServer"
 STATE_DIR = Path(os.environ.get("PLANA_STATE_DIR") or (SERVER_DIR / "state"))
 MEMORY_FILE = SERVER_DIR / "memory" / "memory.md"
+ICON_FILE = ROOT / "assets" / "plana.ico"
+# 任务栏按 AppUserModelID 分组；不设的话会落到 python.exe 的图标上
+APP_USER_MODEL_ID = "PlanaClient.PlanaDesktop"
 COMMAND_TYPES = {"chat", "approve", "reject", "cancel", "enqueue", "ping",
                  "super_mode"}
 _MEMORY_RE = re.compile(r"^- \[(\d+)\]\[(\w+)\]\[(\d{4}-\d{2}-\d{2})\] (.+)$")
@@ -157,6 +160,41 @@ def install_window_behavior(window):
     _window_procedures[hwnd.value] = callback
     initial_corner = ctypes.c_int(1 if is_zoomed(hwnd) else 2)
     dwm_set_window_attribute(hwnd, 33, ctypes.byref(initial_corner), ctypes.sizeof(initial_corner))
+
+
+def install_window_icon(hwnd):
+    """Give the taskbar / Alt-Tab the Plana icon instead of python.exe's.
+
+    WM_SETICON does not copy the handle, so the loaded HICONs are simply
+    never destroyed for the lifetime of the process.
+    """
+    if not ICON_FILE.is_file():
+        return
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    load_image = user32.LoadImageW
+    load_image.argtypes = (
+        wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+        ctypes.c_int, ctypes.c_int, wintypes.UINT,
+    )
+    load_image.restype = wintypes.HANDLE
+    send_message = user32.SendMessageW
+    send_message.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                             wintypes.LPARAM)
+    send_message.restype = ctypes.c_ssize_t
+
+    IMAGE_ICON = 1
+    LR_LOADFROMFILE = 0x0010
+    WM_SETICON = 0x0080
+    ICON_SMALL, ICON_BIG = 0, 1
+    SM_CXICON, SM_CXSMICON = 11, 49
+    for kind, size in ((ICON_SMALL, user32.GetSystemMetrics(SM_CXSMICON)),
+                       (ICON_BIG, user32.GetSystemMetrics(SM_CXICON))):
+        if size <= 0:
+            size = 16 if kind == ICON_SMALL else 32
+        icon = load_image(None, str(ICON_FILE), IMAGE_ICON, size, size,
+                          LR_LOADFROMFILE)
+        if icon:
+            send_message(hwnd, WM_SETICON, kind, icon)
 
 
 class DesktopHandler(SimpleHTTPRequestHandler):
@@ -393,6 +431,8 @@ def main():
         ) from exc
 
     api = WindowApi()
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+        APP_USER_MODEL_ID)
     server = ThreadingHTTPServer(("127.0.0.1", 0), DesktopHandler)
     host, port = server.server_address
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -419,7 +459,12 @@ def main():
 
         Action = importlib.import_module("System").Action
 
-        window.native.Invoke(Action(lambda: install_window_behavior(window)))
+        def configure():
+            install_window_behavior(window)
+            install_window_icon(
+                wintypes.HWND(window.native.Handle.ToInt32()))
+
+        window.native.Invoke(Action(configure))
 
     window.events.shown += configure_native_window
     try:

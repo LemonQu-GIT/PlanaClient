@@ -14,6 +14,7 @@ tool_call/tool_result/final）刚好就是界面需要的东西。我们只负�
 credentials/authorization/deepseek-account 三个插件，复用桌面端已登录的账号。
 """
 import asyncio
+import base64
 import json
 import os
 import shutil
@@ -35,6 +36,64 @@ _INSTALL_CANDIDATES = (
     Path(r"C:\Program Files\DeepseekHarness"),
     Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "DeepseekHarness",
 )
+
+
+def resolve_git_identity(cfg: dict) -> dict:
+    """从 digital 配置段取"当前角色"的 git 身份。
+
+    git_identity 支持两种写法（configs/config.json 的 digital 段）：
+      - 按角色分组（多角色共存，普拉娜/阿罗娜各一份）：
+        "agent": "Plana",
+        "git_identity": {"Plana": {...}, "Arona": {...}}
+      - 旧扁平写法（只有一份身份时）：
+        "git_identity": {"name": ..., "email": ..., "token": ...}
+
+    agent 缺省按 "Plana" 取；分组不存在返回空 dict（= 不注入身份）。
+    """
+    ident = (cfg or {}).get("git_identity")
+    if not isinstance(ident, dict):
+        return {}
+    if "name" in ident or "email" in ident:   # 旧扁平写法，直接就是身份
+        return ident
+    agent = str((cfg or {}).get("agent", "") or "Plana").strip() or "Plana"
+    group = ident.get(agent)
+    return group if isinstance(group, dict) else {}
+
+
+def git_identity_env(ident: dict) -> dict:
+    """把 git_identity 配置翻译成给 git 子进程的环境变量（供 dsh 与 workspace 共用）。
+
+    commit 归属和 push 认证是两件事，这里一起解决：
+      - GIT_AUTHOR_*/GIT_COMMITTER_* 让 commit 的作者显示为普拉娜的
+        GitHub 账号（靠 email 匹配，用她账号的 noreply 地址）；
+      - worktree 继承的 SSH remote 推上去是桌主的身份，所以用
+        GIT_CONFIG_* 把 push 改成 HTTPS + 她自己的 token 认证，
+        对桌主本机的全局 git 配置零侵入；
+      - token 同时给 DIGITAL_GITHUB_TOKEN，github_tool.py 开 PR 用。
+    配置不完整时返回空 dict（保持桌主身份，什么都不注入）。
+    """
+    name = str((ident or {}).get("name", "") or "").strip()
+    email = str((ident or {}).get("email", "") or "").strip()
+    token = str((ident or {}).get("token", "") or "").strip()
+    repo = str((ident or {}).get("base_repo", "") or "").strip()
+    if not (name and email):
+        return {}
+    env = {
+        "GIT_AUTHOR_NAME": name,
+        "GIT_COMMITTER_NAME": name,
+        "GIT_AUTHOR_EMAIL": email,
+        "GIT_COMMITTER_EMAIL": email,
+    }
+    if not (token and repo):
+        return env
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    env["DIGITAL_GITHUB_TOKEN"] = token
+    env["GIT_CONFIG_COUNT"] = "2"
+    env["GIT_CONFIG_KEY_0"] = "remote.origin.pushurl"
+    env["GIT_CONFIG_VALUE_0"] = f"https://github.com/{repo}.git"
+    env["GIT_CONFIG_KEY_1"] = "http.https://github.com/.extraheader"
+    env["GIT_CONFIG_VALUE_1"] = f"AUTHORIZATION: basic {basic}"
+    return env
 
 
 class DshRunner:
@@ -117,7 +176,15 @@ class DshRunner:
         if self.exe:
             # 只有直接调 exe 时才需要；走 dsh.cmd 的话它自己会设
             env["ELECTRON_RUN_AS_NODE"] = "1"
+        self._apply_git_identity(env)
         return env
+
+    def _apply_git_identity(self, env: dict) -> None:
+        """把当前角色的 git/GitHub 身份注入子进程环境（configs 里没填就不动）。
+
+        具体注入哪些变量、为什么，见模块级 git_identity_env() 的注释。
+        """
+        env.update(git_identity_env(resolve_git_identity(self.cfg)))
 
     def argv(self, task: dict) -> list[str]:
         argv = [*self._prefix(), "--profile", self.profile,

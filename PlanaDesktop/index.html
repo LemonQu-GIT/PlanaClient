@@ -6,64 +6,233 @@
     <meta name="theme-color" content="#f5f6f8" />
     <meta name="description" content="Plana Desktop — 数字居所与工作中心" />
     <title>Plana Desktop</title>
-    <link rel="icon" href="./assets/plana.jpg" type="image/jpeg" />
+    <link rel="icon" href="./assets/plana.png" type="image/png" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <div class="app-shell">
       <aside class="sidebar" aria-label="主导航">
         <div class="window-controls">
-          <button class="window-control close-control" id="window-close" aria-label="关闭窗口" title="关闭"><span></span></button>
-          <button class="window-control minimize-control" id="window-minimize" aria-label="最小化窗口" title="最小化"><span></span></button>
-          <button class="window-control maximize-control" id="window-maximize" aria-label="最大化或还原窗口" title="最大化 / 还原"><span></span></button>
+          <button
+            class="window-control close-control"
+            id="window-close"
+            aria-label="关闭窗口"
+            title="关闭"
+          >
+            <span></span>
+          </button>
+          <button
+            class="window-control minimize-control"
+            id="window-minimize"
+            aria-label="最小化窗口"
+            title="最小化"
+          >
+            <span></span>
+          </button>
+          <button
+            class="window-control maximize-control"
+            id="window-maximize"
+            aria-label="最大化或还原窗口"
+            title="最大化 / 还原"
+          >
+            <span></span>
+          </button>
           <span class="window-title">PLANA DESKTOP</span>
         </div>
         <div class="sidebar-top">
-          <button class="icon-button search-trigger" id="search-trigger" aria-label="搜索对话" title="搜索"><svg viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.5"/><path d="m16 16 4.2 4.2"/></svg></button>
-          <button class="icon-button primary-icon" id="new-chat" aria-label="新建对话" title="新建对话"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
+          <button
+            class="icon-button search-trigger"
+            id="search-trigger"
+            aria-label="搜索对话"
+            title="搜索"
+          >
+            <svg viewBox="0 0 24 24">
+              <circle cx="10.8" cy="10.8" r="6.5" />
+              <path d="m16 16 4.2 4.2" />
+            </svg>
+          </button>
+          <button
+            class="icon-button primary-icon"
+            id="new-chat"
+            aria-label="新建对话"
+            title="新建对话"
+          >
+            <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg>
+          </button>
         </div>
-        <div class="search-box" id="search-box" hidden><svg viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.5"/><path d="m16 16 4.2 4.2"/></svg><input id="search-input" placeholder="搜索对话" aria-label="搜索对话" /><kbd>ESC</kbd></div>
+        <div class="search-box" id="search-box" hidden>
+          <svg viewBox="0 0 24 24">
+            <circle cx="10.8" cy="10.8" r="6.5" />
+            <path d="m16 16 4.2 4.2" /></svg
+          ><input
+            id="search-input"
+            placeholder="搜索对话"
+            aria-label="搜索对话"
+          /><kbd>ESC</kbd>
+        </div>
 
         <div class="sidebar-scroll">
           <div class="nav-section">
             <div class="section-label">工作台</div>
-            <button class="nav-item" data-view="presence"><span class="nav-glyph presence-glyph"><i></i></span><span>状态总览</span><span class="nav-meta live-meta">在线</span></button>
-            <button class="nav-item" data-view="tasks"><span class="nav-glyph"><svg viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></svg></span><span>任务队列</span><span class="nav-count">3</span></button>
-            <button class="nav-item" data-view="workspace"><span class="nav-glyph"><svg viewBox="0 0 24 24"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 5l-4 14"/></svg></span><span>工作区</span><span class="nav-meta">1</span></button>
-            <button class="nav-item" data-view="inbox"><span class="nav-glyph"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="m4 7 8 6 8-6"/></svg></span><span>收件箱</span><span class="nav-count muted-count">2</span></button>
-            <button class="nav-item" data-view="memory"><span class="nav-glyph"><svg viewBox="0 0 24 24"><path d="M12 3a7 7 0 0 0-4 12.7V19h8v-3.3A7 7 0 0 0 12 3ZM9 22h6M9 10a3 3 0 0 1 3-3"/></svg></span><span>记忆</span></button>
-            <button class="nav-item" data-view="permissions"><span class="nav-glyph"><svg viewBox="0 0 24 24"><path d="M12 3 20 6v5c0 5-3.4 8.2-8 10-4.6-1.8-8-5-8-10V6l8-3Z"/><path d="m9 12 2 2 4-4"/></svg></span><span>权限中心</span><span class="nav-count alert-count">1</span></button>
-            <button class="nav-item" data-view="activity"><span class="nav-glyph"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg></span><span>活动记录</span></button>
+            <button class="nav-item" data-view="presence">
+              <span class="nav-glyph presence-glyph"><i></i></span
+              ><span>状态总览</span><span class="nav-meta live-meta">在线</span>
+            </button>
+            <button class="nav-item" data-view="tasks">
+              <span class="nav-glyph"
+                ><svg viewBox="0 0 24 24">
+                  <path
+                    d="M8 6h12M8 12h12M8 18h12M3.5 6h.01M3.5 12h.01M3.5 18h.01"
+                  /></svg></span
+              ><span>任务队列</span><span class="nav-count">3</span>
+            </button>
+            <button class="nav-item" data-view="workspace">
+              <span class="nav-glyph"
+                ><svg viewBox="0 0 24 24">
+                  <path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 5l-4 14" /></svg></span
+              ><span>工作区</span><span class="nav-meta">1</span>
+            </button>
+            <button class="nav-item" data-view="inbox">
+              <span class="nav-glyph"
+                ><svg viewBox="0 0 24 24">
+                  <rect x="3" y="5" width="18" height="14" rx="3" />
+                  <path d="m4 7 8 6 8-6" /></svg></span
+              ><span>收件箱</span><span class="nav-count muted-count">2</span>
+            </button>
+            <button class="nav-item" data-view="memory">
+              <span class="nav-glyph"
+                ><svg viewBox="0 0 24 24">
+                  <path
+                    d="M12 3a7 7 0 0 0-4 12.7V19h8v-3.3A7 7 0 0 0 12 3ZM9 22h6M9 10a3 3 0 0 1 3-3"
+                  /></svg></span
+              ><span>记忆</span>
+            </button>
+            <button class="nav-item" data-view="permissions">
+              <span class="nav-glyph"
+                ><svg viewBox="0 0 24 24">
+                  <path
+                    d="M12 3 20 6v5c0 5-3.4 8.2-8 10-4.6-1.8-8-5-8-10V6l8-3Z"
+                  />
+                  <path d="m9 12 2 2 4-4" /></svg></span
+              ><span>权限中心</span><span class="nav-count alert-count">1</span>
+            </button>
+            <button class="nav-item" data-view="activity">
+              <span class="nav-glyph"
+                ><svg viewBox="0 0 24 24">
+                  <path d="M3 12h4l3-8 4 16 3-8h4" /></svg></span
+              ><span>活动记录</span>
+            </button>
           </div>
 
           <div class="conversation-section">
-            <div class="section-heading"><span class="section-label">最近对话</span><button class="text-icon" id="show-all" title="显示全部">•••</button></div>
+            <div class="section-heading">
+              <span class="section-label">最近对话</span
+              ><button class="text-icon" id="show-all" title="显示全部">
+                •••
+              </button>
+            </div>
             <div class="conversation-list" id="conversation-list"></div>
           </div>
         </div>
 
         <div class="sidebar-footer">
-          <img class="user-avatar" src="./assets/lemonqu.jpg" alt="LemonQu 的头像" />
-          <div class="user-copy"><strong>LemonQu</strong><span>本地工作区</span></div>
+          <img
+            class="user-avatar"
+            src="./assets/lemonqu.jpg"
+            alt="LemonQu 的头像"
+          />
+          <div class="user-copy">
+            <strong>LemonQu</strong><span>本地工作区</span>
+          </div>
           <div class="theme-control">
-            <button class="icon-button theme-button" id="theme-trigger" aria-label="切换主题" title="主题：跟随系统" aria-haspopup="true" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M20.5 15.2A8.5 8.5 0 0 1 8.8 3.5 8.5 8.5 0 1 0 20.5 15.2Z"/></svg></button>
-            <div class="theme-menu" id="theme-menu" role="menu" aria-label="选择主题" hidden>
-              <button type="button" role="menuitemradio" data-theme-choice="light">浅色</button>
-              <button type="button" role="menuitemradio" data-theme-choice="dark">深色</button>
-              <button type="button" role="menuitemradio" data-theme-choice="system">跟随系统</button>
+            <button
+              class="icon-button theme-button"
+              id="theme-trigger"
+              aria-label="切换主题"
+              title="主题：跟随系统"
+              aria-haspopup="true"
+              aria-expanded="false"
+            >
+              <svg viewBox="0 0 24 24">
+                <path
+                  d="M20.5 15.2A8.5 8.5 0 0 1 8.8 3.5 8.5 8.5 0 1 0 20.5 15.2Z"
+                />
+              </svg>
+            </button>
+            <div
+              class="theme-menu"
+              id="theme-menu"
+              role="menu"
+              aria-label="选择主题"
+              hidden
+            >
+              <button
+                type="button"
+                role="menuitemradio"
+                data-theme-choice="light"
+              >
+                浅色
+              </button>
+              <button
+                type="button"
+                role="menuitemradio"
+                data-theme-choice="dark"
+              >
+                深色
+              </button>
+              <button
+                type="button"
+                role="menuitemradio"
+                data-theme-choice="system"
+              >
+                跟随系统
+              </button>
             </div>
           </div>
-          <button class="icon-button settings-button" aria-label="设置" title="设置"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-1.8 3.1-.2-.1a1.7 1.7 0 0 0-1.8.2l-.2.1h-3.6l-.1-.2a1.7 1.7 0 0 0-1.5-1l-.2.1-3.1-1.8.1-.2a1.7 1.7 0 0 0-.2-1.8l-.1-.2v-3.6l.2-.1a1.7 1.7 0 0 0 1-1.5l-.1-.2 1.8-3.1.2.1a1.7 1.7 0 0 0 1.8-.2l.2-.1h3.6l.1.2a1.7 1.7 0 0 0 1.5 1l.2-.1 3.1 1.8-.1.2a1.7 1.7 0 0 0 .2 1.8l.1.2v3.6l-.2.1a1.7 1.7 0 0 0-1 1.5Z"/></svg></button>
+          <button
+            class="icon-button settings-button"
+            aria-label="设置"
+            title="设置"
+          >
+            <svg viewBox="0 0 24 24">
+              <circle cx="12" cy="12" r="3" />
+              <path
+                d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-1.8 3.1-.2-.1a1.7 1.7 0 0 0-1.8.2l-.2.1h-3.6l-.1-.2a1.7 1.7 0 0 0-1.5-1l-.2.1-3.1-1.8.1-.2a1.7 1.7 0 0 0-.2-1.8l-.1-.2v-3.6l.2-.1a1.7 1.7 0 0 0 1-1.5l-.1-.2 1.8-3.1.2.1a1.7 1.7 0 0 0 1.8-.2l.2-.1h3.6l.1.2a1.7 1.7 0 0 0 1.5 1l.2-.1 3.1 1.8-.1.2a1.7 1.7 0 0 0 .2 1.8l.1.2v3.6l-.2.1a1.7 1.7 0 0 0-1 1.5Z"
+              />
+            </svg>
+          </button>
         </div>
       </aside>
 
       <main class="main-panel">
         <header class="topbar">
-          <div class="topbar-context"><span class="context-dot"></span><span id="topbar-label">私人对话</span><span class="topbar-divider">/</span><span class="context-muted" id="topbar-sub">端到端私密空间</span></div>
-          <div class="topbar-actions"><button class="soft-button" id="activity-shortcut"><span class="pulse-dot"></span>运行正常</button><button class="icon-button top-icon" title="更多选项" aria-label="更多选项"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></svg></button></div>
+          <div class="topbar-context">
+            <span class="context-dot"></span
+            ><span id="topbar-label">私人对话</span
+            ><span class="topbar-divider">/</span
+            ><span class="context-muted" id="topbar-sub">端到端私密空间</span>
+          </div>
+          <div class="topbar-actions">
+            <button class="soft-button" id="activity-shortcut">
+              <span class="pulse-dot"></span>运行正常</button
+            ><button
+              class="icon-button top-icon"
+              title="更多选项"
+              aria-label="更多选项"
+            >
+              <svg viewBox="0 0 24 24">
+                <circle cx="5" cy="12" r="1" />
+                <circle cx="12" cy="12" r="1" />
+                <circle cx="19" cy="12" r="1" />
+              </svg>
+            </button>
+          </div>
         </header>
         <section id="view-root" class="view-root"></section>
       </main>

@@ -33,6 +33,22 @@ _RULES_REST = """\
 RULES = _SCOPE_WORKSPACE + "\n" + _RULES_REST
 RULES_FULL = _SCOPE_FULL + "\n" + _RULES_REST
 
+# 老师配置了 git_identity（她自己的 GitHub 账号）时才追加的家规；
+# 没配置的部署永远不注入，默认权限模型保持"禁止一切对外提交"。
+_RULES_GIT = """\
+
+7. GitHub 例外（老师已给你独立 GitHub 账号）：环境变量
+   DIGITAL_GITHUB_TOKEN 是你的 GitHub 凭证，只允许通过
+   PlanaServer/digital/github_tool.py 使用（pr-create / pr-list /
+   repo-create / file-get / file-put），绝不读取、打印或复制它的值。
+   对老师的仓库（base_repo）：git push 只允许推 origin 上 digital/ 开头
+   的任务分支（通常任务结束会自动推送并开 PR，一般不用你手动做），
+   仍然禁止 push / merge main 等受保护分支。
+   对你自己账号下的仓库（比如你的个人主页）：可以用 repo-create /
+   file-get / file-put 直接创建和修改。
+   禁止上述工具之外的任何 HTTP 上传。
+"""
+
 
 def rules_for(permission: str) -> str:
     """按沙盒档位选家规：完全权限下允许访问任务指定的外部路径。"""
@@ -51,6 +67,10 @@ def build_prompt(task: dict, cfg: dict | None = None) -> str:
     permission = task.get("permission", "")
 
     parts = [rules_for(permission), ""]
+    from .dsh import resolve_git_identity   # 局部导入：prompts 保持零依赖
+    if str(resolve_git_identity(cfg).get("token", "") or "").strip():
+        parts.append(_RULES_GIT)
+        parts.append("")
     parts.append(f"## 任务\n标题：{title}\n类型：{kind}（沙盒档位：{permission}）")
     if workspace:
         parts.append(f"工作目录：{workspace}")

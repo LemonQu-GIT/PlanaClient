@@ -18,12 +18,15 @@ checkout 一次就够；数字身体本来就是串行跑任务，复用 worktre
 合并由老师批准后在主仓库手动/由 wrapper 做，不在这里做。
 """
 import asyncio
+import os
 import shutil
 import subprocess
 import time
 from pathlib import Path
 
 from relay.log_util import log
+
+from digital.dsh import git_identity_env, resolve_git_identity
 
 STATE_DIR = Path(__file__).resolve().parent.parent / "state"
 
@@ -33,6 +36,7 @@ class Workspace:
         self.root = Path(str(cfg.get("workspace_root", r"C:\Users\lemon\PlanaWork")))
         self.repo = Path(str(cfg.get("repo", r"E:\PlanaClient")))
         self.base = str(cfg.get("base_branch", "main"))
+        self.ident = resolve_git_identity(cfg)
         self.home = self.root / "home"
         self.tree = self.root / "repo"
         self.patch_dir = STATE_DIR / "patches"
@@ -75,10 +79,10 @@ class Workspace:
     def _is_worktree(self) -> bool:
         return (self.tree / ".git").exists()
 
-    def _git(self, cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    def _git(self, cwd: Path, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
         return subprocess.run([self.git, "-C", str(cwd), *args],
                               capture_output=True, text=True, timeout=180,
-                              errors="ignore")
+                              errors="ignore", env=env)
 
     # ---------------------------------------------------------------- 任务 ----
 
@@ -125,8 +129,10 @@ class Workspace:
             return {"branch": branch, "files": [], "diffstat": "",
                     "commit": "", "patch": "", "note": "没有改动"}
         self._git(self.tree, "add", "-A")
-        commit = self._git(self.tree, "-c", "user.name=Plana",
-                           "-c", "user.email=plana@local",
+        ident = git_identity_env(self.ident)
+        author = ["-c", f"user.name={ident.get('GIT_AUTHOR_NAME', 'Plana')}",
+                  "-c", f"user.email={ident.get('GIT_AUTHOR_EMAIL', 'plana@local')}"]
+        commit = self._git(self.tree, *author,
                            "commit", "--no-verify", "-m",
                            f"digital: {task.get('title', '')[:80]}")
         diffstat = self._git(self.tree, "diff", "--stat",
@@ -152,6 +158,31 @@ class Workspace:
                 "commit": sha, "patch": patch_path,
                 "error": None if commit.returncode == 0
                 else commit.stderr.strip()[:300]}
+
+    async def push_branch(self, task: dict) -> dict:
+        """把任务分支推到 GitHub（只在 git_identity 配了 token 时可用）。
+
+        认证走当前角色自己的 PAT（pushurl 改 HTTPS + extraheader，见
+        dsh.git_identity_env），推的是 origin 上的任务分支，永远不碰
+        main。返回 {"ok", "error"}。
+        """
+        if task.get("kind") != "code" or not self.ready:
+            return {"ok": False, "error": "非代码任务或工作区未就绪"}
+        ident = git_identity_env(self.ident)
+        if "DIGITAL_GITHUB_TOKEN" not in ident:
+            return {"ok": False, "error": "git_identity 未配置 token"}
+        branch = task.get("branch") or f"digital/{task['id']}"
+        env = dict(os.environ)
+        env.update(ident)
+        result = await asyncio.to_thread(
+            self._git, self.tree, "push", "--force", "origin",
+            f"HEAD:refs/heads/{branch}", env=env)
+        ok = result.returncode == 0
+        if not ok:
+            log(f"digital: 推送 {branch} 失败：{(result.stderr or '').strip()[-200:]}",
+                "WARNING")
+        return {"ok": ok,
+                "error": None if ok else (result.stderr or "").strip()[-300:]}
 
     # ---------------------------------------------------------------- 状态 ----
 

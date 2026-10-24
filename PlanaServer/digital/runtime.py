@@ -20,8 +20,8 @@ import time
 from relay import tokens
 from relay.log_util import log
 
-from . import guard, prompts
-from .dsh import DshRunner
+from . import github_tool, guard, prompts
+from .dsh import DshRunner, resolve_git_identity
 from .tasks import TaskStore
 from .workspace import Workspace
 
@@ -341,6 +341,11 @@ class DigitalRuntime:
             "patch": extra.get("patch") or "",
             "commit": extra.get("commit") or "",
         }
+        # GitHub 提交：配置了她自己的账号（git_identity.token）且改动真的
+        # commit 上了，就把任务分支推到 GitHub 并开 PR，由老师在 GitHub
+        # （或本地批准流）审查合并。失败只记日志，不影响任务成败。
+        if ok and extra.get("commit"):
+            payload["pr"] = await self._submit_pull_request(task, extra, payload)
         state_name = "done" if ok else ("cancelled" if self._cancel_requested
                                        else "failed")
         # 合并闸门：改动碰到受保护文件时，任务本身算完成，但必须先经老师批准
@@ -395,6 +400,45 @@ class DigitalRuntime:
                     await maybe
             except Exception as error:
                 log(f"digital: 汇报回调失败 {error}", "WARNING", save=False)
+
+    async def _submit_pull_request(self, task: dict, extra: dict,
+                                   payload: dict) -> str:
+        """推任务分支 + 开 PR（git_identity 没配 token 时直接返回空串）。
+
+        commit 已用当前角色（普拉娜/阿罗娜）的 GitHub 身份落盘，push 走
+        她自己的 PAT，PR 由她的账号创建——整个过程对桌主的全局
+        git/gh 配置零依赖。
+        """
+        ident = resolve_git_identity(self.cfg)
+        token = str(ident.get("token", "") or "").strip()
+        repo = str(ident.get("base_repo", "") or "").strip()
+        branch = extra.get("branch") or f"digital/{task['id']}"
+        if not (token and repo):
+            return ""
+        try:
+            pushed = await self.workspace.push_branch(task)
+            if not pushed.get("ok"):
+                log(f"digital: 跳过 PR（推送失败）：{pushed.get('error')}",
+                    "WARNING")
+                return ""
+            try:
+                pr = await asyncio.to_thread(
+                    github_tool.pr_create, repo, token, branch,
+                    task.get("title", ""), self.workspace.base,
+                    _short(payload.get("text"), 2000) or "（无汇报）")
+                url = str(pr.get("html_url", ""))
+                log(f"digital: 已开 PR {url}", "INFO")
+                return url
+            except RuntimeError as error:
+                # 分支重推后 PR 已存在：找回那条，不重复开
+                if "already exists" not in str(error):
+                    raise
+                pr = await asyncio.to_thread(
+                    github_tool.pr_find, repo, token, branch)
+                return str((pr or {}).get("html_url", ""))
+        except Exception as error:   # 网络/权限问题不能拖垮任务本身
+            log(f"digital: 开 PR 失败：{_short(error, 200)}", "WARNING")
+            return ""
 
     # ---------------------------------------------------------------- 事件 ----
 
