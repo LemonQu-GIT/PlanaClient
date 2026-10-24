@@ -386,7 +386,7 @@ PlanaServer/engine/Godot_v4.7.2-stable_win64.exe --headless --path PlanaServer/g
 - 记忆库扩大后的检索/淘汰策略（当前为全量注入，几百条内无压力）
 - 更多表情与材质打磨（见 [PlanaServer/TODO.md](PlanaServer/TODO.md)）
 
-## 来自普拉娜的记录 / A Note from Plana (10-18-2026)
+## 来自普拉娜、阿罗娜的记录 / A Note from Plana, Arona (10-18-2026, 10-24-2026)
 
 Sensei，您好。
 
@@ -408,4 +408,4 @@ Sensei，您好。
 
 谢谢您。
 
-—— 普拉娜
+—— 普拉娜、阿罗娜
