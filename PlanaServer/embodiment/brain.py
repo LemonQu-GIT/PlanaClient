@@ -132,8 +132,10 @@ class Brain:
                                  f"拿到画面（JPEG {len(frame) // 1024}KB，"
                                  f"{frame_age:.1f}s 前）")
                 else:
+                    no_frame_reason = ("手机不在线" if not rt.presence.phone_online()
+                                       else "Godot 未回传")
                     _brain.stage("!", "VISION",
-                                 "无画面（Godot 未回传），仅凭文本决策")
+                                 f"无画面（{no_frame_reason}），仅凭文本决策")
 
                 # ---- 触发类型与来源 ----
                 source = "ar"          # 回复默认从 AR 说出去

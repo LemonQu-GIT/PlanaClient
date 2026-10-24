@@ -70,6 +70,20 @@ function clock(ts) {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
+// 聊天区时间分隔：今天只有时间，昨天加“昨天”，更早加“X月X日”
+function chatTimeLabel(ts) {
+  const date = new Date(ts * 1000);
+  const hours = date.getHours();
+  const h12 = hours % 12 || 12;
+  const time = `${String(h12).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")} ${hours < 12 ? "AM" : "PM"}`;
+  const dayStart = (value) =>
+    new Date(value.getFullYear(), value.getMonth(), value.getDate()).getTime();
+  const days = Math.round((dayStart(new Date()) - dayStart(date)) / 86400000);
+  if (days <= 0) return time;
+  if (days === 1) return `昨天 ${time}`;
+  return `${date.getMonth() + 1}月${date.getDate()}日 ${time}`;
+}
+
 // 只比较"界面上真的会变"的字段：state.ts / tokens.updated 每次落盘都变，
 // 拿整份 JSON 比较会导致每秒重画（滚动位置被重置）。签名相同就不重画。
 function signature(current) {
@@ -111,6 +125,10 @@ function signature(current) {
     approvals,
     tokens: [pick(tokens.ollama), pick(tokens.harness)],
     inbox: [inbox.address, inbox.unread, (inbox.last || []).length],
+    services: Object.entries(current.services || {}).map(([key, item]) => [
+      key,
+      item?.online,
+    ]),
     workspace: current.workspace,
     chat: (current.chat || []).length,
     superMode: !!current.settings?.super_mode,
@@ -310,9 +328,20 @@ function renderChatMessages() {
   if (chat.length === lastChatCount) return;
   lastChatCount = chat.length;
   const pinned = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
-  $$("article.message", box).forEach((node) => node.remove());
-  // 连续的普拉娜消息成一组：名称只挂在组内第一条，头像只挂在组内最后一条左侧
+  // 只清消息和时间分隔；顶部那条“本地会话”静态分隔不能删
+  $$("article.message, .date-divider.chat-time", box).forEach((node) =>
+    node.remove(),
+  );
+  // 连续的普拉娜消息成一组：名称只挂在组内第一条，头像只挂在组内最后一条左侧；
+  // 与上一条相隔超过 4 分钟时，先插一条居中的时间分隔
   chat.forEach((message, index) => {
+    const prev = chat[index - 1];
+    if (prev?.ts && message.ts && message.ts - prev.ts > 240) {
+      const divider = document.createElement("div");
+      divider.className = "date-divider chat-time";
+      divider.textContent = chatTimeLabel(message.ts);
+      box.append(divider);
+    }
     const inGroup = (item) => item?.role === "assistant";
     box.append(
       message.role === "assistant"
@@ -437,6 +466,23 @@ function taskRow(task) {
       ${taskSteps(task)}</div>${statePill(task.state)}</div>`;
 }
 
+// 本地 api 端（PlanaDesktop 探测 config.json 里的端口后写进 state.services）
+const SERVICE_LABELS = {
+  asr: ["🎙", "ASR 语音转文字"],
+  hand: ["✋", "手部检测"],
+  yolo: ["👁", "YOLO 识别"],
+  relay: ["◉", "主服务端"],
+  ardy: ["🏃", "ARDY 动作生成"],
+  tts: ["🎵", "GPT-SoVITS"],
+};
+
+function serviceRow(key) {
+  const [icon, label] = SERVICE_LABELS[key];
+  const info = (state.services || {})[key] || {};
+  const endpoint = info.host ? `${info.host}:${info.port}` : "端口未知";
+  return `<div class="task-row"><span class="task-icon">${icon}</span><span class="task-copy"><strong>${label}</strong><span>${endpoint}</span></span><span class="pill ${info.online ? "green" : "gray"}">${info.online ? "在线" : "离线"}</span></div>`;
+}
+
 function renderModule(view) {
   // 保留滚动位置：状态刷新时用户正在往下看，不能把人弹回顶部
   const previous = $(".module-view");
@@ -487,11 +533,14 @@ function renderModule(view) {
             <div class="metric"><strong>${digital.today?.failed || 0}</strong><span>今日失败</span></div>
           </div></article>
         ${tokenCard()}
-        <article class="card">${cardTitle("连接概况")}
-          <div class="task-row"><span class="task-icon">📱</span><span class="task-copy"><strong>iPhone / AR</strong><span>${presence.phone ? "已接入流与语音" : "未接入"}</span></span><span class="pill ${presence.phone ? "green" : "gray"}">${presence.phone ? "在线" : "离线"}</span></div>
-          <div class="task-row"><span class="task-icon">◇</span><span class="task-copy"><strong>Godot 渲染端</strong><span>${presence.godot ? "控制通道已连接" : "等待 Godot 接入"}</span></span><span class="pill ${presence.godot ? "green" : "gray"}">${presence.godot ? "在线" : "离线"}</span></div>
-          <div class="task-row"><span class="task-icon">⌂</span><span class="task-copy"><strong>PlanaDesktop</strong><span>${presence.desktop ? "本窗口（状态实时）" : "心跳过期"}</span></span><span class="pill ${presence.desktop ? "green" : "gray"}">${presence.desktop ? "在线" : "离线"}</span></div>
-          <div class="task-row"><span class="task-icon">✉</span><span class="task-copy"><strong>邮箱通道</strong><span>${inbox.address || "未配置"}</span></span><span class="pill ${inbox.address ? "green" : "gray"}">${inbox.address ? "已连接" : "未配置"}</span></div></article>
+        <article class="card wide">${cardTitle("连接概况")}
+          <div class="connection-grid">
+            <div class="task-row"><span class="task-icon">📱</span><span class="task-copy"><strong>iPhone / AR</strong><span>${presence.phone ? "已接入流与语音" : "未接入"}</span></span><span class="pill ${presence.phone ? "green" : "gray"}">${presence.phone ? "在线" : "离线"}</span></div>
+            <div class="task-row"><span class="task-icon">◇</span><span class="task-copy"><strong>Godot 渲染端</strong><span>${presence.godot ? "控制通道已连接" : "等待 Godot 接入"}</span></span><span class="pill ${presence.godot ? "green" : "gray"}">${presence.godot ? "在线" : "离线"}</span></div>
+            <div class="task-row"><span class="task-icon">⌂</span><span class="task-copy"><strong>PlanaDesktop</strong><span>${presence.desktop ? "本窗口（状态实时）" : "心跳过期"}</span></span><span class="pill ${presence.desktop ? "green" : "gray"}">${presence.desktop ? "在线" : "离线"}</span></div>
+            <div class="task-row"><span class="task-icon">✉</span><span class="task-copy"><strong>邮箱通道</strong><span>${inbox.address || "未配置"}</span></span><span class="pill ${inbox.address ? "green" : "gray"}">${inbox.address ? "已连接" : "未配置"}</span></div>
+            ${Object.keys(SERVICE_LABELS).map(serviceRow).join("")}
+          </div></article>
         <article class="card wide">${cardTitle("最近任务", `${tasks.length} 项`)}
           ${tasks.length ? tasks.slice(0, 3).map(taskRow).join("") : '<div class="empty-state">还没有任务。对她说一句「帮我看看最近的提交」，她会交给数字身体。</div>'}</article>
       </div>`;
@@ -837,7 +886,20 @@ document.addEventListener("pointerdown", (event) => {
 });
 document.addEventListener("pointermove", (event) => {
   const candidate = windowResizeCandidate;
-  if (!candidate) return;
+  if (!candidate) {
+    // 悬停窗口边缘时的缩放光标指示（标题栏的 move 光标已按需求移除）
+    const edges = resizeEdgesAt(event);
+    const cursor =
+      edges.includes("left") || edges.includes("right")
+        ? edges.includes("top") || edges.includes("bottom")
+          ? "nwse-resize"
+          : "ew-resize"
+        : edges.includes("top") || edges.includes("bottom")
+          ? "ns-resize"
+          : "";
+    document.documentElement.style.cursor = cursor;
+    return;
+  }
   if (event.pointerId !== candidate.pointerId) return;
   if (
     Math.hypot(

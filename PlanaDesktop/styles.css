@@ -13,55 +13,62 @@ body{display:block;background:#fff}.app-shell{width:100vw;height:100vh;max-width
 .theme-menu[hidden]{display:none}
 .theme-menu button{width:100%;height:34px;border:0;border-radius:8px;padding:0 10px;text-align:left;background:transparent;color:var(--ink);font-size:11px;cursor:pointer}
 .theme-menu button:hover,.theme-menu button[aria-checked="true"]{background:var(--blue-soft);color:var(--blue)}
-:root[data-theme="dark"]{color:var(--ink);color-scheme:dark;--ink:#e7eaf0;--muted:#9ba4b4;--line:#303744;--blue:#8eacff;--blue-soft:#26334d;--side:#191e27;--panel:#202631;--shadow:0 24px 80px rgba(0,0,0,.32);background:#171b23}
-:root[data-theme="dark"] body{background:radial-gradient(ellipse at 9% -10%,#26324a 0,transparent 30%),radial-gradient(ellipse at 96% 100%,#222f42 0,transparent 26%),#171b23}
+:root[data-theme="dark"]{color:var(--ink);color-scheme:dark;--ink:#eaeaea;--muted:#9a9a9a;--line:#242424;--blue:#e6e6e6;--blue-soft:#242424;--side:#0f0f0f;--panel:#060307;--shadow:0 24px 80px rgba(0,0,0,.5);background:#060307}
+:root[data-theme="dark"] body{background:#060307}
 :root[data-theme="dark"] .app-shell,:root[data-theme="dark"] .main-panel{background:var(--panel)}
 :root[data-theme="dark"] .app-shell{border-color:rgba(255,255,255,.045)}
-:root[data-theme="dark"] .sidebar{border-color:#2d3440}
+:root[data-theme="dark"] .sidebar{border-color:#242424}
 :root[data-theme="dark"] .sidebar-footer,:root[data-theme="dark"] .conversation-section,:root[data-theme="dark"] .private-space{border-color:var(--line)}
-:root[data-theme="dark"] .icon-button,:root[data-theme="dark"] .search-box,:root[data-theme="dark"] .soft-button,:root[data-theme="dark"] .chat-title-pill,:root[data-theme="dark"] .small-action,:root[data-theme="dark"] .composer,:root[data-theme="dark"] .module-action,:root[data-theme="dark"] .card,:root[data-theme="dark"] .metric,:root[data-theme="dark"] .mini-button{background:#242b37;border-color:var(--line);color:var(--ink)}
-:root[data-theme="dark"] .primary-icon,:root[data-theme="dark"] .send-button,:root[data-theme="dark"] .mini-button.approve{background:#506da8;border-color:#506da8;color:#fff}
-:root[data-theme="dark"] .nav-item{color:#bdc5d2}
-:root[data-theme="dark"] .nav-item:hover,:root[data-theme="dark"] .conversation:hover{background:#252d3a}
-:root[data-theme="dark"] .conversation.active{background:#2c3441}
+:root[data-theme="dark"] .icon-button,:root[data-theme="dark"] .search-box,:root[data-theme="dark"] .soft-button,:root[data-theme="dark"] .chat-title-pill,:root[data-theme="dark"] .small-action,:root[data-theme="dark"] .composer,:root[data-theme="dark"] .module-action,:root[data-theme="dark"] .card,:root[data-theme="dark"] .metric,:root[data-theme="dark"] .mini-button{background:#1a1a1a;border-color:var(--line);color:var(--ink)}
+:root[data-theme="dark"] .primary-icon,:root[data-theme="dark"] .send-button,:root[data-theme="dark"] .mini-button.approve{background:#333333;border-color:#333333;color:#fff}
+:root[data-theme="dark"] .nav-item{color:#c6c6c6}
+:root[data-theme="dark"] .nav-item:hover,:root[data-theme="dark"] .conversation:hover{background:#1c1c1c}
+:root[data-theme="dark"] .conversation.active{background:#242424}
 :root[data-theme="dark"] .conversation-copy strong,:root[data-theme="dark"] .topbar-context,:root[data-theme="dark"] .module-title,:root[data-theme="dark"] .card-title,:root[data-theme="dark"] .task-copy strong,:root[data-theme="dark"] .inbox-copy strong,:root[data-theme="dark"] .log-copy strong,:root[data-theme="dark"] .memory-copy strong,:root[data-theme="dark"] .permission-copy strong,:root[data-theme="dark"] .repo-copy strong,:root[data-theme="dark"] .metric strong{color:var(--ink)}
 :root[data-theme="dark"] .topbar{border-color:var(--line)}
 :root[data-theme="dark"] .chat-title-pill,:root[data-theme="dark"] .composer{box-shadow:0 5px 16px rgba(0,0,0,.16)}
-:root[data-theme="dark"] .bubble{background:#303743;color:#e3e7ee}
-:root[data-theme="dark"] .user .bubble{background:#526fa9;color:#fff}
+:root[data-theme="dark"] .bubble{background:#262626;color:#ececec}
+:root[data-theme="dark"] .user .bubble{background:#5c5a5d;color:#fff}
 :root[data-theme="dark"] .composer textarea{color:var(--ink)}
-:root[data-theme="dark"] .composer-add,:root[data-theme="dark"] .task-icon,:root[data-theme="dark"] .repo-branch{background:#303949;color:#b4c5e9}
-:root[data-theme="dark"] .status-hero{background:linear-gradient(115deg,#252f41,#222a36);border-color:#344055}
+:root[data-theme="dark"] .composer-add,:root[data-theme="dark"] .task-icon,:root[data-theme="dark"] .repo-branch{background:#222222;color:#b5b5b5}
+:root[data-theme="dark"] .status-hero{background:linear-gradient(115deg,#181818,#151515);border-color:#2a2a2a}
 :root[data-theme="dark"] .status-chip,:root[data-theme="dark"] .pill.green{background:#243d34;color:#8bd0ad}
-:root[data-theme="dark"] .pill,:root[data-theme="dark"] .nav-count{background:#2a3445;color:#b4c5e9}
+:root[data-theme="dark"] .pill,:root[data-theme="dark"] .nav-count{background:#2a2a2a;color:#b5b5b5}
 :root[data-theme="dark"] .pill.amber,:root[data-theme="dark"] .alert-count{background:#443723;color:#e4bc75}
-:root[data-theme="dark"] .pill.gray,:root[data-theme="dark"] .muted-count{background:#303641;color:#b1b8c4}
+:root[data-theme="dark"] .pill.gray,:root[data-theme="dark"] .muted-count{background:#2a2a2a;color:#a8a8a8}
 :root[data-theme="dark"] .task-row,:root[data-theme="dark"] .inbox-row,:root[data-theme="dark"] .log-row,:root[data-theme="dark"] .memory-row,:root[data-theme="dark"] .permission-row,:root[data-theme="dark"] .repo-row{border-color:var(--line)}
-:root[data-theme="dark"] .log-row:before{background:#242b37}
-:root[data-theme="dark"] .progress-track{background:#303744}
-:root[data-theme="dark"] .activity-list:before{background:#303744}
+:root[data-theme="dark"] .log-row:before{background:#1a1a1a}
+:root[data-theme="dark"] .progress-track{background:#242424}
+:root[data-theme="dark"] .activity-list:before{background:#242424}
+
+:root[data-theme="dark"] .nav-item.active{background:#242424;color:#f2f2f2}
+:root[data-theme="dark"] .nav-item.active .nav-glyph{color:#f2f2f2}
+:root[data-theme="dark"] .primary-icon:hover{background:#404040}
+:root[data-theme="dark"] .send-button:hover{background:#454545}
+:root[data-theme="dark"] .send-button:disabled{background:#2a2a2a;color:#7a7a7a}
+:root[data-theme="dark"] .composer:focus-within{border-color:#3a3a3a;box-shadow:0 0 0 3px rgba(255,255,255,.05)}
 
 /* Keep scrollbars subdued in dark mode, including Chromium's native scrollbar. */
 :root[data-theme="dark"] .sidebar-scroll,
 :root[data-theme="dark"] .messages,
-:root[data-theme="dark"] .module-view{scrollbar-color:#505967 #252b35}
+:root[data-theme="dark"] .module-view{scrollbar-color:#3f3f3f #141414}
 :root[data-theme="dark"] .sidebar-scroll::-webkit-scrollbar,
 :root[data-theme="dark"] .messages::-webkit-scrollbar,
 :root[data-theme="dark"] .module-view::-webkit-scrollbar{width:9px;height:9px}
 :root[data-theme="dark"] .sidebar-scroll::-webkit-scrollbar-track,
 :root[data-theme="dark"] .messages::-webkit-scrollbar-track,
-:root[data-theme="dark"] .module-view::-webkit-scrollbar-track{background:#252b35;border-radius:9px}
+:root[data-theme="dark"] .module-view::-webkit-scrollbar-track{background:#141414;border-radius:9px}
 :root[data-theme="dark"] .sidebar-scroll::-webkit-scrollbar-thumb,
 :root[data-theme="dark"] .messages::-webkit-scrollbar-thumb,
-:root[data-theme="dark"] .module-view::-webkit-scrollbar-thumb{background:#505967;border:2px solid #252b35;border-radius:9px}
+:root[data-theme="dark"] .module-view::-webkit-scrollbar-thumb{background:#3f3f3f;border:2px solid #141414;border-radius:9px}
 :root[data-theme="dark"] .sidebar-scroll::-webkit-scrollbar-thumb:hover,
 :root[data-theme="dark"] .messages::-webkit-scrollbar-thumb:hover,
-:root[data-theme="dark"] .module-view::-webkit-scrollbar-thumb:hover{background:#687384}
+:root[data-theme="dark"] .module-view::-webkit-scrollbar-thumb:hover{background:#525252}
 
 /* Chat overlay: the group pill floats above the message list, messages blur
    under a frosted band at both edges, and the composer floats on glass. */
 :root{--surface-rgb:255,255,255;--glass-line:rgba(255,255,255,.72)}
-:root[data-theme="dark"]{--surface-rgb:32,38,49;--glass-line:rgba(255,255,255,.08)}
+:root[data-theme="dark"]{--surface-rgb:38,38,38;--glass-line:rgba(255,255,255,.08)}
 
 .chat-view{position:relative;overflow:hidden;isolation:isolate}
 
@@ -139,7 +146,7 @@ body{display:block;background:#fff}.app-shell{width:100vw;height:100vh;max-width
 .step-row.error .step-dot{background:#e08282}
 .step-row .step-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 @media(max-width:660px){.token-grid{grid-template-columns:1fr}}
-:root[data-theme="dark"] .token-block{border-color:var(--line);background:#242b37}
+:root[data-theme="dark"] .token-block{border-color:var(--line);background:#1a1a1a}
 :root[data-theme="dark"] .token-block h3,:root[data-theme="dark"] .token-values strong{color:var(--ink)}
 
 /* 布局防溢出（2026-10-23：状态总览/最近任务/最近对话出现横向滚动条） */
@@ -156,7 +163,7 @@ body{display:block;background:#fff}.app-shell{width:100vw;height:100vh;max-width
 .conversation-copy span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .metric strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
 .token-values strong{white-space:nowrap}
-:root[data-theme="dark"] .task-copy span,:root[data-theme="dark"] .step-row{color:#9aa3b2}
+:root[data-theme="dark"] .task-copy span,:root[data-theme="dark"] .step-row{color:#9a9a9a}
 .status-hero>div{min-width:0}
 .status-hero p,.module-subtitle{overflow-wrap:anywhere}
 
@@ -172,11 +179,11 @@ body{display:block;background:#fff}.app-shell{width:100vw;height:100vh;max-width
 .modal-card .modal-warn{background:#fff4e8;border:1px solid #f4dfc4;color:#9a6a35;border-radius:9px;padding:9px 11px;font-size:10px}
 .modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
 .mini-button.danger{background:#b34a4a;border-color:#b34a4a;color:#fff}
-:root[data-theme="dark"] .super-toggle{background:#242b37;border-color:var(--line);color:#aeb6c4}
+:root[data-theme="dark"] .super-toggle{background:#1a1a1a;border-color:var(--line);color:#a8a8a8}
 :root[data-theme="dark"] .super-toggle.on{background:#3a2327;color:#ffd9d9;border-color:#4a2c31}
-:root[data-theme="dark"] .modal-card{background:#242b37}
+:root[data-theme="dark"] .modal-card{background:#1a1a1a}
 :root[data-theme="dark"] .modal-card h3{color:var(--ink)}
-:root[data-theme="dark"] .modal-card p,:root[data-theme="dark"] .modal-card ul{color:#a8b0be}
+:root[data-theme="dark"] .modal-card p,:root[data-theme="dark"] .modal-card ul{color:#a8a8a8}
 :root[data-theme="dark"] .modal-card .modal-warn{background:#3a2f22;border-color:#4a3c2b;color:#e0bb85}
 
 /* 超级模式开启：绿框常亮（2026-10-23-2） */
@@ -186,3 +193,8 @@ body{display:block;background:#fff}.app-shell{width:100vw;height:100vh;max-width
 
 /* 对话页去掉顶部标题条：整个右侧都留给对话（2026-10-23-3） */
 .main-panel.chat-mode .topbar{display:none}
+
+/* 连接概况双列（2026-10-24：加五个本地 api 端后一行一列放不下） */
+.connection-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:16px}
+.connection-grid .task-row{border-top:0;padding:9px 0}
+@media(max-width:660px){.connection-grid{grid-template-columns:1fr}}

@@ -18,6 +18,7 @@ from ctypes import wintypes
 import json
 import os
 import re
+import socket
 import threading
 import time
 import urllib.parse
@@ -28,6 +29,7 @@ ROOT = Path(__file__).resolve().parent
 SERVER_DIR = ROOT.parent / "PlanaServer"
 STATE_DIR = Path(os.environ.get("PLANA_STATE_DIR") or (SERVER_DIR / "state"))
 MEMORY_FILE = SERVER_DIR / "memory" / "memory.md"
+CONFIG_FILE = SERVER_DIR / "configs" / "config.json"
 ICON_FILE = ROOT / "assets" / "plana.ico"
 # 任务栏按 AppUserModelID 分组；不设的话会落到 python.exe 的图标上
 APP_USER_MODEL_ID = "PlanaClient.PlanaDesktop"
@@ -197,6 +199,96 @@ def install_window_icon(hwnd):
             send_message(hwnd, WM_SETICON, kind, icon)
 
 
+class ServiceProbe:
+    """后台线程定期 TCP 探测各本地 api 端（端口来自 PlanaServer 的 config.json）。
+
+    探测结果叠进 /api/state 的 services 段：桌面端活着而 PlanaServer 挂了时，
+    "主服务端 离线" 也能如实显示，所以探测放在 PlanaDesktop 而不是状态文件里。
+    TCP connect 对 HTTP（asr/yolo/ardy）和 WebSocket（relay/hand_tracker）通用。
+    """
+
+    INTERVAL = 4.0
+    TIMEOUT = 0.5
+
+    def __init__(self, config_path: Path):
+        self.config_path = Path(config_path)
+        self._lock = threading.Lock()
+        self._results: dict = {}
+        self._config: dict = {}
+        self._config_mtime = -1.0
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {key: dict(value) for key, value in self._results.items()}
+
+    def _load_config(self) -> dict:
+        try:
+            mtime = self.config_path.stat().st_mtime
+            if mtime != self._config_mtime:
+                data = json.loads(self.config_path.read_text("utf-8"))
+                self._config = data if isinstance(data, dict) else {}
+                self._config_mtime = mtime
+        except (OSError, ValueError):
+            pass
+        return self._config
+
+    def _targets(self) -> dict:
+        """config -> {key: (host, port)}。relay 监听 0.0.0.0 时探测 127.0.0.1。"""
+
+        def normalize(host, fallback="127.0.0.1"):
+            host = str(host or fallback)
+            return "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+
+        cfg = self._load_config()
+        targets = {}
+        for key, section, host_field, port_field in (
+            ("relay", "relay", "host", "port"),
+            ("hand", "hand_tracker", "host", "port"),
+            ("asr", "audio", "asr_api_host", "asr_api_port"),
+            ("yolo", "yolo", "api_host", "api_port"),
+            ("ardy", "ardy", "api_host", "api_port"),
+        ):
+            try:
+                port = int((cfg.get(section) or {}).get(port_field) or 0)
+            except (TypeError, ValueError):
+                continue
+            if port > 0:
+                targets[key] = (normalize((cfg.get(section) or {}).get(host_field)),
+                                port)
+        # GPT-SoVITS 只有一个 api URL，没有独立 host/port 字段
+        api_url = str((cfg.get("tts") or {}).get("api") or "")
+        if api_url:
+            split = urllib.parse.urlsplit(api_url)
+            if split.hostname:
+                try:
+                    port = split.port or (443 if split.scheme == "https" else 80)
+                except ValueError:
+                    port = 0
+                if port > 0:
+                    targets["tts"] = (normalize(split.hostname), port)
+        return targets
+
+    def _probe_once(self) -> None:
+        results = {}
+        for key, (host, port) in self._targets().items():
+            try:
+                with socket.create_connection((host, port), self.TIMEOUT):
+                    online = True
+            except OSError:
+                online = False
+            results[key] = {"host": host, "port": port, "online": online}
+        with self._lock:
+            self._results = results
+
+    def serve(self) -> None:
+        while True:
+            self._probe_once()
+            time.sleep(self.INTERVAL)
+
+
+service_probe = ServiceProbe(CONFIG_FILE)
+
+
 class DesktopHandler(SimpleHTTPRequestHandler):
     """静态文件 + 四个 /api 端点（只读状态 / 增量日志 / 记忆 / 命令）。"""
 
@@ -224,6 +316,8 @@ class DesktopHandler(SimpleHTTPRequestHandler):
         # 每次拉状态都刷新心跳文件：PlanaServer 的 presence 由此判断"桌面在不在"
         self._touch_desktop()
         payload = self._read_json(STATE_DIR / "state.json", fallback=self._empty_state())
+        payload["services"] = {**(payload.get("services") or {}),
+                               **service_probe.snapshot()}
         return self._send_json(payload)
 
     def _handle_journal(self, query: str):
@@ -436,6 +530,7 @@ def main():
     server = ThreadingHTTPServer(("127.0.0.1", 0), DesktopHandler)
     host, port = server.server_address
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=service_probe.serve, daemon=True).start()
 
     window = webview.create_window(
         "Plana Desktop",

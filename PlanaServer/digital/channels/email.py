@@ -86,6 +86,8 @@ class EmailChannel:
         self._recent: list[dict] = []
         self._unread = 0
         self._load_state()
+        # 地址要在构造时就写进状态：桌面端连接概况不能等第一封邮件到达才显示
+        self.state.update("inbox", address=self.address)
 
     # ---------------------------------------------------------------- 状态 ----
 
