@@ -27,6 +27,7 @@ STATE_DIR = Path(__file__).resolve().parent.parent / "state"
 
 CHAT_MAX = 240           # 桌面聊天窗口保留的消息条数（3 个会话共用这个上限）
 FLUSH_MIN_INTERVAL = 0.4  # 两次落盘的最小间隔（秒），避免高频更新打盘
+DRAFT_FRESH_SEC = 8.0     # 草稿上报的新鲜期：超过视为老师没在打字（桌面端挂了）
 
 
 def conversation_of(character: str | None, conversation: str | None = None) -> tuple[str, str]:
@@ -187,12 +188,14 @@ class StateHub:
 
     def push_chat(self, role: str, text: str, source: str = "",
                   character: str | None = None,
-                  conversation: str | None = None) -> None:
+                  conversation: str | None = None,
+                  image: str | None = None) -> None:
         """桌面聊天窗口的一条消息（role: user/assistant），并落盘。
 
         character/conversation 决定它属于哪个角色的哪条会话流水；缺省是
         plana 的私信（旧调用行为不变）。模型上下文不按会话拆——每条消息
         都进对应角色那一条合并上下文（见 runtime/runtime.py）。
+        image：随消息的图片，相对 state 目录的路径（桌面端上传）。
         """
         text = str(text or "").strip()
         if not text:
@@ -201,6 +204,8 @@ class StateHub:
         entry = {"role": str(role), "text": text,
                  "source": str(source), "ts": time.time(),
                  "character": char_id, "conversation": conversation}
+        if image:
+            entry["image"] = str(image)
         with self._lock:
             chat = self.data.setdefault("chat", [])
             chat.append(entry)
@@ -275,3 +280,23 @@ class StateHub:
                 json.dumps({"ts": time.time()}), encoding="utf-8")
         except OSError:
             pass
+
+    def teacher_drafting(self) -> bool:
+        """老师的聊天输入框里还有没发出去的草稿（PlanaDesktop 上报）。
+
+        桌面聊天消息的去抖窗口据此等待：老师还在打下一句时不触发大脑。
+        draft.json 由 PlanaDesktop 的 POST /api/draft 写（输入变化即时上报
+        + 每次轮询随报）；上报过期（桌面端关了/卡了）视为没有草稿，不能把
+        AI 永久卡住。
+        """
+        try:
+            data = json.loads((self.dir / "draft.json").read_text("utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(data, dict):
+            return False
+        try:
+            fresh = time.time() - float(data.get("ts") or 0) <= DRAFT_FRESH_SEC
+        except (TypeError, ValueError):
+            return False
+        return fresh and bool(data.get("drafting"))

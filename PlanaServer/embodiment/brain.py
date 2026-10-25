@@ -194,7 +194,8 @@ class Brain:
                 if sees_ar:
                     frame = latest_frame()
                     if frame is not None:
-                        frame_age = max(0.0, time.monotonic() - self._frame_time())
+                        frame_age = max(
+                            0.0, time.monotonic() - self._frame_time())
                         console.stage("✓", "VISION",
                                       f"拿到画面（JPEG {len(frame) // 1024}KB，"
                                       f"{frame_age:.1f}s 前）")
@@ -213,7 +214,7 @@ class Brain:
                 email = rt.email_for(self.char)
                 group = self.char.perceives_group
                 others = "、".join(other.display_name
-                                   for other in rt.characters.others(self.char.id))
+                                  for other in rt.characters.others(self.char.id))
                 if user_triggered and this_round_user_msg:
                     trigger_kind = "user_message"
                 elif head_pat_triggered:
@@ -259,7 +260,7 @@ class Brain:
                 if trigger_kind == "idle" and not rt.proactive_ready():
                     console.status(
                         "💤", f"主动说话共享冷却中"
-                             f"（{rt._proactive_cooldown():.0f}s 内有人刚开过口）")
+                        f"（{rt._proactive_cooldown():.0f}s 内有人刚开过口）")
                     rt.update_brain(self.char.id, status="sleep",
                                     wait="主动说话共享冷却")
                     await asyncio.sleep(min(base_sleep, 5.0))
@@ -349,35 +350,41 @@ class Brain:
                     no_respond_loops = 0
                     text = str((channel_trigger or {}).get("text", ""))
                     console.stage("✓", "INPUT", f"私信：{_short(text)}")
+                    has_images = bool((channel_trigger or {}).get("images"))
                     assembled_content = (
-                        f"现在是 {now}。老师在 PlanaDesktop 的私信窗口给你发了一条消息"
-                        f"（只有你能看到，另一个角色看不到）：\n"
-                        f"'''{text}'''\n你的回复会显示在同一个窗口里。"
+                        f"现在是 {now}。老师在 PlanaDesktop 的私信窗口给你发了消息"
+                        f"（只有你能看到，另一个角色看不到；可能连发了几句）：\n"
+                        f"'''{text}'''\n"
+                        + ("消息里附了图片，见随消息的画面。\n" if has_images else "")
+                        + f"你的回复会显示在同一个窗口里。"
                         f"请根据语境判断你的行为。"
                         + visual_hint)
                 elif trigger_kind == "group_message":
                     no_respond_loops = 0
                     text = str((channel_trigger or {}).get("text", ""))
                     console.stage("✓", "INPUT", f"群聊：{_short(text)}")
+                    has_images = bool((channel_trigger or {}).get("images"))
                     assembled_content = (
                         f"现在是 {now}。老师在三人（老师、你、{others}）的群聊里说：\n"
                         f"'''{text}'''\n"
-                        f"你们都会看到这条消息。请判断你的行为：可以直接回答，"
+                        + ("消息里附了图片，见随消息的画面。\n" if has_images else "")
+                        + f"你们都会看到这条消息。请判断你的行为：可以直接回答，"
                         f"也可以接对方的话；如果对方已经回答清楚、或者你没什么要补充的，"
                         f"就保持安静（返回 []）。"
                         + visual_hint)
                 elif trigger_kind == "group_bicker":
                     no_respond_loops = 0
                     text = str((channel_trigger or {}).get("text", ""))
-                    speaker = rt.characters.get((channel_trigger or {}).get("speaker"))
+                    speaker = rt.characters.get(
+                        (channel_trigger or {}).get("speaker"))
                     console.stage("✓", "INPUT",
                                   f"拌嘴 · {speaker.display_name}：{_short(text)}")
                     assembled_content = (
                         f"现在是 {now}。{speaker.display_name}刚在三人群里说：\n"
                         f"'''{text}'''\n"
-                        f"你被这条发言叫醒了（拌嘴模式）。可以接话、回嘴、打小报告，"
+                        f"你被这条发言叫醒了。可以**适当**接话、回嘴、打小报告，"
                         f"也可以觉得没必要接就返回 []。\n"
-                        f"注意：老师没有插话时不要一来一往聊得太嗨，说一两句就该停。"
+                        f"**警告**：老师没有插话时不要一来一往一直像吵架一样，说一两句就该停。"
                         + visual_hint)
                 elif trigger_kind == "digital_report":
                     no_respond_loops += 1
@@ -489,9 +496,11 @@ class Brain:
                     assembled_content += "\n\n[内心动态]\n" + "\n".join(
                         f"- {note}" for note in round_notes)
                 if self.char.talk_frequency == "low":
-                    assembled_content = f"用户希望{self.char.display_name}尽量少说话。" + assembled_content
+                    assembled_content = f"用户希望{self.char.display_name}尽量少说话。" + \
+                        assembled_content
                 elif self.char.talk_frequency == "high":
-                    assembled_content = f"用户希望{self.char.display_name}尽量多说话。" + assembled_content
+                    assembled_content = f"用户希望{self.char.display_name}尽量多说话。" + \
+                        assembled_content
 
                 chat_executed = False
 
@@ -499,6 +508,8 @@ class Brain:
                     {"type": "text", "text": assembled_content}]
                 if frame is not None:
                     content_parts.append(ai_utils.image_part(frame))
+                for image_bytes, _ in self._trigger_images(channel_trigger):
+                    content_parts.append(ai_utils.image_part(image_bytes))
                 cr.control_messages.append({"role": "user",
                                            "content": content_parts})
 
@@ -513,7 +524,8 @@ class Brain:
                 if control_reply:
                     last_activity_time = time.time()
                     cr.last_activity = last_activity_time
-                    control_reply_json = ai_utils.format_response(control_reply)
+                    control_reply_json = ai_utils.format_response(
+                        control_reply)
                     if isinstance(control_reply_json, dict):
                         control_reply_json = [control_reply_json]
 
@@ -541,7 +553,8 @@ class Brain:
                                 "EVENT", show=False)
                             chat_frame = latest_frame() if sees_ar else None
                             if action == "mail":
-                                subject_hint = str(task.get("subject", "")).strip()
+                                subject_hint = str(
+                                    task.get("subject", "")).strip()
                                 chat_user_prompt_text = (
                                     f"现在是:{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}。"
                                     f"你要给老师写一封邮件，正文会直接发到老师邮箱。\n"
@@ -549,7 +562,8 @@ class Brain:
                                     f"主题参考：{subject_hint or '（自拟）'}\n"
                                     f"请用你平时的口吻写正文：称呼老师、自然地说、"
                                     f"最后署名{self.char.display_name}；"
-                                    f"不要写成公告或客套模板。只输出邮件正文，不要输出主题行。"
+                                    f"不要写成公告或客套模板。只输出邮件正文，不要输出主题行，"
+                                    f"也不要用 [SEP] 分段（那是聊天消息的分条记号）。"
                                     + visual_hint)
                             else:
                                 context_line = ""
@@ -572,11 +586,15 @@ class Brain:
                                     context_line = (
                                         "老师在私信里对你说：\n"
                                         f"'''{(channel_trigger or {}).get('text', '')}'''\n"
-                                        "（这条私信只有你能看到。）\n")
+                                        "（这条私信只有你能看到。）\n"
+                                        + ("消息里附了图片，见随消息的画面。\n"
+                                           if (channel_trigger or {}).get("images")
+                                           else ""))
                                 elif trigger_kind == "group_message":
                                     context_line = (
-                                        "老师刚在三人群聊里说的话就在上一条"
-                                        "（【老师在群里说】）里。你的回复会发到群里，"
+                                        "老师刚在三人群聊里说的话就在上面"
+                                        "最近的【老师在群里说】里（可能连发了"
+                                        "几条）。你的回复会发到群里，"
                                         f"群里还有：{others}。\n")
                                 elif trigger_kind == "group_bicker":
                                     speaker = rt.characters.get(
@@ -586,7 +604,8 @@ class Brain:
                                         f"（【{speaker.display_name}在群里说】）里。"
                                         "你的回复会发到群里；可以接话，也可以不接。\n")
                                 elif trigger_kind == "digital_report":
-                                    report_task = (channel_trigger or {}).get("task") or {}
+                                    report_task = (channel_trigger or {}).get(
+                                        "task") or {}
                                     result = report_task.get("result") or {}
                                     context_line = (
                                         f"你刚替老师做完事（{report_task.get('state')}）："
@@ -608,9 +627,15 @@ class Brain:
                             chat_parts: list[dict] = [
                                 {"type": "text", "text": chat_user_prompt_text}]
                             if chat_frame is not None:
-                                chat_parts.append(ai_utils.image_part(chat_frame))
+                                chat_parts.append(
+                                    ai_utils.image_part(chat_frame))
+                            for image_bytes, _ in self._trigger_images(
+                                    channel_trigger):
+                                chat_parts.append(
+                                    ai_utils.image_part(image_bytes))
                             cr.chat_messages.append(
-                                {"role": "user", "content": chat_parts})  # type: ignore
+                                # type: ignore
+                                {"role": "user", "content": chat_parts})
 
                             label = "MAIL 写邮件正文" if action == "mail" \
                                 else "CHAT 生成回复"
@@ -636,7 +661,8 @@ class Brain:
                             elif this_round_user_msg:
                                 mem_for = this_round_user_msg
                             elif trigger_kind in ("group_message", "group_bicker"):
-                                mem_for = str((channel_trigger or {}).get("text", ""))
+                                mem_for = str(
+                                    (channel_trigger or {}).get("text", ""))
                             else:
                                 mem_for = reason or (channel_trigger or {}).get(
                                     "text", "")
@@ -669,31 +695,40 @@ class Brain:
                                 "email": "老师给你发了一封邮件",
                                 "desktop_message": "老师在桌面端给你发消息",
                                 "group_message": "老师在群聊里说话",
-                                "group_bicker": "对方在群里接话（拌嘴）",
+                                "group_bicker": "对方在群里说话",
                                 "digital_report": "你替老师做的事有了结果",
                             }.get(trigger_kind,
                                   "你主动找老师说话（或到点的计划）")
                             if action == "mail":
                                 trigger_desc = "你给老师写了一封邮件"
-                            async with console.thinking("REFLECT 自我反思"):
-                                refl = await asyncio.to_thread(
-                                    mind.reflect_round, trigger_desc,
+                            if mind.reflection_due():
+                                async with console.thinking("REFLECT 自我反思"):
+                                    refl = await asyncio.to_thread(
+                                        mind.queue_round, trigger_desc,
+                                        this_round_user_msg or reason,
+                                        reply_text, added_texts)
+                                if refl and refl.get("what"):
+                                    console.stage("✓", "REFLECT",
+                                                  _short(refl["what"], 80))
+                                if refl and refl.get("policy"):
+                                    console.stage("✓", "REFLECT",
+                                                  f"准则：{_short(refl['policy'], 80)}")
+                                for resolved in (refl or {}).get("resolved", []):
+                                    console.stage("✓", "CURIOSITY",
+                                                  f"解开了：{_short(resolved['question'], 60)}")
+                            else:
+                                # 攒轮：这轮只记进缓冲不调 LLM，攒够
+                                # inner_world.reflect_every_rounds 轮才反思一次
+                                await asyncio.to_thread(
+                                    mind.queue_round, trigger_desc,
                                     this_round_user_msg or reason,
                                     reply_text, added_texts)
-                            if refl.get("what"):
-                                console.stage("✓", "REFLECT",
-                                              _short(refl["what"], 80))
-                            if refl.get("policy"):
-                                console.stage("✓", "REFLECT",
-                                              f"准则：{_short(refl['policy'], 80)}")
-                            for resolved in refl.get("resolved", []):
-                                console.stage("✓", "CURIOSITY",
-                                              f"解开了：{_short(resolved['question'], 60)}")
 
                             # 群聊里自己的发言要进对方上下文并触发对方（拌嘴）：
                             # 统一在第二遍的 rt.speak 里做（见下）
                             if trigger_kind in ("idle", "schedule"):
-                                raw_to = str(task.get("to") or "").strip().lower()
+                                raw_to = str(
+                                    task.get("to") or "").strip().lower()
                                 if raw_to in ("group", "dm"):
                                     destination = raw_to
 
@@ -720,13 +755,14 @@ class Brain:
                                     rt.mark_proactive()
                                 chat_executed = True
                             elif action == "mail":
-                                body_text = str(task.get("reply_text", "")).strip()
+                                body_text = str(
+                                    task.get("reply_text", "")).strip()
                                 if not body_text:
                                     continue
                                 subject = str(task.get("subject")
                                               or f"{self.char.display_name}的留言").strip()[:120]
                                 sent = await rt.send_mail(subject, body_text,
-                                                         character=self.char.id)
+                                                          character=self.char.id)
                                 by_voice = False
                                 if not sent and sees_ar and rt.presence.mode == "ar":
                                     # 邮件发不出去但老师在 AR 里：改成直接说
@@ -770,7 +806,8 @@ class Brain:
                                 if await actions.apply_expression(
                                         name, task.get("value", 1.0), self.char):
                                     last_activity_time = now_time
-                                    console.stage("→", "ACTION", f"expression {name}")
+                                    console.stage(
+                                        "→", "ACTION", f"expression {name}")
                             elif action == "eyesight":
                                 if not sees_ar:
                                     continue
@@ -859,7 +896,11 @@ class Brain:
                 await rt.save()
                 console.set_mood(mind.console_note())
                 rt.update_brain(self.char.id, round_ok=True,
-                                last_activity=last_activity_time)
+                                last_activity=last_activity_time,
+                                emotions=dict(mind.emotions.values),
+                                relationship_stage=mind.relationship.stage()[
+                                    0],
+                                relationship_score=round(mind.relationship.composite(), 3))
                 if email is not None:
                     email.clear_reply_context()
                 consecutive_failures = 0
@@ -899,7 +940,8 @@ class Brain:
                     detail = "戳一戳 · 等去抖"
                 else:
                     detail = "waiting"
-                console.status("💤", f"SLEEP {elapsed:.0f}s / {sleep_secs:.0f}s · {detail}")
+                console.status(
+                    "💤", f"SLEEP {elapsed:.0f}s / {sleep_secs:.0f}s · {detail}")
                 rt.update_brain(self.char.id, status="sleep",
                                 sleep_seconds=round(elapsed, 1),
                                 sleep_target=round(sleep_secs, 1),
@@ -932,6 +974,21 @@ class Brain:
                 await asyncio.sleep(0.2)
 
     # ---------------------------------------------------------------- 辅助 ----
+
+    def _trigger_images(self, payload: dict | None) -> list[tuple[bytes, str]]:
+        """触发里老师随消息发的图片 -> [(字节, 相对路径)]；读不到的跳过。"""
+        images = (payload or {}).get("images") or []
+        result = []
+        for relative in images:
+            path = (self.rt.state.dir / str(relative)).resolve()
+            base = self.rt.state.dir.resolve()
+            if base not in path.parents or not path.is_file():
+                continue
+            try:
+                result.append((path.read_bytes(), str(relative)))
+            except OSError:
+                continue
+        return result
 
     def _due_schedule(self) -> dict | None:
         now_time = time.time()

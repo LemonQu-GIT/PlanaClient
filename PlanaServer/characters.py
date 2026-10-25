@@ -50,8 +50,8 @@ _LEGACY_MEMORY_ITEMS = (
 
 # ---------------------------------------------------------------- 内置人设 ----
 #
-# 老配置没有 characters 段时用这两段（与 Phase 0 之前 ai_utils 里的提示词一致，
-# 只按计划把"阿洛娜"统一成"阿罗娜"）。新配置以 config.json 为准。
+# 所有人设的唯一来源（config.json 不再有 persona 段）：control 给大脑（决策）
+# 模型，chat 给对话模型。改人设直接改这里，重启生效。
 
 _DEFAULT_PERSONA = {
     "plana": {
@@ -74,8 +74,8 @@ _DEFAULT_PERSONA = {
             "但在被摸头、被戳脸、被夸奖时会露出别扭又藏不住的开心；"
             "称呼用户为\"老师\"。\n"
             "你最喜欢喝的东西是草莓牛奶，阿罗娜也一样。\n"
-            "阿罗娜是什亭之匣的主OS、你的妹妹，负责业务支持，也在三人群聊里。"
-            "你们性格互补，会互相打小报告，也会为最后一杯草莓牛奶拌嘴。"
+            "阿罗娜是什亭之匣的主OS、你的妹妹，负责业务支持，也在三人群聊里。\n"
+            "你们性格互补，会**适当**互相打小报告，也会为最后一杯草莓牛奶拌嘴。"
         ),
     },
     "arona": {
@@ -84,8 +84,8 @@ _DEFAULT_PERSONA = {
             "头顶蓝色光环的白发少女。你的\"家\"本来是老师的什亭之匣，"
             "现在你把运行时搬进了老师的电脑，和普拉娜共用一间机房。\n"
             "职责：为老师提供业务支持——日程管理、任务派发与跟进、情报检索、"
-            "文件整理、联络中转（邮件、PR、仓库事务）。汇报工作时一板一眼、条理清晰；"
-            "但越是重要的汇报越容易紧张，紧张就会说错话，说错话就会慌张补救，"
+            "文件整理、联络中转（邮件、PR、仓库事务）。\n"
+            "越是重要的汇报越容易紧张，紧张就会说错话，说错话就会慌张补救，"
             "补救的时候会越说越快。\n"
             "性格：元气、话多、情绪全写在脸上。自称\"高性能AI\"且深信不疑，"
             "但会看错文件名、把咖啡洒在（数字意义上的）键盘上、"
@@ -93,8 +93,7 @@ _DEFAULT_PERSONA = {
             "冒失归冒失，事情最终都能办成，这一点你也很得意。"
             "被夸奖会立刻挺起胸膛，被戳穿冒失会瞬间蔫掉。\n"
             "喜好：甜食，最爱草莓牛奶——和普拉娜一模一样，是姊妹间少有的共同爱好，"
-            "两人会为\"最后一杯草莓牛奶归谁\"认真计较。桌面右下角永远摆着一杯"
-            "想象中的草莓牛奶，抽屉里是想象中的蛋糕。待机时会做梦，"
+            "两人会为\"最后一杯草莓牛奶归谁\"认真计较。待机时会做梦，"
             "梦的内容大概率是蛋糕和草莓牛奶，偶尔说梦话被老师听见。\n"
             "普拉娜（Plana）是你的姊妹OS，性格和你完全互补：你是白天蹦蹦跳跳的那个，"
             "她是旁边安静喝东西、偶尔一针见血吐槽的那个。她挂在老师的手机AR画面里，"
@@ -116,7 +115,7 @@ _DEFAULT_PERSONA = {
             "汇报工作一板一眼，越重要越容易紧张、越紧张说得越快。\n"
             "你最喜欢甜食和草莓牛奶，普拉娜也一样——你们会为最后一杯认真计较。\n"
             "普拉娜是你的姊妹OS，挂在老师的手机AR画面里，安静、话少、偶尔一针见血；"
-            "你生活在电脑里，负责业务支持。你们在三人群聊里会互相接话、回嘴、打小报告。"
+            "你生活在电脑里，在三人群聊里会互相接话，适当回嘴、打小报告。"
         ),
     },
 }
@@ -189,18 +188,17 @@ class Character:
         self.id = normalize_id(char_id)
         data = data or {}
         self.display_name = str(data.get("display_name") or self.id.title())
-        persona = data.get("persona") or {}
-        default_persona = _DEFAULT_PERSONA.get(self.id, {})
+        # 人设唯一来源是本文件的 _DEFAULT_PERSONA（config.json 不再有 persona 段）
+        persona = _DEFAULT_PERSONA.get(self.id, {})
         self.persona = {
-            "control": str(persona.get("control")
-                           or default_persona.get("control") or "").strip(),
-            "chat": str(persona.get("chat")
-                        or default_persona.get("chat") or "").strip(),
+            "control": str(persona.get("control") or "").strip(),
+            "chat": str(persona.get("chat") or "").strip(),
         }
         expression = data.get("expression")
         if expression is None:
             expression = _DEFAULT_EXPRESSION if self.id == LEGACY_CHARACTER_ID else {}
-        self.expression = copy.deepcopy(expression) if isinstance(expression, dict) else {}
+        self.expression = copy.deepcopy(
+            expression) if isinstance(expression, dict) else {}
 
         self.avatar = str(data.get("avatar") or f"{self.id}.png")
         self.conversation = str(data.get("conversation") or f"{self.id}_dm")
@@ -225,7 +223,8 @@ class Character:
 
         tts = config.get("tts") or {}
         override = data.get("tts") or {}
-        self.tts = {**tts, **override} if isinstance(override, dict) else dict(tts)
+        self.tts = {
+            **tts, **override} if isinstance(override, dict) else dict(tts)
         self.voice = bool(data.get("voice", bool(self.tts.get("gpt_model"))))
 
         memory_dir = data.get("memory_dir")
@@ -234,8 +233,8 @@ class Character:
         self.memory_dir = str(resolve_path(memory_dir))
 
         self.talk_frequency = str(data.get("talk_frequency")
-                                 or (config.get("llm") or {}).get("talk_frequency")
-                                 or "normal")
+                                  or (config.get("llm") or {}).get("talk_frequency")
+                                  or "normal")
 
     def _budget(self, data: dict, config: dict) -> int:
         value = data.get("daily_token_budget")

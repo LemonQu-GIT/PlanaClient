@@ -5,7 +5,9 @@
   - 状态：StateHub（写 state/state.json，桌面端读）
   - 日志：Journal（写 state/journal.jsonl，桌面端"活动记录"）
   - 在场：Presence（ar / desktop / away）
-  - 路由：OutputRouter（一句话从哪个身体/会话说出去，带发言锁）
+  - 路由：OutputRouter（一句话从哪个身体/会话说出去，带发言锁）；
+    chat 模型的 [SEP] 分条在这里拆成多条消息，但群聊只广播一次
+  - 桌面聊天去抖：老师连发/没打完的消息攒到安静后再触发（_desktop_chat_loop）
   - 数字身体：DigitalRuntime（任务队列 + dsh，按角色扣 token 池）
   - 通道：DesktopChannel + 每个角色一个 EmailChannel
   - 角色注册表：characters.Registry（配置里有多少角色就有多少）
@@ -32,6 +34,7 @@ import os
 import re
 import time
 from datetime import date
+from pathlib import Path
 
 import ai_utils
 import characters
@@ -57,6 +60,15 @@ from .state import StateHub, conversation_of
 #   schedule/idle  各自的大脑（各有一套静默/计划）
 AR_TRIGGERS = ("user_message", "head_pat", "poke")
 GROUP_TRIGGERS = ("group_message", "group_bicker")
+
+# chat 模型用 [SEP] 把一次回复拆成几条消息（规则写在 build_chat_prompt 里）
+SEP_PATTERN = re.compile(r"\[SEP\]", re.IGNORECASE)
+
+
+def split_utterances(text: str) -> list[str]:
+    """把 chat 输出按 [SEP] 拆成多条消息；没有分隔符就是原文本一条。"""
+    parts = [part.strip() for part in SEP_PATTERN.split(str(text or ""))]
+    return [part for part in parts if part]
 
 
 class CharacterRuntime:
@@ -109,6 +121,11 @@ class AgentRuntime:
         self.emails: dict = {}          # character -> EmailChannel
         self.email = None               # 兼容旧引用 = 主角色（plana）的邮箱
         self._last_proactive = 0.0      # 主动说话共享冷却（两个角色一起算）
+
+        # 桌面聊天去抖：老师连发的消息先攒着，安静 trigger_quiet_sec 且
+        # 输入框里没有草稿了再一起触发大脑（详见 _desktop_chat_loop）。
+        self._desktop_chat_pending: list[dict] = []
+        self._desktop_chat_last = 0.0
 
         # 超级模式（桌面端聊天右上角开关）：开 = 数字身体完全权限。
         # 落盘在 state/settings.json，重启后保留（开关本身就是要用户手动关的）。
@@ -291,7 +308,61 @@ class AgentRuntime:
             prompt += f"\n\n{text}"
         if inner_block:
             prompt += f"\n\n{inner_block}"
+        sticker_block = self.sticker_prompt_block()
+        if sticker_block:
+            prompt += f"\n\n{sticker_block}"
         return prompt
+
+    # ---------------------------------------------------------------- 表情包 ----
+
+    def sticker_items(self) -> list[dict]:
+        """stickers/stickers.json 的清单（带 mtime 缓存，改了文件即时生效）。
+
+        name 是聊天标记 [表情:name] 里的名字；缺省用文件名去扩展名。
+        """
+        directory = self.state.dir.parent / "stickers"
+        manifest = directory / "stickers.json"
+        try:
+            stamp = manifest.stat().st_mtime_ns
+        except OSError:
+            return []
+        if getattr(self, "_sticker_stamp", None) == stamp:
+            return self._sticker_items
+        items: list[dict] = []
+        try:
+            raw = json.loads(manifest.read_text("utf-8"))
+        except (OSError, ValueError):
+            raw = []
+        for entry in raw if isinstance(raw, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            filename = Path(str(entry.get("filename", ""))).name
+            if not filename or not (directory / filename).is_file():
+                continue
+            name = str(entry.get("name") or Path(filename).stem).strip()
+            desc = str(entry.get("content") or "").strip()
+            if name:
+                items.append({"name": name, "file": filename, "desc": desc})
+        self._sticker_stamp = stamp
+        self._sticker_items = items
+        return items
+
+    def sticker_prompt_block(self) -> str:
+        """聊天系统提示里的表情包说明书；没有表情包时返回空串。"""
+        items = self.sticker_items()
+        if not items:
+            return ""
+        lines = "\n".join(
+            f"- [表情:{item['name']}]：{item['desc'] or item['name']}"
+            for item in items)
+        return (
+            "表情包\n"
+            f"你有下面这些表情包（名字要一字不差地照抄）：\n{lines}\n"
+            "想发表情时，单独发一条内容只有 [表情:名字] 的消息，"
+            "不要在里面掺别的文字；文字和表情混着说时只发文字。\n"
+            "老师的消息里出现 [表情:xxx]，意思是老师发了一个表情包，"
+            "含义就是那个表情本身。不要发明列表以外的表情，"
+            "也不要把 [表情:xxx] 嵌进长句子里。")
 
     def _seed_chat_from_context(self) -> None:
         """第一次启用聊天持久化时，用 chat_context 回填界面能看到的历史。
@@ -328,9 +399,10 @@ class AgentRuntime:
                     seeded += 1
             elif role == "assistant" and isinstance(content, str) \
                     and content.strip():
-                self.state.push_chat("assistant", content.strip(), "restored",
-                                     cr.id, cr.conversation)
-                seeded += 1
+                for part in split_utterances(content):
+                    self.state.push_chat("assistant", part, "restored",
+                                         cr.id, cr.conversation)
+                    seeded += 1
         if seeded:
             self.journal.record("runtime", "聊天记录回填",
                                 f"{seeded} 条（来自 chat_context）", status="ok")
@@ -425,6 +497,7 @@ class AgentRuntime:
             self.presence.serve(),
             self.state.serve(),
             self._command_loop(),
+            self._desktop_chat_loop(),
             self.digital.serve(),
             *self._background,
         )
@@ -441,24 +514,107 @@ class AgentRuntime:
                                         status="error")
             await asyncio.sleep(0.4)
 
+    async def _desktop_chat_loop(self) -> None:
+        """桌面聊天消息的去抖窗口（语音去抖的桌面版，见 relay/events.py）。
+
+        老师发一条消息后：安静 trigger_quiet_sec 且输入框没有草稿了，攒下的
+        消息才一起触发大脑——连发几条只算一轮，两个角色一起等。老师在输入
+        框里继续打字（PlanaDesktop 随轮询上报 state/draft.json）时窗口一直
+        不开；草稿被发出或清空算一次新的"老师还在输入"，重新进去抖。
+        """
+        quiet_sec = self._desktop_quiet_sec()
+        drafting = False
+        while True:
+            await asyncio.sleep(0.25)
+            now_drafting = self.state.teacher_drafting()
+            if now_drafting != drafting:
+                # 草稿发出/清空是新的输入活动：安静期从这里重新起算
+                drafting = now_drafting
+                self._desktop_chat_last = time.monotonic()
+            if not self._desktop_chat_pending or now_drafting:
+                continue
+            if time.monotonic() - self._desktop_chat_last < quiet_sec:
+                continue
+            self._flush_desktop_chat()
+
+    def _desktop_quiet_sec(self) -> float:
+        try:
+            value = float((self.config.get("llm") or {}).get(
+                "trigger_quiet_sec", 2.0) or 0.0)
+        except (TypeError, ValueError):
+            value = 2.0
+        return max(0.0, value)
+
+    def _flush_desktop_chat(self) -> None:
+        """去抖窗口结束：把攒下的桌面消息一起交给大脑（一轮看完）。"""
+        pending, self._desktop_chat_pending = self._desktop_chat_pending, []
+        group_texts: list[str] = []
+        group_images: list[str] = []
+        dm_texts: dict[str, list[str]] = {}
+        dm_images: dict[str, list[str]] = {}
+        for item in pending:
+            images = [str(img) for img in item.get("images") or []
+                      if str(img).strip()]
+            if item["conversation"] == "group":
+                group_texts.append(item["text"])
+                group_images.extend(images)
+            else:
+                dm_texts.setdefault(item["conversation"], []).append(
+                    item["text"])
+                dm_images.setdefault(item["conversation"], []).extend(images)
+        if group_texts:
+            # 逐条进两人的合并上下文（保留"老师连发几条"的节奏），
+            # 但触发只发一次、文本合并，两个大脑各醒一轮就够
+            for cr in self.group_members():
+                for text in group_texts:
+                    self._append_chat_context(
+                        cr, f"【老师在群里说】\n{text}", "group_teacher")
+                self.enqueue_trigger(
+                    "group_message", character=cr.id,
+                    text="\n".join(group_texts),
+                    images=group_images or None)
+        for conversation, texts in dm_texts.items():
+            char = self.characters.maybe(
+                conversation.replace("_dm", "")
+                if conversation.endswith("_dm") else None
+            ) or self.characters.get()
+            self.enqueue_trigger("desktop_message", character=char.id,
+                                 text="\n".join(texts),
+                                 images=dm_images.get(conversation) or None,
+                                 conversation=char.conversation)
+
     async def _handle_command(self, command: dict) -> None:
         kind = str(command.get("type", ""))
         if kind == "chat":
             text = str(command.get("text", "")).strip()
-            if not text:
+            # 兼容旧单图字段 image；新协议是多图 images 列表
+            images = [str(item) for item in command.get("images") or []
+                      if str(item).strip()]
+            legacy = str(command.get("image") or "").strip()
+            if legacy and legacy not in images:
+                images.insert(0, legacy)
+            if not text and not images:
                 return
+            if not text:
+                text = "（图片）"
             conversation = str(command.get("conversation") or "").strip()
             if conversation == "group":
-                await self.teacher_group_message(text)
+                chat_conversation = "group"
             else:
                 char = self.characters.maybe(
                     conversation.replace("_dm", "")
                     if conversation.endswith("_dm") else None
                 ) or self.characters.get()
-                self.state.push_chat("user", text, "desktop", "teacher",
-                                     char.conversation)
-                self.enqueue_trigger("desktop_message", character=char.id,
-                                     text=text, conversation=char.conversation)
+                chat_conversation = char.conversation
+            # 消息立刻上屏（桌面端轮询 state.chat 马上能看到），但触发大脑
+            # 要走去抖：老师可能正在输入框里打下一句，等安静下来一起触发。
+            self.state.push_chat("user", text, "desktop", "teacher",
+                                 chat_conversation,
+                                 image=images[0] if images else None)
+            self._desktop_chat_pending.append(
+                {"text": text, "conversation": chat_conversation,
+                 "images": images})
+            self._desktop_chat_last = time.monotonic()
         elif kind == "approve":
             await self.digital.approve(str(command.get("id", "")))
         elif kind == "reject":
@@ -559,7 +715,12 @@ class AgentRuntime:
                     conversation: str | None = None,
                     source: str = "auto", urgency: str = "normal",
                     destination: str | None = None) -> bool:
-        """统一出口：路由 + 群聊广播（拌嘴素材）。返回是否投递成功。"""
+        """统一出口：路由 + 群聊广播（拌嘴素材）。返回是否投递成功。
+
+        chat 模型可以用 [SEP] 把一次回复拆成几条消息（像真人连发）：这里
+        逐条走路由（各自成一条气泡/一段语音），但对群友只算**一次**发言——
+        上下文合并成一条、拌嘴触发只发一次，避免拆条把对方叫醒两轮。
+        """
         cr = self._cr(character)
         char_id, conv = conversation_of(cr.id, conversation)
         if destination == "group" and cr.character.perceives_group:
@@ -568,11 +729,16 @@ class AgentRuntime:
             conv = cr.conversation
         if conv == "group" and not cr.character.perceives_group:
             conv = cr.conversation
-        delivered = await self.router.speak(
-            text, character=cr.id, conversation=conv, source=source,
-            urgency=urgency, destination=destination)
-        if conv == "group" and str(text or "").strip():
-            await self.broadcast_group_utterance(cr, str(text).strip())
+        parts = split_utterances(text)
+        if not parts:
+            return False
+        delivered = False
+        for part in parts:
+            delivered = await self.router.speak(
+                part, character=cr.id, conversation=conv, source=source,
+                urgency=urgency, destination=destination) or delivered
+        if conv == "group":
+            await self.broadcast_group_utterance(cr, "\n".join(parts))
         return delivered
 
     def proactive_ready(self) -> bool:

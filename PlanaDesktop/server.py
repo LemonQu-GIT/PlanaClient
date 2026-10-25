@@ -6,6 +6,8 @@
     GET  /api/journal[?after]  PlanaServer/state/journal.jsonl 的尾部增量
     GET  /api/memory           PlanaServer/memory/memory.md 解析成条目
     POST /api/command          往 state/inbox/ 投一个命令文件（聊天/审批/取消）
+    POST /api/draft            写 state/draft.json：输入框有没有没发的草稿
+                                （PlanaServer 的桌面消息去抖等老师把话打完）
 
 用文件而不是进程间协议：两个进程不需要共用 Python 环境，PlanaServer 重启
 命令也不会丢。写文件一律原子替换。
@@ -31,11 +33,15 @@ STATE_DIR = Path(os.environ.get("PLANA_STATE_DIR") or (SERVER_DIR / "state"))
 MEMORY_DIR = SERVER_DIR / "memory"
 CONFIG_FILE = SERVER_DIR / "configs" / "config.json"
 ICON_FILE = ROOT / "assets" / "plana.ico"
+STICKER_DIR = SERVER_DIR / "stickers"
+UPLOAD_DIR = STATE_DIR / "uploads"
 # 任务栏按 AppUserModelID 分组；不设的话会落到 python.exe 的图标上
 APP_USER_MODEL_ID = "PlanaClient.PlanaDesktop"
 COMMAND_TYPES = {"chat", "approve", "reject", "cancel", "enqueue", "ping",
                  "super_mode"}
 _MEMORY_RE = re.compile(r"^- \[(\d+)\]\[(\w+)\]\[(\d{4}-\d{2}-\d{2})\] (.+)$")
+_MEDIA_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".gif": "image/gif", ".webp": "image/webp"}
 _window_procedures = {}
 
 
@@ -308,9 +314,69 @@ class DesktopHandler(SimpleHTTPRequestHandler):
             return self._handle_journal(route.query)
         if route.path == "/api/memory":
             return self._handle_memory(route.query)
+        if route.path == "/api/stickers":
+            return self._handle_stickers()
+        if route.path.startswith("/media/"):
+            return self._handle_media(route.path)
         if route.path == "/api/health":
             return self._send_json({"ok": True, "state_dir": str(STATE_DIR)})
         return super().do_GET()
+
+    def _handle_stickers(self):
+        """表情包清单（PlanaServer/stickers/stickers.json）。
+
+        name 是聊天协议里的标记名（[表情:name]）；没写 name 就用文件名
+        去扩展名。url 指向本进程的 /media 路由，前端直接 <img>。
+        """
+        items = []
+        try:
+            raw = json.loads((STICKER_DIR / "stickers.json").read_text("utf-8"))
+        except (OSError, ValueError):
+            raw = []
+        for entry in raw if isinstance(raw, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            filename = Path(str(entry.get("filename", ""))).name
+            if not filename or not (STICKER_DIR / filename).is_file():
+                continue
+            ext = Path(filename).suffix.lower()
+            if ext not in _MEDIA_TYPES:
+                continue
+            name = str(entry.get("name") or Path(filename).stem).strip()
+            if not name:
+                continue
+            items.append({
+                "name": name,
+                "file": filename,
+                "desc": str(entry.get("content") or "").strip(),
+                "tags": [str(tag) for tag in entry.get("tags") or []],
+                "url": f"/media/stickers/{urllib.parse.quote(filename)}",
+            })
+        return self._send_json({"items": items})
+
+    def _handle_media(self, path: str):
+        """只读地吐 stickers/ 或 state/uploads/ 里的图片文件。"""
+        kind, _, relative = path.removeprefix("/media/").partition("/")
+        relative = urllib.parse.unquote(relative)
+        base = {"stickers": STICKER_DIR, "uploads": UPLOAD_DIR}.get(kind)
+        if base is None or not relative:
+            return self._send_json({"ok": False, "error": "not found"}, 404)
+        target = (base / Path(relative).name).resolve()
+        if target.parent != base.resolve() or not target.is_file():
+            return self._send_json({"ok": False, "error": "not found"}, 404)
+        content_type = _MEDIA_TYPES.get(target.suffix.lower())
+        if content_type is None:
+            return self._send_json({"ok": False, "error": "unsupported"}, 415)
+        try:
+            data = target.read_bytes()
+        except OSError:
+            return self._send_json({"ok": False, "error": "read failed"}, 500)
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "max-age=3600")
+        self.end_headers()
+        self.wfile.write(data)
 
     def _handle_state(self):
         # 每次拉状态都刷新心跳文件：PlanaServer 的 presence 由此判断"桌面在不在"
@@ -383,6 +449,10 @@ class DesktopHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         route = urllib.parse.urlsplit(self.path)
+        if route.path == "/api/draft":
+            return self._handle_draft()
+        if route.path == "/api/upload":
+            return self._handle_upload()
         if route.path != "/api/command":
             return self._send_json({"ok": False, "error": "not found"}, 404)
         length = int(self.headers.get("Content-Length", 0) or 0)
@@ -410,6 +480,56 @@ class DesktopHandler(SimpleHTTPRequestHandler):
         return self._send_json({"ok": True, "id": command_id})
 
     # -------------------------------------------------------------- 内部 ----
+
+    def _handle_upload(self):
+        """聊天图片上传：原始字节 + X-Filename 头，存 state/uploads/。
+
+        文件名重命名成 img-<时间戳>-<随机>.<ext>，PlanaServer 和桌面端
+        共享 state 目录，两边都能按相对路径读到同一张图。
+        """
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        if length <= 0 or length > 12 * 1024 * 1024:
+            return self._send_json({"ok": False, "error": "bad size"}, 400)
+        raw_name = urllib.parse.unquote(
+            self.headers.get("X-Filename", "") or "")
+        ext = Path(raw_name).suffix.lower()
+        if ext not in _MEDIA_TYPES:
+            ext = ".png"
+        data = self.rfile.read(length)
+        name = f"img-{int(time.time() * 1000)}-{uuid.uuid4().hex[:6]}{ext}"
+        try:
+            UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            (UPLOAD_DIR / name).write_bytes(data)
+        except OSError as error:
+            return self._send_json({"ok": False, "error": str(error)}, 500)
+        return self._send_json({"ok": True, "image": f"uploads/{name}"})
+
+    def _handle_draft(self):
+        """桌面端上报"聊天输入框里还有没有没发的草稿"（写 state/draft.json）。
+
+        PlanaServer 的桌面消息去抖窗口读它：老师还在打字时 AI 会等这句话
+        发出来或清空再进去抖。输入变化时前端即时上报，轮询时也随报保鲜。
+        """
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        if length <= 0 or length > 4096:
+            return self._send_json({"ok": False, "error": "bad body"}, 400)
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return self._send_json({"ok": False, "error": "bad json"}, 400)
+        if not isinstance(payload, dict):
+            return self._send_json({"ok": False, "error": "bad json"}, 400)
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            temp = STATE_DIR / ".draft.json.tmp"
+            temp.write_text(json.dumps({
+                "drafting": bool(payload.get("drafting")),
+                "conversation": str(payload.get("conversation") or ""),
+                "ts": time.time()}, ensure_ascii=False), encoding="utf-8")
+            os.replace(temp, STATE_DIR / "draft.json")
+        except OSError as error:
+            return self._send_json({"ok": False, "error": str(error)}, 500)
+        return self._send_json({"ok": True})
 
     @staticmethod
     def _empty_state() -> dict:

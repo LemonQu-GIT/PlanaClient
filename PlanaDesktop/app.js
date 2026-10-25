@@ -2,7 +2,7 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 const planaAvatar = "./assets/plana.png";
 
-// 角色与会话（Phase 1）：三个会话 = 普拉娜私信 / 阿罗娜私信 / 三人群聊。
+// 角色与会话（Phase 1）：三个会话 = 普拉娜私信 / 阿罗娜私信 / 什亭之匣。
 // 名字与头像来自 state.characters（PlanaDesktop/server.py 从 config.json 读），
 // 配置读不到时用下面的兜底。
 const CHARACTER_FALLBACKS = {
@@ -62,6 +62,39 @@ function sendCommand(payload) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
+}
+
+// ---------------------------------------------------------------- 草稿上报 ----
+// 输入框里还有没发出去的字时告诉 PlanaServer（POST /api/draft 写
+// state/draft.json）：桌面消息的去抖窗口会等老师把这句发出来或清空再
+// 触发 AI，避免连打几句被拆成几轮回复。输入变化 250ms 后即时上报，
+// 轮询时也随报一次保鲜（PlanaServer 那边 8s 没上报就当作没在打字）。
+
+function currentDraft() {
+  if (activeView !== "chat") return false;
+  const field = $("#message-input");
+  if (!field) return false;
+  const text = field.isContentEditable
+    ? (field.textContent || "").trim()
+    : String(field.value || "").trim();
+  return text.length > 0;
+}
+
+function reportDraft() {
+  fetch("/api/draft", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      drafting: currentDraft(),
+      conversation: activeConversation,
+    }),
+  }).catch(() => {});
+}
+
+let draftTimer;
+function scheduleDraftReport() {
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(reportDraft, 250);
 }
 
 function toast(message) {
@@ -125,7 +158,7 @@ function conversationInfo(conversationId) {
 
 function conversationTitle(conversation) {
   if (!conversation) return "私人对话";
-  if (conversation.kind === "group") return "三人群聊";
+  if (conversation.kind === "group") return "什亭之匣";
   return characterInfo(conversation.character).name;
 }
 
@@ -287,7 +320,7 @@ function renderConversations() {
     .map((conversation) => {
       const isGroup = conversation.kind === "group";
       const info = isGroup
-        ? { name: "三人群聊", avatar: "" }
+        ? { name: "什亭之匣", avatar: "" }
         : characterInfo(conversation.character);
       const last = lastMessageOf(conversation.id);
       const preview = last
@@ -342,7 +375,19 @@ function bubble(message, { showAvatar = true, showName = true, characterId } = {
   }
   const text = document.createElement("div");
   text.className = "bubble";
-  text.textContent = message.text;
+  if (message.image) {
+    // 带图消息：图为主、文字当说明（"（图片）"是图片-only 的占位，不显示）
+    text.classList.add("bubble-media");
+    text.append(mediaBubbleImage(message.image));
+    if (message.text && message.text !== "（图片）") {
+      const caption = document.createElement("div");
+      caption.className = "bubble-caption";
+      caption.textContent = message.text;
+      text.append(caption);
+    }
+  } else {
+    appendRichBubbleText(text, message.text);
+  }
   article.append(text);
   return article;
 }
@@ -447,63 +492,703 @@ function chatShellKey() {
   return `${activeConversation}|${JSON.stringify(state.characters || {})}`;
 }
 
+// ---------------------------------------------------- 图片消息与表情包 ----
+
+// 聊天协议：[表情:名字] 在 AI 眼里就是纯文本，桌面端负责渲染成图
+const STICKER_RE = /\[表情:([^\]\[\n]{1,40})\]/g;
+let stickerList = []; // /api/stickers 的清单
+let stickerIndex = {}; // name -> /media/stickers/xxx
+
+async function loadStickers() {
+  try {
+    const data = await api("/api/stickers");
+    stickerList = data.items || [];
+    stickerIndex = {};
+    for (const item of stickerList) stickerIndex[item.name] = item.url;
+    lastChatCount = -1; // 清单可能迟到：强制重画一次消息里的表情
+    if (activeView === "chat") renderChatMessages();
+  } catch (error) {
+    /* 离线时表情不可用，气泡按原文显示 */
+  }
+}
+
+// 气泡文本：[表情:名字] 渲染成表情图（整条只有表情时去掉气泡底），
+// 群聊里再叠加 @提及；名字不在清单里就退化为原文
+function appendRichBubbleText(container, rawText) {
+  const pieces = [];
+  let cursor = 0;
+  STICKER_RE.lastIndex = 0;
+  for (const match of String(rawText ?? "").matchAll(STICKER_RE)) {
+    if (match.index > cursor) {
+      pieces.push({ type: "text", text: rawText.slice(cursor, match.index) });
+    }
+    pieces.push({ type: "sticker", name: match[1] });
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < rawText.length) {
+    pieces.push({ type: "text", text: rawText.slice(cursor) });
+  }
+  const solo =
+    pieces.length === 1 && pieces[0].type === "sticker" &&
+    stickerIndex[pieces[0].name];
+  if (solo) container.classList.add("bubble-sticker");
+  const isGroup = conversationInfo(activeConversation).kind === "group";
+  for (const piece of pieces) {
+    if (piece.type === "sticker" && stickerIndex[piece.name]) {
+      container.append(stickerImage(stickerIndex[piece.name], piece.name, solo));
+    } else if (piece.type === "sticker") {
+      container.append(document.createTextNode(`[表情:${piece.name}]`));
+    } else if (isGroup) {
+      appendBubbleTextWithMentions(container, piece.text);
+    } else {
+      container.append(document.createTextNode(piece.text));
+    }
+  }
+}
+
+function stickerImage(src, name, solo) {
+  const img = document.createElement("img");
+  img.className = solo ? "sticker-img" : "sticker-inline";
+  img.src = src;
+  img.alt = `表情:${name}`;
+  img.title = `[表情:${name}]`;
+  img.loading = "lazy";
+  img.addEventListener("click", () => openLightbox(src));
+  return img;
+}
+
+function mediaBubbleImage(path) {
+  const img = document.createElement("img");
+  img.className = "bubble-image";
+  img.src = `/media/${path}`;
+  img.alt = "图片";
+  img.loading = "lazy";
+  img.addEventListener("click", () => openLightbox(img.src));
+  return img;
+}
+
+// 选图（附件按钮）→ 上传 → 暂存在输入框上方，随下一条消息一起发出
+function pickImageFile() {
+  let input = $("#image-file-input");
+  if (!input) {
+    input = document.createElement("input");
+    input.type = "file";
+    input.accept = "image/*";
+    input.id = "image-file-input";
+    input.style.display = "none";
+    input.addEventListener("change", () => {
+      const file = input.files && input.files[0];
+      input.value = "";
+      if (file) stageImageFile(file);
+    });
+    document.body.append(input);
+  }
+  input.click();
+}
+
+// 待发图片暂存：上传完成后挂在输入框上方，点发送才随消息发出。
+// 草稿按会话分开存（文本 + 待发图）：切到别的会话再切回来，原样恢复。
+let pendingImages = [];
+const chatDrafts = {}; // conversationId -> { html, text, images }
+let renderedConversation = ""; // 输入框 DOM 当前属于哪个会话
+
+async function stageImageFile(file) {
+  if (!file.type.startsWith("image/")) {
+    toast("目前只能发图片，PDF/Word 以后再支持");
+    return;
+  }
+  if (file.size > 12 * 1024 * 1024) {
+    toast("图片太大（上限 12MB）");
+    return;
+  }
+  const already = pendingImages.find((item) => item.file === file);
+  if (already) return; // 同一张图（同一 File 对象）不会重复暂存
+  const seat = { file, image: null, failed: false };
+  pendingImages.push(seat);
+  renderPendingImages();
+  try {
+    const response = await fetch("/api/upload", {
+      method: "POST",
+      headers: {
+        "Content-Type": file.type || "application/octet-stream",
+        "X-Filename": encodeURIComponent(file.name || "image.png"),
+      },
+      body: await file.arrayBuffer(),
+    });
+    const data = await response.json();
+    if (!data.ok) throw new Error(data.error || "upload failed");
+    seat.image = data.image;
+  } catch (error) {
+    seat.failed = true;
+    toast("图片上传失败：PlanaServer 没在运行？");
+  }
+  renderPendingImages();
+}
+
+// 发送时调用：取走全部已上传成功的图；全失败/空列表时返回 null
+function takePendingImages() {
+  const ready = pendingImages.filter((item) => item.image);
+  if (!ready.length) return null;
+  const images = ready.map((item) => item.image);
+  pendingImages = [];
+  renderPendingImages();
+  return images;
+}
+
+function renderPendingImages() {
+  const bar = $("#pending-images");
+  if (!bar) return;
+  bar.innerHTML = "";
+  for (const [index, seat] of pendingImages.entries()) {
+    const item = document.createElement("div");
+    item.className = "pending-image";
+    const img = document.createElement("img");
+    img.src = URL.createObjectURL(seat.file);
+    img.alt = "待发送图片";
+    if (seat.failed) item.classList.add("failed");
+    else if (!seat.image) item.classList.add("uploading");
+    img.addEventListener("click", () => {
+      if (seat.image) openLightbox(`/media/${seat.image}`);
+    });
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "pending-remove";
+    remove.setAttribute("aria-label", "移除图片");
+    remove.textContent = "×";
+    remove.addEventListener("click", () => {
+      pendingImages.splice(index, 1);
+      renderPendingImages();
+      syncChatSpace();
+    });
+    item.append(img, remove);
+    bar.append(item);
+  }
+  bar.hidden = pendingImages.length === 0;
+  syncChatSpace();
+}
+
+// 切走/重建前：把当前输入框内容和暂存图存回"它所属的"会话
+// （activeConversation 可能已经切到新会话，DOM 还是旧会话的，按 renderedConversation 归档）
+function saveCurrentDraft() {
+  const editor = $("#message-input");
+  if (!editor || !renderedConversation) return;
+  chatDrafts[renderedConversation] = {
+    html: editor.isContentEditable ? editor.innerHTML : null,
+    text: editor.isContentEditable ? null : editor.value,
+    images: pendingImages,
+  };
+}
+
+// 进入会话：恢复该会话的草稿（群聊富文本按 innerHTML 恢复能保住 @提及块）
+function restoreDraft(conversation) {
+  const editor = $("#message-input");
+  if (!editor) return;
+  const draft = chatDrafts[conversation];
+  pendingImages = draft?.images || [];
+  if (editor.isContentEditable) {
+    editor.innerHTML = draft?.html || "";
+  } else {
+    editor.value = draft?.text || "";
+    editor.style.height = "auto";
+    editor.style.height = `${Math.min(editor.scrollHeight, 100)}px`;
+  }
+  renderPendingImages();
+  updateComposerShape();
+}
+
+// 单行时输入框是胶囊；内容换行/变高后切换成圆角矩形，按钮沉到底部
+function updateComposerShape() {
+  const input = $("#message-input");
+  const form = $("#message-form");
+  if (!input || !form) return;
+  form.classList.toggle("multiline", input.offsetHeight > 46);
+}
+
+function toggleStickerPicker() {
+  const menu = $("#sticker-picker");
+  if (!menu) return;
+  if (!menu.hidden) {
+    menu.hidden = true;
+    return;
+  }
+  menu.hidden = false;
+  loadStickers().then(() => {
+    // 等清单回来时用户已经关掉了就不渲染（渲染也不会再把它撑开）
+    if (!menu.isConnected || menu.hidden) return;
+    menu.innerHTML = stickerList.length
+      ? stickerList
+          .map(
+            (item) =>
+              `<button type="button" class="sticker-option" data-name="${escapeHtml(item.name)}" title="${escapeHtml(item.desc || item.name)}"><img src="${item.url}" alt="${escapeHtml(item.name)}" loading="lazy"></button>`,
+          )
+          .join("")
+      : '<div class="empty-state">还没有表情包。往 PlanaServer/stickers 放图并在 stickers.json 里登记。</div>';
+  });
+}
+
+// 灯箱：毛玻璃背景 + 底部工具条（缩小/倍数/放大/旋转）+ 右上角关闭，
+// 滚轮缩放、拖动平移，双击复位，Esc/×/点背景关闭
+function openLightbox(src) {
+  const overlay = document.createElement("div");
+  overlay.className = "lightbox";
+  const img = document.createElement("img");
+  img.className = "lightbox-img";
+  img.src = src;
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "lightbox-close";
+  close.setAttribute("aria-label", "关闭预览");
+  close.textContent = "×";
+  close.addEventListener("click", () => overlay.remove());
+  const bar = document.createElement("div");
+  bar.className = "lightbox-bar";
+  const zoomText = document.createElement("span");
+  zoomText.className = "lightbox-zoom";
+  let scale = 1;
+  let rot = 0;
+  let tx = 0;
+  let ty = 0;
+  const apply = () => {
+    img.style.transform = `translate(${tx}px, ${ty}px) rotate(${rot}deg) scale(${scale})`;
+    zoomText.textContent = `${Math.round(scale * 100)}%`;
+  };
+  const toolbarButton = (label, title, onClick) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.title = title;
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      onClick();
+    });
+    return button;
+  };
+  bar.append(
+    toolbarButton("−", "缩小", () => {
+      scale = Math.max(0.2, scale / 1.25);
+      apply();
+    }),
+    zoomText,
+    toolbarButton("+", "放大", () => {
+      scale = Math.min(8, scale * 1.25);
+      apply();
+    }),
+    toolbarButton("⟳", "旋转", () => {
+      rot = (rot + 90) % 360;
+      apply();
+    }),
+  );
+  overlay.append(img, close, bar);
+  let dragging = null;
+  img.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    dragging = { x: event.clientX - tx, y: event.clientY - ty };
+    img.setPointerCapture(event.pointerId);
+  });
+  img.addEventListener("pointermove", (event) => {
+    if (!dragging) return;
+    tx = event.clientX - dragging.x;
+    ty = event.clientY - dragging.y;
+    apply();
+  });
+  img.addEventListener("pointerup", () => {
+    dragging = null;
+  });
+  img.addEventListener("dblclick", () => {
+    scale = 1;
+    rot = 0;
+    tx = 0;
+    ty = 0;
+    apply();
+  });
+  overlay.addEventListener("wheel", (event) => {
+    event.preventDefault();
+    scale = Math.min(8, Math.max(0.2, scale * (event.deltaY < 0 ? 1.15 : 1 / 1.15)));
+    apply();
+  }, { passive: false });
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay) overlay.remove();
+  });
+  document.addEventListener("keydown", function onKey(event) {
+    if (event.key !== "Escape") return;
+    overlay.remove();
+    document.removeEventListener("keydown", onKey);
+  });
+  apply();
+  document.body.append(overlay);
+}
+
+
+// ---------------------------------------------------------------- @ 提及（仅群聊） ----
+
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function groupMembers() {
+  return conversationList()
+    .filter((item) => item.kind === "dm")
+    .map((item) => characterInfo(item.character));
+}
+
+// 群聊气泡里把 “@名字” 渲染成带头像的蓝色提及，其余文本原样保留
+function appendBubbleTextWithMentions(container, rawText) {
+  const members = groupMembers().filter((member) => member.name);
+  if (!members.length) {
+    container.textContent = rawText;
+    return;
+  }
+  const pattern = new RegExp(
+    `@(${members.map((member) => escapeRegExp(member.name)).join("|")})`,
+    "g",
+  );
+  let cursor = 0;
+  for (const match of rawText.matchAll(pattern)) {
+    if (match.index > cursor) {
+      container.append(
+        document.createTextNode(rawText.slice(cursor, match.index)),
+      );
+    }
+    const member = members.find((item) => item.name === match[1]);
+    const chip = document.createElement("span");
+    chip.className = "mention";
+    const avatar = document.createElement("img");
+    avatar.className = "mention-avatar";
+    avatar.src = member?.avatar || planaAvatar;
+    avatar.alt = "";
+    chip.append(document.createTextNode("@"), avatar, document.createTextNode(match[1]));
+    container.append(chip);
+    cursor = match.index + match[0].length;
+  }
+  if (cursor < rawText.length) {
+    container.append(document.createTextNode(rawText.slice(cursor)));
+  }
+}
+
+// 群聊输入框是 contenteditable：打 @ 弹出成员菜单，选中后插入带头像的蓝色提及
+function setupGroupComposer(editor, menu) {
+  const members = groupMembers().filter((member) => member.name);
+  let open = false;
+  let active = 0;
+  let filtered = [];
+
+  const closeMenu = () => {
+    open = false;
+    menu.hidden = true;
+  };
+
+  const paintMenu = () => {
+    menu.innerHTML = filtered
+      .map(
+        (member, index) =>
+          `<button type="button" class="mention-item${index === active ? " active" : ""}" data-name="${escapeHtml(member.name)}"><img src="${member.avatar}" alt="">${escapeHtml(member.name)}</button>`,
+      )
+      .join("");
+    menu.hidden = false;
+    open = true;
+  };
+
+  const caretProbe = () => {
+    const selection = window.getSelection();
+    if (!selection.rangeCount || !editor.contains(selection.anchorNode)) {
+      return null;
+    }
+    const range = selection.getRangeAt(0);
+    const probe = range.cloneRange();
+    probe.selectNodeContents(editor);
+    probe.setEnd(range.endContainer, range.endOffset);
+    return { range, text: probe.toString().replace(/\u00a0/g, " ") };
+  };
+
+  // 光标紧贴在已完成的提及后面时不重新弹菜单（比如刚删掉提及后的空格）
+  const caretAfterChip = (range) => {
+    const container = range.startContainer;
+    if (container.nodeType === Node.TEXT_NODE) {
+      return (
+        range.startOffset === 0 &&
+        !!container.previousSibling?.classList?.contains("mention")
+      );
+    }
+    const previous = container.childNodes[range.startOffset - 1];
+    return !!(previous && previous.classList?.contains("mention"));
+  };
+
+  const refreshMenu = () => {
+    const probe = caretProbe();
+    if (!probe) return closeMenu();
+    const match = probe.text.match(/@([^\s@]*)$/);
+    if (!match || caretAfterChip(probe.range)) return closeMenu();
+    const query = match[1].toLowerCase();
+    filtered = members.filter((member) =>
+      member.name.toLowerCase().includes(query),
+    );
+    active = 0;
+    if (!filtered.length) return closeMenu();
+    paintMenu();
+  };
+
+  // 把编辑器里的全局文本下标换算成 {node, offset}，用来整体删掉 “@查询词”
+  const locate = (positions, pos) => {
+    for (const item of positions) {
+      if (pos < item.end) return { node: item.node, offset: pos - item.start };
+    }
+    const last = positions[positions.length - 1];
+    return { node: last.node, offset: last.end - last.start };
+  };
+
+  const applyMention = (member) => {
+    const probe = caretProbe();
+    if (!probe) return;
+    const match = probe.text.match(/@([^\s@]*)$/);
+    if (!match) return;
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+    const positions = [];
+    let total = 0;
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      positions.push({
+        node,
+        start: total,
+        end: total + node.textContent.length,
+      });
+      total += node.textContent.length;
+    }
+    const range = document.createRange();
+    const from = locate(positions, probe.text.length - match[0].length);
+    const to = locate(positions, probe.text.length);
+    range.setStart(from.node, from.offset);
+    range.setEnd(to.node, to.offset);
+    range.deleteContents();
+
+    const chip = document.createElement("span");
+    chip.className = "mention";
+    chip.contentEditable = "false";
+    chip.dataset.name = member.name;
+    const avatar = document.createElement("img");
+    avatar.className = "mention-avatar";
+    avatar.src = member.avatar;
+    avatar.alt = "";
+    // 尾随空格做进提及单元内部：chip 后面不留独立空白节点（Chromium 输入会吃掉它），
+    // 序列化时由 chip 统一还原成 “@名字 ”；头像夹在 @ 和名字之间
+    chip.append(
+      document.createTextNode("@"),
+      avatar,
+      document.createTextNode(`${member.name} `),
+    );
+    range.insertNode(chip);
+    range.collapse(false);
+    // chip 后放一个零宽空格并把光标锚在里面：光标贴在不可编辑元素边界上时
+    // 中文输入法无法挂载（第一个字打不出），必须落在真实文本节点里
+    const anchor = document.createTextNode("\u200B");
+    range.insertNode(anchor);
+    range.setStart(anchor, 1);
+    range.collapse(true);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    closeMenu();
+    syncChatSpace();
+  };
+
+  const handleKeydown = (event) => {
+    if (event.isComposing || event.keyCode === 229) return; // 中文输入法组词中
+    if (open && filtered.length) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const step = event.key === "ArrowDown" ? 1 : filtered.length - 1;
+        active = (active + step) % filtered.length;
+        $$(".mention-item", menu).forEach((item, index) =>
+          item.classList.toggle("active", index === active),
+        );
+        return;
+      }
+      if (event.key === "Enter") {
+        event.preventDefault();
+        applyMention(filtered[active]);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeMenu();
+        return;
+      }
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      $("#message-form").requestSubmit();
+    }
+  };
+
+  // 发送时把编辑器还原成纯文本：提及变回 “@名字”，换行保留。
+  // 不能用 innerText：Chromium 会给 contenteditable=false 的行内元素前后塞 \n
+  const serialize = (node) => {
+    let out = "";
+    node.childNodes.forEach((child) => {
+      if (child.nodeType === Node.TEXT_NODE) {
+        out += child.textContent;
+      } else if (child.nodeType === Node.ELEMENT_NODE) {
+        if (child.classList?.contains("mention")) {
+          out += `@${child.dataset.name} `;
+        } else if (child.tagName === "BR") {
+          out += "\n";
+        } else {
+          out += serialize(child);
+          if (child.tagName === "DIV" || child.tagName === "P") out += "\n";
+        }
+      }
+    });
+    return out;
+  };
+  const plainText = () =>
+    serialize(editor)
+      .replace(/\u00a0/g, " ")
+      .replace(/\u200B/g, "") // 输入法锚点用的零宽空格不能发出去
+      .replace(/[ \t]+\n/g, "\n")
+      .trim();
+
+  const clear = () => {
+    editor.innerHTML = "";
+    closeMenu();
+  };
+
+  editor.addEventListener("input", () => {
+    refreshMenu();
+    updateComposerShape();
+    syncChatSpace();
+  });
+  editor.addEventListener("keydown", handleKeydown);
+  editor.addEventListener("paste", (event) => {
+    const image = [...(event.clipboardData?.files || [])].find((item) =>
+      item.type.startsWith("image/"),
+    );
+    if (image) {
+      // Ctrl+V 的是截图/图片文件：上传暂存，不按文本插
+      event.preventDefault();
+      stageImageFile(image);
+      return;
+    }
+    event.preventDefault();
+    const text = event.clipboardData?.getData("text/plain") || "";
+    document.execCommand("insertText", false, text);
+  });
+  editor.addEventListener("blur", () => setTimeout(closeMenu, 150));
+  menu.addEventListener("mousedown", (event) => {
+    event.preventDefault(); // 不让输入框失焦
+    const item = event.target.closest(".mention-item");
+    if (!item) return;
+    const member = filtered.find((entry) => entry.name === item.dataset.name);
+    if (member) applyMention(member);
+  });
+
+  return { plainText, clear, closeMenu };
+}
+
 function renderChat() {
+  saveCurrentDraft(); // 重建/切会话前，把输入内容和暂存图归档回原会话
   const conversation = conversationInfo(activeConversation);
+  const isGroup = conversation.kind === "group";
   lastChatShell = chatShellKey();
   const title = conversationTitle(conversation);
-  const info =
-    conversation.kind === "group"
-      ? { avatar: characterInfo("plana").avatar }
-      : characterInfo(conversation.character);
+  const info = isGroup
+    ? { avatar: characterInfo("plana").avatar }
+    : characterInfo(conversation.character);
   $("#topbar-label").textContent = title;
   $("#topbar-sub").textContent = conversationSubtitle(conversation);
   const root = $("#view-root");
+  // 群聊用富文本输入框才能在输入时显示带头像的蓝色提及；私信保持纯 textarea
+  const inputField = isGroup
+    ? `<div class="composer-input" id="message-input" contenteditable="true" role="textbox" aria-multiline="true" aria-label="消息内容" data-placeholder="在群里说点什么"></div>`
+    : `<textarea id="message-input" rows="1" placeholder="给${escapeHtml(title)}发消息" aria-label="消息内容"></textarea>`;
   root.innerHTML = `<section class="chat-view">
-    <div class="chat-heading"><div class="chat-title-pill"><img src="${info.avatar}" alt=""><strong>${escapeHtml(title)}</strong><span>⌄</span></div>
+    <div class="chat-heading"><div class="chat-title-pill"><img src="${info.avatar}" alt=""><strong>${escapeHtml(title)}</strong></div>
       <div class="chat-heading-actions"><button class="super-toggle ${superModeOn() ? "on" : ""}" id="super-toggle" title="超级模式：数字身体获得完全权限（点击开启 / 关闭）">⚡ 超级模式</button><button class="small-action" title="刷新" aria-label="刷新" id="chat-refresh"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 4v5h-5"/></svg></button></div></div>
-    <div class="messages" id="messages"><div class="date-divider">${conversation.kind === "group" ? `本地群聊 · ${escapeHtml(conversationSubtitle(conversation))}` : conversation.character === "plana" ? "本地会话 · 与 AR 共用同一段记忆" : "本地会话 · 生活在这台电脑里"}</div></div>
-    <div class="composer-wrap"><form class="composer" id="message-form"><button class="composer-add" type="button" id="attach-button" aria-label="添加附件">+</button><textarea id="message-input" rows="1" placeholder="${conversation.kind === "group" ? "在群里说点什么" : `给${escapeHtml(title)}发消息`}" aria-label="消息内容"></textarea><div class="composer-right"><button class="composer-tool" type="button" id="emoji-button" aria-label="表情"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5s1.2 2 3.5 2 3.5-2 3.5-2M9 9.5h.01M15 9.5h.01"/></svg></button><button class="send-button" type="submit" aria-label="发送消息"><svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button></div></form></div>
+    <div class="messages" id="messages"></div>
+    <div class="composer-wrap">${isGroup ? `<div class="mention-menu" id="mention-menu" hidden></div>` : ""}<div class="sticker-picker" id="sticker-picker" hidden></div><div class="pending-images" id="pending-images" hidden></div><form class="composer" id="message-form"><button class="composer-add" type="button" id="attach-button" aria-label="添加附件">+</button>${inputField}<div class="composer-right"><button class="composer-tool" type="button" id="emoji-button" aria-label="表情"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12C22 17.5228 17.5228 22 12 22ZM12 20C16.4183 20 20 16.4183 20 12C20 7.58172 16.4183 4 12 4C7.58172 4 4 7.58172 4 12C4 16.4183 7.58172 20 12 20ZM7 13H9C9 14.6569 10.3431 16 12 16C13.6569 16 15 14.6569 15 13H17C17 15.7614 14.7614 18 12 18C9.23858 18 7 15.7614 7 13ZM8 11C7.17157 11 6.5 10.3284 6.5 9.5C6.5 8.67157 7.17157 8 8 8C8.82843 8 9.5 8.67157 9.5 9.5C9.5 10.3284 8.82843 11 8 11ZM16 11C15.1716 11 14.5 10.3284 14.5 9.5C14.5 8.67157 15.1716 8 16 8C16.8284 8 17.5 8.67157 17.5 9.5C17.5 10.3284 16.8284 11 16 11Z"/></svg></button><button class="send-button" type="submit" aria-label="发送消息"><svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button></div></form></div>
   </section>`;
   lastChatCount = -1; // 重新进入聊天页时强制重画消息列表
   markConversationSeen(activeConversation);
   renderChatMessages();
+  restoreDraft(activeConversation); // 恢复这个会话的草稿文本 + 待发图
+  const groupComposer = isGroup
+    ? setupGroupComposer($("#message-input"), $("#mention-menu"))
+    : null;
   $("#message-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const input = $("#message-input");
-    const value = input.value.trim();
-    if (!value) return;
-    input.value = "";
-    input.style.height = "auto";
+    const value = groupComposer ? groupComposer.plainText() : input.value.trim();
+    const images = takePendingImages();
+    if (!value && !images) return;
+    if (value && groupComposer) groupComposer.clear();
+    else if (value) {
+      input.value = "";
+      input.style.height = "auto";
+    }
+    updateComposerShape();
     syncChatSpace();
+    reportDraft();   // 输入框清空了：去抖窗口可以开始重新计时
     try {
       await sendCommand({
         type: "chat",
-        text: value,
+        text: value || "（图片）",
+        images,
         conversation: activeConversation,
       });
-      toast("消息已送达");
       setTimeout(poll, 400);
     } catch (error) {
       toast("发送失败：PlanaServer 没在运行？");
     }
   });
-  $("#message-input").addEventListener("input", (event) => {
-    event.target.style.height = "auto";
-    event.target.style.height = `${Math.min(event.target.scrollHeight, 100)}px`;
-    syncChatSpace();
-  });
-  $("#message-input").addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey) {
+  $("#message-input").addEventListener("input", scheduleDraftReport);
+  if (!groupComposer) {
+    $("#message-input").addEventListener("input", (event) => {
+      event.target.style.height = "auto";
+      event.target.style.height = `${Math.min(event.target.scrollHeight, 100)}px`;
+      updateComposerShape();
+      syncChatSpace();
+    });
+    $("#message-input").addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.shiftKey) {
+        event.preventDefault();
+        $("#message-form").requestSubmit();
+      }
+    });
+    $("#message-input").addEventListener("paste", (event) => {
+      const image = [...(event.clipboardData?.files || [])].find((item) =>
+        item.type.startsWith("image/"),
+      );
+      if (!image) return;
       event.preventDefault();
-      $("#message-form").requestSubmit();
-    }
-  });
+      stageImageFile(image);
+    });
+  }
   $("#chat-refresh").addEventListener("click", poll);
   $("#super-toggle").addEventListener("click", toggleSuperMode);
-  $("#attach-button").addEventListener("click", () => toast("附件入口已预留"));
-  $("#emoji-button").addEventListener("click", () => toast("表情选择器已预留"));
+  $("#attach-button").addEventListener("click", pickImageFile);
+  $("#emoji-button").addEventListener("click", toggleStickerPicker);
+  $("#sticker-picker").addEventListener("click", (event) => {
+    const option = event.target.closest(".sticker-option");
+    if (!option) return;
+    $("#sticker-picker").hidden = true;
+    sendCommand({
+      type: "chat",
+      text: `[表情:${option.dataset.name}]`,
+      conversation: activeConversation,
+    })
+      .then(() => setTimeout(poll, 400))
+      .catch(() => toast("发送失败：PlanaServer 没在运行？"));
+  });
+  // 图片拖进聊天区 → 上传暂存，点发送才发出
+  $(".chat-view").addEventListener("dragover", (event) => event.preventDefault());
+  $(".chat-view").addEventListener("drop", (event) => {
+    event.preventDefault();
+    const file = [...(event.dataTransfer?.files || [])].find((item) =>
+      item.type.startsWith("image/"),
+    );
+    if (file) stageImageFile(file);
+  });
   $("#message-input").focus();
   syncChatSpace();
+  renderedConversation = activeConversation;
 }
 
 // 输入框长高时，消息区底部留白跟着变，最后一条始终停在输入框上方
@@ -530,7 +1215,7 @@ function renderChatMessages() {
   if (renderKey === lastChatCount) return;
   lastChatCount = renderKey;
   const pinned = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
-  // 只清消息和时间分隔；顶部那条“本地会话”静态分隔不能删
+  // 只清消息和时间分隔
   $$("article.message, .date-divider.chat-time", box).forEach((node) =>
     node.remove(),
   );
@@ -708,6 +1393,61 @@ function serviceRow(key) {
   return `<div class="task-row"><span class="task-icon">${icon}</span><span class="task-copy"><strong>${label}</strong><span>${endpoint}</span></span><span class="pill ${info.online ? "green" : "gray"}">${info.online ? "在线" : "离线"}</span></div>`;
 }
 
+const EMOTION_LABELS = {
+  happiness: "快乐",
+  affection: "亲密",
+  energy: "活力",
+  curiosity: "好奇",
+  loneliness: "孤独",
+  surprise: "惊讶",
+};
+
+// 纯 SVG 雷达图：values 0..1，labels 轴标签（顺序与 values 一致）
+function radarChart(values, labels, size = 180) {
+  const center = size / 2;
+  const radius = center - 38;
+  const count = values.length;
+  const angleOf = (index) => (Math.PI * 2 * index) / count - Math.PI / 2;
+  const point = (index, ratio) => {
+    const angle = angleOf(index);
+    return [
+      center + Math.cos(angle) * radius * ratio,
+      center + Math.sin(angle) * radius * ratio,
+    ];
+  };
+  const fmt = ([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`;
+  const rings = [1, 2 / 3, 1 / 3]
+    .map((ratio) =>
+      `<polygon points="${labels.map((_, i) => fmt(point(i, ratio))).join(" ")}" class="radar-ring"/>`)
+    .join("");
+  const axes = labels
+    .map((_, i) => {
+      const [x, y] = point(i, 1);
+      return `<line x1="${center}" y1="${center}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" class="radar-axis"/>`;
+    })
+    .join("");
+  const clamped = values.map((v) => Math.max(0, Math.min(1, Number(v) || 0)));
+  const polygon = clamped.map((v, i) => fmt(point(i, v))).join(" ");
+  const dots = clamped
+    .map((v, i) => {
+      const [x, y] = point(i, v);
+      return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="2.2" class="radar-dot"/>`;
+    })
+    .join("");
+  const labelRadius = radius + 14;
+  const labelSvg = labels
+    .map((label, index) => {
+      const angle = angleOf(index);
+      const x = center + Math.cos(angle) * labelRadius;
+      const y = center + Math.sin(angle) * labelRadius;
+      const cos = Math.cos(angle);
+      const anchor = cos > 0.35 ? "start" : cos < -0.35 ? "end" : "middle";
+      return `<text x="${x.toFixed(1)}" y="${y.toFixed(1)}" class="radar-label" text-anchor="${anchor}" dominant-baseline="central">${escapeHtml(label)}</text>`;
+    })
+    .join("");
+  return `<svg class="radar" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" role="img" aria-label="情绪雷达图">${rings}${axes}<polygon points="${polygon}" class="radar-data"/>${dots}${labelSvg}</svg>`;
+}
+
 function renderModule(view) {
   // 保留滚动位置：状态刷新时用户正在往下看，不能把人弹回顶部
   const previous = $(".module-view");
@@ -757,15 +1497,36 @@ function renderModule(view) {
         return `<div class="task-row"><img class="avatar" src="${info.avatar}" alt=""><span class="task-copy"><strong>${escapeHtml(info.name)}</strong><span>${escapeHtml(brainState.stage || brainState.wait || "等待新的安排")}</span></span><span class="pill ${klass}">${statusLabel}</span></div>`;
       })
       .join("");
+    const innerBlocks = conversationList()
+      .filter((item) => item.kind === "dm")
+      .map((item) => {
+        const info = characterInfo(item.character);
+        const brainState = (state.brains || {})[item.character] || {};
+        const emotions = brainState.emotions || {};
+        const keys = Object.keys(EMOTION_LABELS);
+        const hasData = keys.some((key) => typeof emotions[key] === "number");
+        const relationship =
+          brainState.relationship_stage != null
+            ? `关系：${brainState.relationship_stage}${brainState.relationship_score != null ? ` · ${brainState.relationship_score}` : ""}`
+            : "关系：—";
+        return `<div class="inner-block">
+          <div class="inner-head"><img class="avatar" src="${info.avatar}" alt=""><strong>${escapeHtml(info.name)}</strong></div>
+          ${hasData ? radarChart(keys.map((key) => emotions[key]), keys.map((key) => EMOTION_LABELS[key])) : '<div class="empty-state">暂无内心数据，等她跑完一轮就有啦。</div>'}
+          <p class="inner-rel">${escapeHtml(relationship)}</p>
+        </div>`;
+      })
+      .join("");
     root.innerHTML = `${moduleHeader(view)}
       <div class="status-hero"><img src="${characterInfo("plana").avatar}" alt="普拉娜">
-        <div><h2>我在这里，老师。</h2><p>${modeLabel} · ${escapeHtml(presence.mood || brain.stage || "等待新的安排")}</p></div>
+        <div><h2>我在这里，老师。</h2><p>${modeLabel} · ${escapeHtml(brain.stage || "等待新的安排")}</p></div>
         <span class="status-chip">${digitalLabel}</span></div>
       <div class="card-grid">
+        <article class="card wide">${cardTitle("内心状态", "情绪雷达 · 每轮刷新")}
+          <div class="inner-grid">${innerBlocks}</div></article>
         <article class="card">${cardTitle("运行状态")}
           <div class="metric-row">
             <div class="metric"><strong>第 ${brain.round || 0} 轮</strong><span>大脑轮次</span></div>
-            <div class="metric"><strong>${escapeHtml(brain.stage || "休眠")}</strong><span>当前阶段</span></div>
+            <div class="metric"><strong title="${escapeHtml(brain.stage || "")}">${escapeHtml(brain.stage || "休眠")}</strong><span>当前阶段</span></div>
             <div class="metric"><strong>${escapeHtml(brain.trigger || "—")}</strong><span>本轮触发</span></div>
           </div>
           ${roleRows}
@@ -1024,6 +1785,7 @@ function render() {
 // ---------------------------------------------------------------- 轮询 ----
 
 async function poll() {
+  reportDraft();   // 草稿状态随轮询保鲜：打字中途停住，去抖窗口也会一直等
   try {
     const next = await api("/api/state");
     const snap = signature(next);
@@ -1352,6 +2114,12 @@ themeChoices.forEach((choice) =>
 document.addEventListener("click", (event) => {
   if (!themeMenu.hidden && !event.target.closest(".theme-control"))
     closeThemeMenu();
+  // 表情面板：点面板和表情按钮以外的地方就收起
+  const picker = $("#sticker-picker");
+  if (picker && !picker.hidden && !event.target.closest("#sticker-picker") &&
+      !event.target.closest("#emoji-button")) {
+    picker.hidden = true;
+  }
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") closeThemeMenu();
@@ -1361,6 +2129,7 @@ systemTheme.addEventListener?.("change", () => {
 });
 applyTheme();
 
+loadStickers();
 poll();
 setInterval(poll, 1500);
 render();

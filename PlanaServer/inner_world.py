@@ -28,8 +28,9 @@
   VisualMemory   视觉情景记忆：按间隔给画面写"此刻看到了什么"（+重要度），
                  重要度 ≥ 阈值的瞬间把原图存进 album/（普拉娜的相册）；
                  近两天的情景直接注入提示词，更早的靠 recall_scenes 工具检索
-  Reflections    自我反思：每轮对话后以第一人称回想"发生了什么/学到什么/
-                 下次怎么做"，准则沉淀成行为策略注入后续提示词，
+  Reflections    自我反思：对话攒够 reflect_every_rounds 轮才做一次，以第一
+                 人称整体回想"发生了什么/学到什么/下次怎么做"，
+                 准则沉淀成行为策略注入后续提示词，
                  反思原文追加到 reflections.md
 
 持久化（全部在 memory_dir 下，与 memory.md 同级，可直接手动改）：
@@ -40,7 +41,10 @@
   reflections.md    反思日志（追加，人类可读）
 
 LLM 调用（generate_response，同步阻塞，ai_main 里一律 asyncio.to_thread）：
-  reflect_round()  每轮有 chat 回复后调用：情绪/关系增量 + 准则 + 解答好奇
+  reflect_round()  攒够 reflect_every_rounds 轮 chat 回复后调用一次：整体
+                   回顾这几轮，情绪/关系增量 + 准则 + 解答好奇
+  queue_round()    每轮有 chat 回复后调用：只把本轮记进缓冲，攒够了才触发
+                   上面那一次反思（中间的轮次不调 LLM）
   observe()        空闲轮间隔到点且有画面时调用：情景记忆 + 好奇扫描（一次调用合并）
 """
 import json
@@ -76,6 +80,7 @@ _DEFAULTS = {
     "ask_seen_min": 2,              # 好奇问题至少被"看见"这么多次才值得问
     "ask_cooldown_sec": 1800,       # 问出一个问题后多久内不再问下一个
     "reflect_max_policies": 8,      # 行为准则最多保留条数
+    "reflect_every_rounds": 10,     # 每攒够几轮对话才做一次 LLM 反思（省 token）
 }
 
 # 情绪维度（顺序即展示顺序）；基线为时间流逝的回归目标
@@ -725,7 +730,8 @@ class VisualMemory:
 
 
 class Reflections:
-    """每轮对话后的第一人称反思：发生了什么 / 学到什么 / 下次怎么做。
+    """每隔 reflect_every_rounds 轮对话一次的第一人称整体反思：
+    发生了什么 / 学到什么 / 下次怎么做。
 
     原文追加到 reflections.md（人类可读）；"下次怎么做"沉淀为行为准则
     （policies，去重后保留最近 reflect_max_policies 条）注入后续提示词——
@@ -807,6 +813,11 @@ class InnerWorld:
         self.relationship = Relationship(
             state.get("relationship"), seed_entries=self._count_memories())
         self.reflections = Reflections(state.get("policies"), base_dir=base)
+        # 攒轮反思：上次反思以来还没消化的对话轮（随 inner_state.json 持久化，
+        # 重启不丢；条数由 reflect_every_rounds 封顶）
+        self.pending_rounds: list[dict] = [
+            r for r in (state.get("pending_rounds") or [])
+            if isinstance(r, dict)]
         # 一次性备注标记跨重启保留（当天内不重复打扰）；TimeSense 共享同一 dict
         self._noted_flags: dict = state.get("noted_flags") or {}
 
@@ -862,6 +873,7 @@ class InnerWorld:
         state = {"emotions": self.emotions.to_dict(),
                  "relationship": self.relationship.to_dict(),
                  "policies": self.reflections.policies,
+                 "pending_rounds": self.pending_rounds,
                  "noted_flags": self._noted_flags}
         with open(os.path.join(base, _INNER_STATE_FILE), "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False, indent=1)
@@ -1077,9 +1089,44 @@ class InnerWorld:
 
     # ---------- 对话轮：反思（情绪/关系增量 + 准则 + 解答好奇）----------
 
-    def reflect_round(self, trigger_desc: str, user_text: str,
-                      reply_text: str, new_memories: list[str]) -> dict:
-        """一轮对话后的自我反思。同步函数（ai_main 里 to_thread 调用）。
+    def _reflect_every(self) -> int:
+        try:
+            return max(1, int(_cfg("reflect_every_rounds") or 1))
+        except (TypeError, ValueError):
+            return 1
+
+    def reflection_due(self) -> bool:
+        """本轮 queue_round 会不会触发一次真正的 LLM 反思。
+
+        brain.py 用它决定要不要在控制台开 REFLECT 段；攒轮期间不产生任何调用。
+        """
+        return len(self.pending_rounds) + 1 >= self._reflect_every()
+
+    def queue_round(self, trigger_desc: str, user_text: str,
+                    reply_text: str, new_memories: list[str]) -> dict | None:
+        """一轮 chat 回复后记录这轮对话；攒够 reflect_every_rounds 轮才把
+        这段积累整体交给 reflect_round 反思一次（省 token 的关键）。
+
+        返回反思结果 dict（攒够了）；还在攒时返回 None，本轮不调 LLM。
+        """
+        if not self.character.reflect:
+            return None
+        every = self._reflect_every()
+        self.pending_rounds.append({
+            "t": datetime.now().strftime("%m-%d %H:%M"),
+            "trigger": str(trigger_desc or "")[:200],
+            "user": str(user_text or "")[:500],
+            "reply": str(reply_text or "")[:500],
+            "memories": [str(m)[:200] for m in (new_memories or [])][:6],
+        })
+        self.pending_rounds = self.pending_rounds[-every:]
+        if len(self.pending_rounds) < every:
+            return None
+        rounds, self.pending_rounds = self.pending_rounds, []
+        return self.reflect_round(rounds)
+
+    def reflect_round(self, rounds: list[dict]) -> dict:
+        """对攒下的若干轮对话做一次自我反思。同步函数（ai_main 里 to_thread 调用）。
 
         返回 {"emotions_applied": [...], "relation_applied": [...],
               "what": str, "learned": str|None, "policy": str|None,
@@ -1088,6 +1135,7 @@ class InnerWorld:
         if not _cfg("enabled"):
             return {"emotions_applied": [], "relation_applied": [],
                     "what": "", "learned": None, "policy": None, "resolved": []}
+        rounds = [r for r in (rounds or []) if isinstance(r, dict)]
         now = time.time()
         memory = self.manager.get_memory_prompt() if self.manager else ""
         memory = memory[:4000]
@@ -1100,7 +1148,27 @@ class InnerWorld:
             identity = (f"你是{self.display_name}的内心。{self.display_name}"
                         "生活在老师的电脑里，负责业务支持，元气、话多、"
                         "情绪全写在脸上（用户被称为'老师'）。")
-        sys_prompt = identity + "刚结束一次与老师的互动，现在你独自回想刚才发生的一切。"
+        sys_prompt = identity + "刚结束一段与老师的互动，现在你独自回想这段时间发生的一切。"
+        if len(rounds) > 1:
+            lines = []
+            for i, r in enumerate(rounds, 1):
+                line = (f"{i}. [{r.get('t', '')}] {r.get('trigger', '')}；"
+                        f"老师：{r.get('user') or '（无）'}；"
+                        f"你：{r.get('reply') or '（无）'}")
+                if r.get("memories"):
+                    line += f"；新记忆：{'；'.join(r['memories'])}"
+                lines.append(line)
+            interactions = (f"自上次反思以来一共积累了 {len(rounds)} 轮互动，"
+                            f"请整体回顾：\n" + "\n".join(lines))
+        else:
+            r = rounds[0] if rounds else {}
+            interactions = (
+                f"刚发生的互动：\n"
+                f"- 怎么开始的：{r.get('trigger', '')}\n"
+                f"- 老师说了/发生了：{r.get('user') or '（无）'}\n"
+                f"- 你回了：{r.get('reply') or '（无）'}\n"
+                f"- 新写进长期记忆的："
+                f"{('；'.join(r.get('memories') or [])) or '（无）'}")
         user_prompt = (
             f"现在是 {datetime.now().strftime('%Y-%m-%d %H:%M')}。\n"
             f"[你此刻的内心状态]\n{self.emotions.describe()}\n\n"
@@ -1108,19 +1176,16 @@ class InnerWorld:
             f"[你给自己定过的行为准则]\n{self.reflections.describe() or '（暂无）'}\n\n"
             f"[你心里没解开的问号]\n{self.curiosity.describe() or '（暂无）'}\n\n"
             f"[你的长期记忆]\n{memory or '（空）'}\n\n"
-            f"刚发生的互动：\n"
-            f"- 怎么开始的：{trigger_desc}\n"
-            f"- 老师说了/发生了：{user_text or '（无）'}\n"
-            f"- 你回了：{reply_text or '（无）'}\n"
-            f"- 这轮新写进长期记忆的：{('；'.join(new_memories)) if new_memories else '（无）'}\n\n"
-            f"以{self.display_name}的第一人称反思这次互动：\n"
-            "1. 老师的情绪和状态怎么样？这次互动让你自己的内心状态发生了什么变化？"
+            f"{interactions}\n\n"
+            f"以{self.display_name}的第一人称反思这段互动：\n"
+            "1. 老师的情绪和状态怎么样？这段互动让你自己的内心状态发生了什么变化？"
             "（如：被夸→快乐/亲密上升；被冷落/忙碌→孤独微升；聊到累的话题→活力微降）\n"
-            "2. 你从这次互动里意识到或学到了什么？\n"
+            "2. 你从这些互动里意识到或学到了什么？\n"
             "3. 有没有值得沉淀的'下次我该怎么做'？（真正的教训才写，没有就 null；"
             "不要把'该记住的事实'写进来，那由记忆系统负责）\n"
-            "4. 老师这次说的话有没有解答你之前的问号？有的话给出对应 id 和答案。\n\n"
-            "变化量的量级：情绪增量 -0.3~0.3（小事件 ±0.05~0.15）；关系增量很小，"
+            "4. 老师这些话有没有解答你之前的问号？有的话给出对应 id 和答案。\n\n"
+            "变化量的量级：情绪增量 -0.3~0.3（单件小事件 ±0.05~0.15，"
+            "一次反思覆盖多轮时给的是这几轮累计的净变化）；关系增量很小，"
             "-0.02~0.02（一次普通聊天 trust/familiarity 各 ±0.002~0.008 量级，"
             "被夸/帮忙/感谢可以略高）。关系增量只在你真的从对话里感受到相应信号时给，"
             "普通闲聊不涨 respect。\n\n"
