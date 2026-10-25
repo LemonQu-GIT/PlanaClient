@@ -2,10 +2,6 @@ import SwiftUI
 import UIKit
 import Combine
 
-/// iPhone 16 屏幕显示区圆角半径（pt），底部展开面板与其保持一致，
-/// 视觉上与设备屏幕圆角同心贴合
-private let screenCornerRadius: CGFloat = 55
-
 struct ContentView: View {
     @StateObject private var appState = SensorAppState()
     @Environment(\.scenePhase) private var scenePhase
@@ -108,9 +104,18 @@ struct ContentView: View {
         return min(bounds.width, bounds.height)
     }
 
-    /// 展开面板宽度上限 = 竖屏屏宽 - 两侧各 12pt 边距；竖屏时正好满宽
+    /// 展开面板宽度上限：iPhone = 竖屏屏宽 - 两侧各 12pt，正好满宽；
+    /// iPad 屏宽太大，整栏拉满会显得空旷，封顶 520pt 悬浮（竖屏居中）
     private var panelMaxWidth: CGFloat {
-        max(portraitScreenWidth - 24, 0)
+        let fullWidth = max(portraitScreenWidth - 24, 0)
+        return UIDevice.current.userInterfaceIdiom == .pad
+            ? min(fullWidth, 520) : fullWidth
+    }
+
+    /// 展开面板圆角：iPhone 16 屏幕显示区圆角 55pt，满宽面板与其同心贴合；
+    /// iPad 面板不贴满屏宽，用更收敛的圆角
+    private var panelCornerRadius: CGFloat {
+        UIDevice.current.userInterfaceIdiom == .pad ? 36 : 55
     }
 
     /// 控制栏横向边距：竖屏 12pt；横屏加大到 20pt——贴充电口侧后端部恰好
@@ -235,7 +240,7 @@ struct ContentView: View {
         // 面板宽度：横屏时与竖屏一致（竖屏屏宽 - 两侧 12pt 边距），不再拉满横屏
         .frame(maxWidth: panelMaxWidth, alignment: .leading)
         .background(.ultraThinMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: screenCornerRadius, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: panelCornerRadius, style: .continuous))
         // 悬浮面板：四周与屏幕物理边缘留 padding（横向边距见 panelHorizontalPadding）。
         // 顺序关键：固定尺寸视图直接加 ignoresSafeArea 并不会下移（仍停在
         // 安全区上方约 34pt，导致面板偏上）；必须先用
