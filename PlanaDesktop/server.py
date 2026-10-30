@@ -535,7 +535,7 @@ class DesktopHandler(SimpleHTTPRequestHandler):
     def _empty_state() -> dict:
         return {"presence": {}, "brain": {}, "brains": {}, "digital": {},
                 "workspace": {}, "inbox": {"characters": {}}, "services": {},
-                "approvals": [], "chat": [],
+                "approvals": [], "chat": [], "typing": {},
                 "settings": {"super_mode": False},
                 "tasks": [], "tokens": {"characters": {}, "ollama": {},
                                         "harness": {}},

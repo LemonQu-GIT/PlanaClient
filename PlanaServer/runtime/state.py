@@ -28,6 +28,7 @@ STATE_DIR = Path(__file__).resolve().parent.parent / "state"
 CHAT_MAX = 240           # 桌面聊天窗口保留的消息条数（3 个会话共用这个上限）
 FLUSH_MIN_INTERVAL = 0.4  # 两次落盘的最小间隔（秒），避免高频更新打盘
 DRAFT_FRESH_SEC = 8.0     # 草稿上报的新鲜期：超过视为老师没在打字（桌面端挂了）
+TYPING_TTL = 120.0        # "正在输入"标记的默认寿命（秒）：大脑中途崩了也会自己消失
 
 
 def conversation_of(character: str | None, conversation: str | None = None) -> tuple[str, str]:
@@ -97,6 +98,7 @@ class StateHub:
             "services": {},
             "approvals": [],
             "chat": [],
+            "typing": {},      # 每角色每会话的"正在输入"截止时间戳
         }
         self.task_provider = None   # () -> list[dict]，由 DigitalRuntime 注入
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -219,11 +221,78 @@ class StateHub:
         except OSError:
             pass
 
+    # ---- "正在输入" ----
+    #
+    # 大脑决定要说话（decision 里有 chat）到消息真正上屏之间有几秒的生成时间，
+    # 桌面端在这段时间里画三个跳动的小球（代替以前的"某某正在想……"）。
+    # 存的是**截止时间戳**而不是布尔值：大脑正常说完会 clear_typing，中途报错
+    # 也不会让小球一直转下去（桌面端也会按时间戳自己收掉）。
+
+    def set_typing(self, character: str | None = None,
+                   conversation: str | None = None,
+                   ttl: float | None = None) -> None:
+        char_id, conv = conversation_of(character, conversation)
+        try:
+            seconds = float(ttl) if ttl is not None else TYPING_TTL
+        except (TypeError, ValueError):
+            seconds = TYPING_TTL
+        until = time.time() + max(0.05, seconds)
+        with self._lock:
+            typing = self.data.setdefault("typing", {})
+            typing.setdefault(char_id, {})[conv] = until
+            self._dirty = True
+
+    def clear_typing(self, character: str | None = None,
+                     conversation: str | None = None) -> None:
+        """清标记：不给 character = 全清；不给 conversation = 该角色所有会话。"""
+        with self._lock:
+            typing = self.data.setdefault("typing", {})
+            changed = False
+            if character is None:
+                changed = bool(typing)
+                typing.clear()
+            else:
+                char_id = characters.normalize_id(character)
+                entry = typing.get(char_id)
+                if entry:
+                    if conversation is None:
+                        typing.pop(char_id, None)
+                        changed = True
+                    else:
+                        _, conv = conversation_of(char_id, conversation)
+                        if entry.pop(conv, None) is not None:
+                            changed = True
+                        if not entry:
+                            typing.pop(char_id, None)
+            if changed:
+                self._dirty = True
+
+    def _prune_typing(self) -> None:
+        """丢掉过期的"正在输入"（调用方持锁）。"""
+        typing = self.data.get("typing")
+        if not typing:
+            return
+        now = time.time()
+        for char_id in list(typing):
+            entry = typing.get(char_id) or {}
+            for conv in list(entry):
+                try:
+                    alive = float(entry.get(conv) or 0) > now
+                except (TypeError, ValueError):
+                    alive = False
+                if not alive:
+                    entry.pop(conv, None)
+            if entry:
+                typing[char_id] = entry
+            else:
+                typing.pop(char_id, None)
+
     # ---- 读取侧 ----
 
     def snapshot(self) -> dict:
         """完整快照：各 section + 任务列表 + token 账本 + 时间戳。"""
         with self._lock:
+            self._prune_typing()
             data = copy.deepcopy(self.data)
             provider = self.task_provider
         data["tasks"] = []
@@ -247,6 +316,7 @@ class StateHub:
                 return
             self._last_flush = now
             self._dirty = False
+            self._prune_typing()
             payload = copy.deepcopy(self.data)
             payload["tasks"] = []
             provider = self.task_provider

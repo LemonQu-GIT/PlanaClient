@@ -31,6 +31,9 @@ let lastJournalId = "";
 let lastSignature = "";
 let lastChatCount = -1;
 let lastChatShell = "";
+// 当前会话里已经上过屏的消息（新消息才播"从下面弹入"的动画）
+let chatSeenKeys = new Set();
+let typingTimer = null;
 let activeView = "presence";
 // 便于调试/截图：?view=chat / presence / tasks …（默认仍是状态总览）
 const _requestedView = new URLSearchParams(location.search).get("view");
@@ -203,6 +206,22 @@ function markConversationSeen(conversationId) {
   } catch (error) {
     /* localStorage 不可用时忽略未读 */
   }
+  // 正在看的会话顺手把侧栏红点收掉：轮询不一定再重画侧栏，
+  // 否则人就在这个会话里，未读数却一直挂着。
+  const item = $(
+    `.conversation[data-conversation="${conversationId}"]`,
+  );
+  const badge = item ? $(".conversation-count", item) : null;
+  if (badge) {
+    badge.remove();
+    const latest = lastMessageOf(conversationId);
+    if (latest) {
+      const time = document.createElement("span");
+      time.className = "conversation-time";
+      time.textContent = clock(latest.ts);
+      item.append(time);
+    }
+  }
 }
 
 function setActiveConversation(conversationId) {
@@ -298,7 +317,9 @@ function signature(current) {
     chat: (current.chat || []).map((item) => [
       item.conversation || "plana_dm",
       item.ts,
+      item.text,
     ]),
+    typing: current.typing || {},
     characters: Object.keys(current.characters || {}),
     superMode: !!current.settings?.super_mode,
   });
@@ -474,18 +495,26 @@ function updateChatHeader() {
   if (button) button.classList.toggle("on", superModeOn());
 }
 
-function thinkingNames(conversationId) {
+function typingCharacters(conversationId) {
   const conversation = conversationInfo(conversationId);
-  const brains = state.brains || {};
+  const typing = state.typing || {};
+  const now = Date.now() / 1000;
   const ids =
     conversation.kind === "group"
       ? conversationList()
           .filter((item) => item.kind === "dm")
           .map((item) => item.character)
       : [conversation.character];
-  return ids
-    .filter((id) => brains[id]?.status === "running")
-    .map((id) => characterInfo(id).name);
+  // state.typing = {角色: {会话: 截止时间戳}}：过期就自己收掉（大脑崩了也不留下）
+  return ids.filter(
+    (id) => Number((typing[id] || {})[conversationId] || 0) > now,
+  );
+}
+
+// 一条消息的身份：时间戳 + 角色 + 全文。用来判断"这条是刚来的"（要弹入动画），
+// 也用来判断消息列表有没有变（只比条数会在 240 条上限之后漏掉新消息）。
+function messageKey(message) {
+  return `${message.ts || 0}|${message.role || ""}|${message.text || ""}`;
 }
 
 function chatShellKey() {
@@ -1106,6 +1135,8 @@ function renderChat() {
     <div class="composer-wrap">${isGroup ? `<div class="mention-menu" id="mention-menu" hidden></div>` : ""}<div class="sticker-picker" id="sticker-picker" hidden></div><div class="pending-images" id="pending-images" hidden></div><form class="composer" id="message-form"><button class="composer-add" type="button" id="attach-button" aria-label="添加附件">+</button>${inputField}<div class="composer-right"><button class="composer-tool" type="button" id="emoji-button" aria-label="表情"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22C6.47715 22 2 17.5228 2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12C22 17.5228 17.5228 22 12 22ZM12 20C16.4183 20 20 16.4183 20 12C20 7.58172 16.4183 4 12 4C7.58172 4 4 7.58172 4 12C4 16.4183 7.58172 20 12 20ZM7 13H9C9 14.6569 10.3431 16 12 16C13.6569 16 15 14.6569 15 13H17C17 15.7614 14.7614 18 12 18C9.23858 18 7 15.7614 7 13ZM8 11C7.17157 11 6.5 10.3284 6.5 9.5C6.5 8.67157 7.17157 8 8 8C8.82843 8 9.5 8.67157 9.5 9.5C9.5 10.3284 8.82843 11 8 11ZM16 11C15.1716 11 14.5 10.3284 14.5 9.5C14.5 8.67157 15.1716 8 16 8C16.8284 8 17.5 8.67157 17.5 9.5C17.5 10.3284 16.8284 11 16 11Z"/></svg></button><button class="send-button" type="submit" aria-label="发送消息"><svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button></div></form></div>
   </section>`;
   lastChatCount = -1; // 重新进入聊天页时强制重画消息列表
+  // 进会话时已有的消息不再播动画（只有之后新来的才从下面弹入）
+  chatSeenKeys = new Set(chatForConversation(activeConversation).map(messageKey));
   markConversationSeen(activeConversation);
   renderChatMessages();
   restoreDraft(activeConversation); // 恢复这个会话的草稿文本 + 待发图
@@ -1209,9 +1240,11 @@ function renderChatMessages() {
   const box = $("#messages");
   if (!box) return;
   const chat = chatForConversation(activeConversation);
-  const thinking = thinkingNames(activeConversation);
-  // 消息条数/正在思考的人/会话三者都没变才跳过（否则"正在想……"不出现）
-  const renderKey = `${activeConversation}|${chat.length}|${thinking.join(",")}`;
+  const typing = typingCharacters(activeConversation);
+  const tail = chat.length ? messageKey(chat[chat.length - 1]) : "";
+  // 会话/条数/最后一条/谁在打字 任一变就重画。只比条数不行：聊天记录到了
+  // 240 条上限后，新消息进来会挤掉最旧的一条，条数不变 → 新消息不显示。
+  const renderKey = `${activeConversation}|${chat.length}|${tail}|${typing.join(",")}`;
   if (renderKey === lastChatCount) return;
   lastChatCount = renderKey;
   const pinned = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
@@ -1223,6 +1256,17 @@ function renderChatMessages() {
   // 与上一条相隔超过 4 分钟时，先插一条居中的时间分隔
   const speakerOf = (message) =>
     message.role === "user" ? "teacher" : message.character || "plana";
+  // 这一轮新出现的消息：从下方弹入，并按顺序错开（[SEP] 连发的两条不会同时蹦出）。
+  // chatSeenKeys 为空 = 首次填充（App 刚打开/刚进一个空会话）：历史不播动画；
+  // 一次来一大批（挂机很久才回来）也只给最后几条播，免得整屏都在排队。
+  const fresh = new Set();
+  if (chatSeenKeys.size) {
+    chat
+      .filter((message) => !chatSeenKeys.has(messageKey(message)))
+      .slice(-8)
+      .forEach((message) => fresh.add(messageKey(message)));
+  }
+  let freshCount = 0;
   chat.forEach((message, index) => {
     const prev = chat[index - 1];
     if (prev?.ts && message.ts && message.ts - prev.ts > 240) {
@@ -1231,29 +1275,71 @@ function renderChatMessages() {
       divider.textContent = chatTimeLabel(message.ts);
       box.append(divider);
     }
+    const isFresh = fresh.has(messageKey(message));
+    let article;
     if (message.role === "user") {
-      box.append(bubble(message));
-      return;
-    }
-    const sameAsPrev = prev && speakerOf(prev) === speakerOf(message);
-    const next = chat[index + 1];
-    const sameAsNext = next && speakerOf(next) === speakerOf(message);
-    box.append(
-      bubble(message, {
+      article = bubble(message);
+    } else {
+      const sameAsPrev = prev && speakerOf(prev) === speakerOf(message);
+      const next = chat[index + 1];
+      const sameAsNext = next && speakerOf(next) === speakerOf(message);
+      article = bubble(message, {
         showName: !sameAsPrev,
         showAvatar: !sameAsNext,
         characterId: message.character || "plana",
-      }),
-    );
+      });
+    }
+    if (isFresh) {
+      article.classList.add("message-in");
+      if (freshCount) {
+        article.style.animationDelay = `${Math.min(freshCount, 4) * 0.45}s`;
+      }
+      freshCount += 1;
+    }
+    box.append(article);
   });
-  if (thinking.length) {
-    const typing = document.createElement("div");
-    typing.className = "typing-line";
-    typing.innerHTML = `<i></i><i></i><i></i><span>${escapeHtml(thinking.join("、"))}正在想……</span>`;
-    box.append(typing);
-  }
+  chatSeenKeys = new Set(chat.map(messageKey));
+  // 正在输入：对面弹出一个只有三个跳动小球的气泡（不再是"某某正在想……"）
+  typing.forEach((characterId) => box.append(typingBubble(characterId)));
+  scheduleTypingExpiry();
   if (pinned) box.scrollTop = box.scrollHeight;
   markConversationSeen(activeConversation);
+}
+
+// "正在输入"气泡：左边头像 + 三个依次变大缩小的球
+function typingBubble(characterId) {
+  const info = characterInfo(characterId);
+  const article = document.createElement("article");
+  article.className = "message assistant typing";
+  article.dataset.character = info.id;
+  const avatar = document.createElement("img");
+  avatar.className = "message-avatar";
+  avatar.src = info.avatar;
+  avatar.alt = info.name;
+  article.append(avatar);
+  const bubbleBox = document.createElement("div");
+  bubbleBox.className = "bubble typing-bubble";
+  bubbleBox.setAttribute("aria-label", `${info.name}正在输入`);
+  bubbleBox.innerHTML = "<i></i><i></i><i></i>";
+  article.append(bubbleBox);
+  return article;
+}
+
+// 小球按 state.typing 的截止时间自己收掉：过期不会改变状态签名，
+// 不主动重画的话轮询不会动它，小球会一直转下去。
+function scheduleTypingExpiry() {
+  clearTimeout(typingTimer);
+  const typing = state.typing || {};
+  const now = Date.now() / 1000;
+  const until = Object.values(typing)
+    .map((entry) => Number((entry || {})[activeConversation] || 0))
+    .filter((value) => value > now);
+  if (!until.length) return;
+  const wait = Math.max(0.1, Math.min(...until) - now);
+  typingTimer = setTimeout(() => {
+    lastChatCount = -1; // 强制重画
+    renderChatMessages();
+  }, wait * 1000 + 80);
 }
 
 // ---------------------------------------------------------------- 模块 ----

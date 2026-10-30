@@ -730,16 +730,55 @@ class AgentRuntime:
         if conv == "group" and not cr.character.perceives_group:
             conv = cr.conversation
         parts = split_utterances(text)
+        # 要开口了：把这个角色所有会话的"正在输入"都收掉（她一次只说一件事）
+        self.clear_typing(character=cr.id, all_conversations=True)
         if not parts:
             return False
         delivered = False
-        for part in parts:
-            delivered = await self.router.speak(
-                part, character=cr.id, conversation=conv, source=source,
-                urgency=urgency, destination=destination) or delivered
+        try:
+            for index, part in enumerate(parts):
+                if index:
+                    # 连发的几条之间停一下：一下子蹦出两条气泡太假
+                    await asyncio.sleep(self._sep_delay(part))
+                delivered = await self.router.speak(
+                    part, character=cr.id, conversation=conv, source=source,
+                    urgency=urgency, destination=destination) or delivered
+        finally:
+            self.clear_typing(character=cr.id, all_conversations=True)
         if conv == "group":
             await self.broadcast_group_utterance(cr, "\n".join(parts))
         return delivered
+
+    def _sep_delay(self, previous: str = "") -> float:
+        """[SEP] 分条之间的停顿：配置里的基准值 + 按上一条长度加一点点。"""
+        try:
+            base = float((self.config.get("llm") or {}).get(
+                "sep_delay_sec", 0.6) or 0.0)
+        except (TypeError, ValueError):
+            base = 0.6
+        base = max(0.0, min(base, 5.0))
+        extra = min(0.9, len(str(previous or "")) * 0.012)
+        return min(2.5, base + extra)
+
+    # ------------------------------------------------------- 正在输入（typing）----
+
+    def set_typing(self, conversation: str | None = None, *,
+                   character=None, ttl: float | None = None) -> None:
+        """大脑决定要说话后打个"正在输入"标记（桌面端画三个跳动的球）。"""
+        cr = self._cr(character)
+        if ttl is None:
+            try:
+                ttl = float((self.config.get("llm") or {}).get(
+                    "typing_timeout_sec", 120.0) or 120.0)
+            except (TypeError, ValueError):
+                ttl = 120.0
+        self.state.set_typing(cr.id, conversation or cr.conversation, ttl=ttl)
+
+    def clear_typing(self, conversation: str | None = None, *,
+                     character=None, all_conversations: bool = False) -> None:
+        cr = self._cr(character)
+        self.state.clear_typing(
+            cr.id, None if all_conversations else conversation)
 
     def proactive_ready(self) -> bool:
         """主动说话共享冷却：任一人主动开口都会重置两人的计时。"""

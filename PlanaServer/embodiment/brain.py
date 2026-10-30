@@ -188,6 +188,8 @@ class Brain:
             try:
                 now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 now_time = time.time()
+                # 上一轮如果异常退出，可能留下"正在输入"的标记：新一轮先收干净
+                rt.clear_typing(character=self.char.id, all_conversations=True)
 
                 # ---- 眼睛（只有挂在 AR 里的角色才有画面） ----
                 frame = None
@@ -639,6 +641,10 @@ class Brain:
 
                             label = "MAIL 写邮件正文" if action == "mail" \
                                 else "CHAT 生成回复"
+                            if action == "chat":
+                                # 决定要说话了：先让桌面端画"正在输入"的小球，
+                                # 等消息真的上屏时由 rt.speak 清掉
+                                rt.set_typing(conversation, character=self.char.id)
                             async with console.thinking(label, stream=True) as sink:
                                 chat_reply = await asyncio.to_thread(
                                     ai_utils.run_llm_with_tools, cr.chat_messages,
@@ -648,6 +654,7 @@ class Brain:
                                 cr.chat_messages, sys_prompt=cr.chat_sys_prompt)
 
                             if not chat_reply:
+                                rt.clear_typing(conversation, character=self.char.id)
                                 continue
                             reply_text = str(chat_reply)
                             task["reply_text"] = reply_text
@@ -740,6 +747,8 @@ class Brain:
                             if action == "chat":
                                 reply_text = task.get("reply_text", "")
                                 if not reply_text:
+                                    rt.clear_typing(conversation,
+                                                    character=self.char.id)
                                     continue
                                 last_activity_time = now_time
                                 console.stage("→", "ACTION",

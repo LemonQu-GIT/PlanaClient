@@ -60,7 +60,7 @@ LLM 不再每轮凭空扮演状态，而是维护一套**持续存在、跨轮�
 
 ### 桌面端与邮箱
 
-- **PlanaDesktop**（`PlanaDesktop/`，独立进程）：pywebview（WebView2）无边框桌面窗。Telegram 式三会话聊天（角色名在首/头像在尾、>4 分钟时间分隔）、活动日志（journal）、连接概况（探测 relay/手部/ASR/YOLO/ARDY/TTS 六端）、数字任务队列（批准/驳回/取消）、长期记忆查看。与 PlanaServer **零耦合**：直接读 `state/*.json` 快照，命令走 `state/inbox/` JSON 文件（聊天/审批/取消/超级模式），两边不需要同时启动。
+- **PlanaDesktop**（`PlanaDesktop/`，独立进程）：pywebview（WebView2）无边框桌面窗。Telegram 式三会话聊天（角色名在首/头像在尾、>4 分钟时间分隔；新消息从下方弹入，`[SEP]` 连发的几条错开出现）、对方要说话时显示三个跳动小球的"正在输入"气泡、活动日志（journal）、连接概况（探测 relay/手部/ASR/YOLO/ARDY/TTS 六端）、数字任务队列（批准/驳回/取消）、长期记忆查看。与 PlanaServer **零耦合**：直接读 `state/*.json` 快照，命令走 `state/inbox/` JSON 文件（聊天/审批/取消/超级模式），两边不需要同时启动。
 - **邮箱**（`digital/channels/email.py`，每角色一个）：IMAP 轮询收信 + SMTP 线程化回信（带 In-Reply-To 天然成线程）；只收白名单地址，任务类邮件还要求主题/正文带 `#plana-<口令>`；首启以最大 UID 为基线不吃旧邮件；主动发信有每小时上限。老师可以发邮件给她们派活、收汇报。
 
 ### AR 渲染
@@ -369,6 +369,8 @@ Windows 防火墙需放行 Python 的专用网络入站。
 | `llm.talk_frequency` | `normal` | 主动说话频率：`low`=20 s / `normal`=10 s / `high`=5 s 基础间隔 |
 | `llm.proactive_cooldown_sec` | `45` | 主动说话共享冷却（任一人开口重置全员计时） |
 | `llm.trigger_quiet_sec` | `2.0` | 触发去抖：最后一次触发后安静这么久才交给 AI |
+| `llm.sep_delay_sec` | `0.6` | `[SEP]` 连发消息之间的基础停顿（再按上一条长度加最多 0.9 s，总上限 2.5 s） |
+| `llm.typing_timeout_sec` | `120` | 桌面端"正在输入"小球的兜底寿命（说完即清，大脑异常时到点自动消失） |
 | `llm.memory_dir` | `./memory` | 长期记忆根目录（每角色一个子目录） |
 | `llm.max_recent` | `15` | 大脑/对话模型保留的最近消息条数（超出滚动截断） |
 | `llm.tools` | `get_current_time: true` | LLM 工具开关（定义见 `configs/tools.json`；`run_command` 默认关闭；`recall_scenes` 检索视觉情景记忆） |
