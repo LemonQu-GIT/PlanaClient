@@ -1011,12 +1011,14 @@ func _update_hud() -> void:
 	elif not sensor_client.connected:
 		state = "Disconnected"
 	# 手机端下发了回传码率目标时，附带当前 JPEG 质量与实测码率（码率闭环是否工作）；
-	# 出栈积压（KB）持续增长说明 WiFi 下行跟不上码率，回传在丢帧
+	# 出栈积压（KB）持续增长说明 WiFi 下行跟不上码率，回传在丢帧；
+	# C/E 分别是抓帧 GPU 读回与 JPEG 编码的单帧耗时（ms），二者相加决定回传帧率上限
 	var extra := ""
 	if frame_publisher.target_frame_bytes > 0:
 		extra = "  |  Q %.2f  %.1f Mbps" % [frame_publisher.jpeg_quality, frame_publisher.measured_mbps]
 	if sensor_client.connected:
 		extra += "  |  Buf %dKB" % (frame_publisher.socket.get_current_outbound_buffered_amount() / 1024)
+		extra += "  |  C %.1fms  E %.1fms" % [frame_publisher.last_capture_cost_ms, frame_publisher.last_encode_ms]
 	status_label.text = "%s  |  %d FPS  |  Hands %d  |  FOV %.0f°%s" % [state, roundi(fps), hand_client.hand_count, virtual_camera.fov, extra]
 	status_label.add_theme_color_override("font_color", Color("#8ef0c7") if sensor_client.connected else Color("#ff7a7a"))
 

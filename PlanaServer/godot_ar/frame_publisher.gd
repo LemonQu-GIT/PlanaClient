@@ -49,6 +49,18 @@ var _bytes_in_window := 0
 var _frames_in_window := 0
 var _last_jpeg_bytes := 0
 
+# 最近一帧的分段耗时（HUD 显示，用于真机定位瓶颈）：
+# capture = GPU 读回 get_image（主线程），encode = 裁剪/缩放/JPEG 编码（工作线程）
+var last_capture_cost_ms := 0.0
+var last_encode_ms := 0.0
+
+# 快速编码器（jpeg_ext 的 libjpeg-turbo，SIMD）：比内置 save_jpg_to_buffer 快
+# 4-5 倍（2K 单帧 ~4ms），且产物字节数与内置一致，码率闭环模型无需重标定。
+# ClassDB 动态探测而非直接引用类名，扩展缺失（如 bin 下 dll 未构建）时整体
+# 回退内置编码器，不产生编译期依赖。
+var _fast_encoder: Object = null
+var _fast_fail_warned := false
+
 # JPEG 编码单飞任务：主线程只做 GPU 读回（get_image 必须主线程）和发送
 #（WebSocketPeer 非线程安全），裁剪/缩放/编码在 WorkerThreadPool 线程跑，
 # 与下一帧渲染重叠。上一张没编完就不抓新帧，天然自节流。
@@ -60,6 +72,8 @@ var _encode_result := PackedByteArray()
 func setup(owner_node: Node, source_viewport: Viewport) -> void:
 	_owner = owner_node
 	_source_viewport = source_viewport
+	if ClassDB.class_exists("FastJpeg"):
+		_fast_encoder = ClassDB.instantiate("FastJpeg")
 
 
 func connect_socket() -> void:
@@ -149,7 +163,9 @@ func capture_and_send() -> void:
 	if socket.get_current_outbound_buffered_amount() > maxi(_last_jpeg_bytes * 2, BACKLOG_SKIP_BYTES_MIN):
 		return
 	_last_capture_ms = now
+	var t0 := Time.get_ticks_usec()
 	var img := _source_viewport.get_texture().get_image()
+	last_capture_cost_ms = (Time.get_ticks_usec() - t0) / 1000.0
 	if img == null or img.is_empty():
 		return
 	_encode_task_id = WorkerThreadPool.add_task(_encode_frame.bind(img))
@@ -157,11 +173,26 @@ func capture_and_send() -> void:
 
 # 编码线程体：只用参数和成员标量，不碰 _owner/场景树。
 func _encode_frame(img: Image) -> void:
+	var t0 := Time.get_ticks_usec()
 	var clamped := _clamp_image(img)
-	var jpeg := clamped.save_jpg_to_buffer(jpeg_quality)
+	var jpeg := _encode_image(clamped)
+	last_encode_ms = (Time.get_ticks_usec() - t0) / 1000.0
 	_encode_mutex.lock()
 	_encode_result = jpeg
 	_encode_mutex.unlock()
+
+
+# 单帧编码：优先 libjpeg-turbo 扩展（SIMD，快 4-5 倍），产出为空（编码失败或
+# 扩展未加载）时回退 Godot 内置 save_jpg_to_buffer。
+func _encode_image(img: Image) -> PackedByteArray:
+	if _fast_encoder != null:
+		var jpeg: PackedByteArray = _fast_encoder.call("encode_buffer", img, jpeg_quality)
+		if jpeg.size() > 0:
+			return jpeg
+		if not _fast_fail_warned:
+			push_warning("frame_publisher: FastJpeg 编码失败(%s)，回退内置编码器" % _fast_encoder.call("get_last_error"))
+			_fast_fail_warned = true
+	return img.save_jpg_to_buffer(jpeg_quality)
 
 
 # 主线程收取编码成果并发送（WebSocketPeer 只能在主线程操作）。

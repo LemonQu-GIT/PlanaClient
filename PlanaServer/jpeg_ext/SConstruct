@@ -1,0 +1,31 @@
+#!/usr/bin/env python
+"""PlanaJpeg GDExtension 构建脚本（libjpeg-turbo SIMD 编码器）。
+
+用法（在 jpeg_ext 目录下）：
+  C:/Users/lemon/.conda/envs/pro/python.exe -m SCons platform=windows target=editor arch=x86_64 use_mingw=yes -j24
+
+产物输出到 ../godot_ar/bin/，由 godot_ar/bin/plana_jpeg.gdextension 加载。
+godot-cpp 与 extension_api.json 直接复用 cloth_ext 的（同一套工具链与引擎
+版本），避免再放一份几百 MB 的源码树；与 cloth_ext 顺序构建没有冲突。
+"""
+import os
+
+if "custom_api_file" not in ARGUMENTS:
+    api = File("../cloth_ext/extension_api.json").abspath
+    if os.path.exists(api):
+        ARGUMENTS["custom_api_file"] = api
+
+env = SConscript("../cloth_ext/godot-cpp/SConstruct")
+
+env.Append(CPPPATH=["src/", "thirdparty/libjpeg-turbo/include"])
+env.Append(LIBPATH=["thirdparty/libjpeg-turbo/lib"])
+# 静态链接：产物 dll 自包含，不依赖 turbojpeg.dll 的运行时搜索路径
+env.Append(LIBS=["turbojpeg"])
+
+sources = Glob("src/*.cpp")
+
+library = env.SharedLibrary(
+    "../godot_ar/bin/libplana_jpeg{}{}".format(env["suffix"], env["SHLIBSUFFIX"]),
+    sources,
+)
+Default(library)
