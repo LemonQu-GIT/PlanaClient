@@ -44,6 +44,23 @@ class OutputRouter:
     def email_for(self, character):
         return self.emails.get(getattr(character, "id", character))
 
+    # ---- 路由判定 ----
+
+    def routes_to_ar_speech(self, character, conversation: str | None = None,
+                            source: str = "auto") -> bool:
+        """这条消息会不会走 AR 语音出口（actions.speak -> TTS）。
+
+        runtime.speak 用它决定 [SEP] 分条要不要合并成整段：语音一整段只发
+        一次合成请求，逐条发每条都要付一次固定开销，总时长显著变长。
+        只判断路由去向，不真投递；条件须与 speak() 的 AR 分支保持一致。
+        """
+        char = self._character(character)
+        if source in ("email", "desktop") or conversation == "group":
+            return False
+        return bool(char and char.perceives_ar
+                    and self.presence.mode == "ar"
+                    and self.actions is not None)
+
     # ---- 说话 ----
 
     async def speak(self, text: str, *, character: str | None = None,

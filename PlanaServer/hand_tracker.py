@@ -80,6 +80,10 @@ async def broadcast_hands(text: str) -> None:
 
 
 async def handle_hands_client(websocket):
+    if websocket.request.path.endswith("/probe"):
+        # PlanaDesktop ServiceProbe 的连通性探测：握手完成即算在线，
+        # 不计入客户端数也不打连上/断开日志
+        return
     HAND_CLIENTS.add(websocket)
     log(
         f"godot hand client connected (total={len(HAND_CLIENTS)})", "INFO", save=False)

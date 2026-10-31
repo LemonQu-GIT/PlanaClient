@@ -15,6 +15,7 @@
 
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import base64
 import ctypes
 from ctypes import wintypes
 import json
@@ -206,15 +207,23 @@ def install_window_icon(hwnd):
 
 
 class ServiceProbe:
-    """后台线程定期 TCP 探测各本地 api 端（端口来自 PlanaServer 的 config.json）。
+    """后台线程定期探测各本地 api 端（端口来自 PlanaServer 的 config.json）。
 
     探测结果叠进 /api/state 的 services 段：桌面端活着而 PlanaServer 挂了时，
     "主服务端 离线" 也能如实显示，所以探测放在 PlanaDesktop 而不是状态文件里。
-    TCP connect 对 HTTP（asr/yolo/ardy）和 WebSocket（relay/hand_tracker）通用。
+    HTTP 端（asr/yolo/ardy/tts）裸 TCP connect 即可；WebSocket 端（relay/
+    hand_tracker）必须走一次真正的握手再干净关闭——裸 connect 后立刻断开，
+    websockets 服务端解析 HTTP 请求行时撞 EOF，会往主程序控制台每 4 秒刷一条
+    InvalidMessage traceback。
     """
 
     INTERVAL = 4.0
     TIMEOUT = 0.5
+    # ws 握手读回包单独放宽：relay 事件循环转发大帧时可能一时腾不出手发 101，
+    # 等不到回包就断开又是一条 handshake failed；探测在自己线程里，等得起
+    WS_READ_TIMEOUT = 2.0
+    # relay / hand_tracker 是 WebSocket 端口，其余目标按 HTTP 处理
+    WS_TARGETS = {"relay", "hand"}
 
     def __init__(self, config_path: Path):
         self.config_path = Path(config_path)
@@ -274,14 +283,59 @@ class ServiceProbe:
                     targets["tts"] = (normalize(split.hostname), port)
         return targets
 
+    def _tcp_probe(self, host: str, port: int) -> bool:
+        try:
+            with socket.create_connection((host, port), self.TIMEOUT):
+                return True
+        except OSError:
+            return False
+
+    def _ws_probe(self, host: str, port: int) -> bool:
+        """标准库版 WebSocket 探测：GET /probe，完成 101 握手和 close 握手再关。
+
+        /probe 是和 PlanaServer 约定的探测路径：relay / hand_tracker 对它
+        握手完成即静默返回，不注册不记日志。发完 close 帧不能立刻关 TCP：
+        本地还有服务端没读完的回包时 close() 会走 RST，服务端 close 握手
+        中断又是一条 handshake failed。
+        """
+        try:
+            with socket.create_connection((host, port), self.TIMEOUT) as sock:
+                sock.settimeout(self.WS_READ_TIMEOUT)
+                key = base64.b64encode(os.urandom(16)).decode("ascii")
+                request = ("GET /probe HTTP/1.1\r\n"
+                           f"Host: {host}:{port}\r\n"
+                           "Upgrade: websocket\r\n"
+                           "Connection: Upgrade\r\n"
+                           f"Sec-WebSocket-Key: {key}\r\n"
+                           "Sec-WebSocket-Version: 13\r\n\r\n")
+                sock.sendall(request.encode("ascii"))
+                response = b""
+                while b"\r\n\r\n" not in response and len(response) < 8192:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    response += chunk
+                if not response.startswith(b"HTTP/1.1 101"):
+                    return False
+                # 客户端→服务端帧必须掩码：FIN+close(0x88)、0 长度(0x80)+4 字节掩码
+                sock.sendall(b"\x88\x80\x00\x00\x00\x00")
+                # 读完服务端的 close 回包（收到 EOF 即握手完成），再干净关闭
+                try:
+                    while sock.recv(4096):
+                        pass
+                except OSError:
+                    pass
+                return True
+        except OSError:
+            return False
+
     def _probe_once(self) -> None:
         results = {}
         for key, (host, port) in self._targets().items():
-            try:
-                with socket.create_connection((host, port), self.TIMEOUT):
-                    online = True
-            except OSError:
-                online = False
+            if key in self.WS_TARGETS:
+                online = self._ws_probe(host, port)
+            else:
+                online = self._tcp_probe(host, port)
             results[key] = {"host": host, "port": port, "online": online}
         with self._lock:
             self._results = results

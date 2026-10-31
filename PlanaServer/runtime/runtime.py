@@ -81,6 +81,22 @@ def split_utterances(text: str) -> list[str]:
     return [part for part in parts if part]
 
 
+def join_utterances(parts: list[str]) -> str:
+    """把 [SEP] 分条拼回一整段（AR 语音整段合成用）。
+
+    分条语义上是句子间的停顿：前一条没有句末标点就补个句号，让
+    GPT-SoVITS 的 cut5 正常断句，合成出来的整段音频停顿自然。
+    """
+    joined = ""
+    for part in parts:
+        if not part:
+            continue
+        if joined and joined[-1] not in "。！？!?…～~”』」）)":
+            joined += "。"
+        joined += part
+    return joined
+
+
 class CharacterRuntime:
     """一个角色的运行时状态（记忆/内心/上下文/队列/计划）。"""
 
@@ -761,9 +777,10 @@ class AgentRuntime:
                     destination: str | None = None) -> bool:
         """统一出口：路由 + 群聊广播（拌嘴素材）。返回是否投递成功。
 
-        chat 模型可以用 [SEP] 把一次回复拆成几条消息（像真人连发）：这里
-        逐条走路由（各自成一条气泡/一段语音），但对群友只算**一次**发言——
-        上下文合并成一条、拌嘴触发只发一次，避免拆条把对方叫醒两轮。
+        chat 模型可以用 [SEP] 把一次回复拆成几条消息（像真人连发）：桌面
+        路由逐条走（各自成一条气泡），但对群友只算**一次**发言——上下文
+        合并成一条、拌嘴触发只发一次，避免拆条把对方叫醒两轮。AR 语音
+        出口例外：合并成一整段只发一次合成请求（逐条合成太慢），见下。
         """
         cr = self._cr(character)
         char_id, conv = conversation_of(cr.id, conversation)
@@ -778,9 +795,15 @@ class AgentRuntime:
         self.clear_typing(character=cr.id, all_conversations=True)
         if not parts:
             return False
+        # AR 语音整段合成：[SEP] 分条只对桌面气泡有意义，语音逐条发的话每条
+        # 都要付一次 GPT-SoVITS 请求的固定开销，总时长显著变长。桌面分条不变。
+        spoken_parts = parts
+        if len(parts) > 1 and self.router.routes_to_ar_speech(
+                cr.character, conv, source):
+            spoken_parts = [join_utterances(parts)]
         delivered = False
         try:
-            for index, part in enumerate(parts):
+            for index, part in enumerate(spoken_parts):
                 if index:
                     # 连发的几条之间停一下：一下子蹦出两条气泡太假
                     await asyncio.sleep(self._sep_delay(part))

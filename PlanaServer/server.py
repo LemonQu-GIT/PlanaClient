@@ -1,4 +1,5 @@
 import asyncio
+import logging
 
 import websockets
 
@@ -33,6 +34,24 @@ from relay.stream_relay import _handle_stream_producer, _handle_stream_subscribe
 #
 # 各链路的实现拆在同目录 relay/ 包里（见 relay/__init__.py）。
 
+# 裸 TCP 探测/端口扫描连上 WebSocket 端口后一个字节没发就断开，websockets
+# 服务端解析 HTTP 请求行时撞 EOF，每条都往控制台刷 InvalidMessage traceback。
+# PlanaDesktop 的服务探测已改成真握手，这里再兜底挡掉其它探测器（杀毒软件、
+# 扫描工具等）。这类空连接对内网中继纯属噪音，按日志约定不上屏；只过滤根因
+# 是 EOF 的记录，其余握手错误（TLS 冲突、坏请求头）照常显示。连接日志都走
+# websockets.server 这个 logger（连接的 LoggerAdapter 包装的也是它）。
+class _EmptyHandshakeFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        exc = record.exc_info[1] if record.exc_info else None
+        while exc is not None:
+            if isinstance(exc, EOFError):
+                return False
+            exc = exc.__cause__ or exc.__context__
+        return True
+
+
+logging.getLogger("websockets.server").addFilter(_EmptyHandshakeFilter())
+
 
 def _forward_model_position(payload: dict):
     """Godot 上报的事件转发（receiver.gd）。
@@ -59,7 +78,11 @@ control_channel.on_message(_forward_model_position)
 
 async def handle(websocket):
     path = websocket.request.path
-    if path.endswith("/publish"):
+    if path.endswith("/probe"):
+        # PlanaDesktop ServiceProbe 的连通性探测：握手完成即算服务在线，
+        # 不注册不记日志（走下面的 sensor 分支会每 4 秒刷一对连上/断开 INFO）
+        return
+    elif path.endswith("/publish"):
         await _handle_stream_producer(websocket)
     elif path.endswith("/subscribe"):
         await _handle_stream_subscriber(websocket)
