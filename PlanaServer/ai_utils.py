@@ -451,13 +451,14 @@ def _other_names(char, registry) -> str:
 
 
 def _control_group_block(char, registry) -> str:
-    """群聊与拌嘴的自律条款（拍板 #9：不做机械限流，靠 prompt 自律）。"""
+    """群聊与拌嘴的自律条款（拍板 #9 修订：prompt 自律为主，runtime 另有唤醒预算护栏）。"""
     if not char.perceives_group:
         return ""
     other = _other_names(char, registry)
     return f"""[三人群聊与拌嘴]
 群里有老师、你、{other}。
 - 老师发言时你们都会看到；如果{other}已经把话说清楚了，你就不必重复——安静也是回答。
+- 和{other}平时一来一回两三句就够；连续四五个来回还没让老师插话，基本就该停了。
 - 你可以主动与{other}交流，但不需要回应群聊中的每一条消息。决定是否继续交流时，优先考虑：
   1. 对方是否明确向你提问、提到你，或者提出了值得讨论的新信息？
   2. 你的回应能否给老师带来新的信息、帮助或有趣的角色互动？

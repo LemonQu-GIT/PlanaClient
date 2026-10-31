@@ -31,6 +31,7 @@ import asyncio
 import copy
 import json
 import os
+import random
 import re
 import time
 from datetime import date
@@ -60,6 +61,15 @@ from .state import StateHub, conversation_of
 #   schedule/idle  各自的大脑（各有一套静默/计划）
 AR_TRIGGERS = ("user_message", "head_pat", "poke")
 GROUP_TRIGGERS = ("group_message", "group_bicker")
+
+# 群聊拌嘴护栏（拍板 #9 修订：prompt 自律为主，这里只加轻量机械护栏）。
+# 连续 AI 互聊按"链"计数（老师发言或超时归零，见 _reset_bicker_chain）：
+# 预算内必唤醒对方大脑，预算外只概率唤醒——抬杠链平均 2~5 条自然断掉，
+# 抽到大预算的那段链就是偶尔放飞吵一场；省下的是每次唤醒必烧的 CONTROL 决策。
+BICKER_BUDGET_RANGE = (2, 5)   # 每段链的唤醒预算（链重置时随机抽）
+BICKER_WAKE_P = 0.2            # 预算用完后仍唤醒的概率
+BICKER_NUDGE_AT = 4            # 连续第几条起，唤醒时附带"收尾"提示
+BICKER_CHAIN_RESET_SEC = 600   # 距上一条 AI 群聊发言超过这么久，链归零
 
 # chat 模型用 [SEP] 把一次回复拆成几条消息（规则写在 build_chat_prompt 里）
 SEP_PATTERN = re.compile(r"\[SEP\]", re.IGNORECASE)
@@ -126,6 +136,11 @@ class AgentRuntime:
         # 输入框里没有草稿了再一起触发大脑（详见 _desktop_chat_loop）。
         self._desktop_chat_pending: list[dict] = []
         self._desktop_chat_last = 0.0
+
+        # 群聊拌嘴链状态（见顶部 BICKER_* 常量）
+        self._bicker_chain = 0
+        self._bicker_budget = random.randint(*BICKER_BUDGET_RANGE)
+        self._bicker_last_ts = 0.0
 
         # 超级模式（桌面端聊天右上角开关）：开 = 数字身体完全权限。
         # 落盘在 state/settings.json，重启后保留（开关本身就是要用户手动关的）。
@@ -681,6 +696,7 @@ class AgentRuntime:
         text = str(text or "").strip()
         if not text:
             return
+        self._reset_bicker_chain()
         self.state.push_chat("user", text, "desktop", "teacher", "group")
         for cr in self.group_members():
             self._append_chat_context(
@@ -693,16 +709,44 @@ class AgentRuntime:
         cr.chat_messages.append({"role": "user", "content": text,
                                  "source": source})
 
+    def _reset_bicker_chain(self) -> None:
+        """老师开口（或链超时）后重置：新的一段互聊，重抽唤醒预算。"""
+        self._bicker_chain = 0
+        self._bicker_budget = random.randint(*BICKER_BUDGET_RANGE)
+        self._bicker_last_ts = 0.0
+
     async def broadcast_group_utterance(self, speaker: CharacterRuntime,
                                         text: str) -> None:
-        """一个角色在群里说话了：记进其他群成员的上下文，并触发他们（拌嘴）。"""
+        """一个角色在群里说话了：记进其他群成员的上下文，按预算唤醒他们（拌嘴）。
+
+        上下文永远写入（消息不丢，对方"看到但没被叫醒"）；预算外且没被
+        点名的发言只按 BICKER_WAKE_P 概率唤醒对方大脑，避免两个 AI 无限
+        乒乓互回烧 token。
+        """
+        now = time.monotonic()
+        if self._bicker_last_ts and \
+                now - self._bicker_last_ts > BICKER_CHAIN_RESET_SEC:
+            self._reset_bicker_chain()
+        self._bicker_chain += 1
+        self._bicker_last_ts = now
+        # 越过 nudge 阈值、或已经超出预算还醒着的，都带一句"收尾"提示
+        nudge = (self._bicker_chain >= BICKER_NUDGE_AT
+                 or self._bicker_chain > self._bicker_budget)
         for cr in self.group_members():
             if cr.id == speaker.id:
                 continue
             self._append_chat_context(
                 cr, f"【{speaker.display_name}在群里说】\n{text}", "group_peer")
-            self.enqueue_trigger("group_bicker", character=cr.id, text=text,
-                                 speaker=speaker.id)
+            addressed = cr.display_name in text   # 点名必唤醒
+            if (self._bicker_chain <= self._bicker_budget or addressed
+                    or random.random() < BICKER_WAKE_P):
+                self.enqueue_trigger("group_bicker", character=cr.id,
+                                     text=text, speaker=speaker.id,
+                                     chain=self._bicker_chain, nudge=nudge)
+            else:
+                log(f"[拌嘴] 连续第{self._bicker_chain}条（预算{self._bicker_budget}），"
+                    f"{speaker.display_name}的发言只同步不唤醒 {cr.display_name}",
+                    save=False)
 
     def _on_digital_report(self, task: dict) -> None:
         """数字身体干完活 -> 只触发发起者的那一轮汇报。"""

@@ -379,15 +379,23 @@ class Brain:
                     text = str((channel_trigger or {}).get("text", ""))
                     speaker = rt.characters.get(
                         (channel_trigger or {}).get("speaker"))
+                    chain = int((channel_trigger or {}).get("chain") or 0)
                     console.stage("✓", "INPUT",
                                   f"拌嘴 · {speaker.display_name}：{_short(text)}")
                     assembled_content = (
-                        f"现在是 {now}。{speaker.display_name}刚在三人群里说：\n"
+                        f"现在是 {now}。{speaker.display_name}刚在三人群里说"
+                        f"（同步给你看，不一定要你回）：\n"
                         f"'''{text}'''\n"
-                        f"你被这条发言叫醒了。可以**适当**接话、回嘴、打小报告，"
-                        f"也可以觉得没必要接就返回 []。\n"
-                        f"**警告**：老师没有插话时不要一来一往一直像吵架一样，说一两句就该停。"
+                        f"默认不用接话——除非你真的有想说的：对方在问你、带来了新信息、"
+                        f"或有一句值得说的打趣/打小报告。要开口就一两句收住；"
+                        f"没有就返回 []。不要为了反驳而反驳，"
+                        f"也不要为了争取最后一句话开口。"
                         + visual_hint)
+                    if (channel_trigger or {}).get("nudge"):
+                        assembled_content += (
+                            f"\n\n[拌嘴观察] 你和{speaker.display_name}已经连续来回"
+                            f"{chain}条没让老师插话了：还有正事就一两句收个尾，"
+                            f"纯拌嘴现在就停。除非这条消息带来了新信息，否则返回 []。")
                 elif trigger_kind == "digital_report":
                     no_respond_loops += 1
                     task = (channel_trigger or {}).get("task") or {}
@@ -644,7 +652,8 @@ class Brain:
                             if action == "chat":
                                 # 决定要说话了：先让桌面端画"正在输入"的小球，
                                 # 等消息真的上屏时由 rt.speak 清掉
-                                rt.set_typing(conversation, character=self.char.id)
+                                rt.set_typing(
+                                    conversation, character=self.char.id)
                             async with console.thinking(label, stream=True) as sink:
                                 chat_reply = await asyncio.to_thread(
                                     ai_utils.run_llm_with_tools, cr.chat_messages,
@@ -654,7 +663,8 @@ class Brain:
                                 cr.chat_messages, sys_prompt=cr.chat_sys_prompt)
 
                             if not chat_reply:
-                                rt.clear_typing(conversation, character=self.char.id)
+                                rt.clear_typing(
+                                    conversation, character=self.char.id)
                                 continue
                             reply_text = str(chat_reply)
                             task["reply_text"] = reply_text
