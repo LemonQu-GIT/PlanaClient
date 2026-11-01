@@ -1,96 +1,116 @@
 class_name ArdyMotionClient
 extends RefCounted
-## ARDY 实时动作流客户端（配套 Python 端 ardy_api_server.py，教程 E:\ardy\TUTORIAL.md §6/§8-B）。
+## SOMA 直发动作流客户端（配套 Python 端 ardy_api_server.py / motionbrick_api_server.py）。
 ##
-## 数据流：Python 每个自回归窗推来 40 帧（27 关节全局四元数 + 根位移，米制、Y 上、
-## 面朝 +Z）→ 本类缓冲、按渲染帧率插值 → 用第六章重定向公式换算成 DEF-* 骨的
-## 局部旋转并逐帧写入 Skeleton3D。不需要 IK / 约束；表情、眨眼、弹簧骨各系统照常叠加。
+## 数据流：服务端推来 23 驱动骨的"T-pose→当前"世界增量四元数（set_soma_frames，
+## 米制、Y 上）+ 根位移 + 踝位置 → 本类缓冲、按渲染帧率插值 → 每骨
+##   G_T(b) = q(b) · T(b)
+## 写入 DEF-* 骨（T(b) = 一致 T-pose 链，见 _build_chain_tpose）。不需要 IK / 约束；
+## 表情、眨眼、弹簧骨各系统照常叠加。
 ##
-## 重定向公式（cskel27 的 rest 全局旋转全为单位阵，故每骨只需一个常量偏移）：
-##   G_T(b) = G_S(b) · R_T(b)              # 目标全局旋转 = 源全局 × Godot rest 全局
-##   pose(b) = anchor⁻¹ · G_T(b)           # anchor = 父骨当前帧全局（父已映射）
-##                                          #        或 Godot 父骨 rest 全局（父未映射）
-## 数学性质：rest 时（G_S=单位阵）pose 精确等于 Godot rest 局部旋转，因此只要
-## 停止写入骨骼就自然回到 rest；父链上的未映射骨（ORG-* 等）保持 rest 即可。
+## 源约定（两种服务端，零点同为 somaskel77 标准 T-pose，基线残差几度级）：
+##   - ardy SOMA 模型：输出 77 全局旋转 = delta 本身（identity 局部=T-pose）；
+##   - MotionBricks runtime：SomaRetargeter 构造的 delta（MMM 躺姿 rest 约定）。
 ##
 ## 根位移（root_positions）作用于 model_stage 的 MotionAnchor 节点（整体平移模型，
-## 骨盆/裙骨等所有子树一起动）。旧实现只平移 DEF-spine/DEF-thigh 三根链顶骨，
-## 而 DEF-pelvis.L/R 和 スカート* 链挂在 ORG-spine/tweak_spine 子树下不在其内，
-## 导致"衣服留在原地、躯干漂移"的骨架撕裂。默认锁定水平位移（原地动作），
-## 只保留蹲起/跳跃的 Y 升降：自回归生成的根轨迹会无界漂移（越走越远），
-## 对 AR 桌面陪伴角色不适用。偏航已包含在各骨全局旋转内自动生效。
+## 骨盆/裙骨等所有子树一起动）。默认锁定水平位移（原地动作）时只保留蹲起/跳跃的
+## Y 升降。偏航已包含在各骨世界增量内自动生效。
 ##
 ## 用法（receiver.gd 已接入）：
 ##   var c := ArdyMotionClient.new()
 ##   c.setup(model_stage.skeleton, model_stage)
-##   c.on_frames(message)          # /control 收到 type="set_motion_frames" 时
+##   c.on_frames(message)          # /control 收到 type="set_soma_frames" 时
 ##   c.on_stop()                   # 收到 type="motion_stop" 时
 ##   c.process_motion(delta)       # 每帧调用（在 character_controller 之前）
 ##   c.active                      # true 时建议停用 look_at（头颈骨被动作接管）
 
-# cskel27 源骨名 → 本模型目标骨（教程 §6.2 映射表；值为字符串或字符串数组）。
-# Neck/Head 同时映射 DEF/ORG/MCH 三条头颈链：头 mesh 走 DEF 链，头发挂在
-# MCH 链的 head(208) 下（_bones.txt：spine_fk.003→MCH-ROT-neck→neck→
-# MCH-ROT-head→head→发根），三条一起动头发才跟头。
-const BONE_MAP := {
-	"Spine": "DEF-spine",
-	"Spine1": "DEF-spine.001",
-	"Spine2": "DEF-spine.002",
-	"Spine3": "DEF-spine.003",
-	"Neck": ["DEF-spine.004", "ORG-spine.004", "MCH-ROT-neck"],
-	"Head": ["DEF-spine.005", "ORG-spine.005", "MCH-ROT-head"],
-	"LeftShoulder": "DEF-shoulder.L", "RightShoulder": "DEF-shoulder.R",
-	"LeftArm": "DEF-upper_arm.L", "RightArm": "DEF-upper_arm.R",
-	"LeftForeArm": "DEF-forearm.L", "RightForeArm": "DEF-forearm.R",
-	"LeftHand": "DEF-hand.L", "RightHand": "DEF-hand.R",
-	"LeftUpLeg": "DEF-thigh.L", "RightUpLeg": "DEF-thigh.R",
-	"LeftLeg": "DEF-shin.L", "RightLeg": "DEF-shin.R",
-	"LeftFoot": "DEF-foot.L", "RightFoot": "DEF-foot.R",
-	"LeftToeBase": "DEF-toe.L", "RightToeBase": "DEF-toe.R",
-}
-
 # 头颈骨的归属切换：look_at 开启时注视系统每帧后写覆盖这些骨（动作写入被
 # 覆盖，等效于不写），关闭时动作的头颈旋转生效（头发经 MCH 链跟随）。
 # 由 set_head_look() 切换；默认 false = 动作驱动头颈（配合暂停注视）。
-const HEAD_BONES := ["Neck", "Head"]
-
-# 附属映射目标（让"挂在不同骨架分支上的东西"跟着躯干一起动，_dump_clothes_
-# hierarchy.gd 实测层级）：物理裙/臀链挂 ORG-spine、裙子挂 tweak_spine.001、
-# 手臂/胸饰锚点挂 ORG-spine.003——都不在 DEF 脊柱链上，不驱动就保持静止。
-# 这些骨与 DEF 脊柱平行，公式对任意 rest 框架成立，锚点路径机制自动适配。
-const EXTRA_TARGETS := {
-	"Hips": ["ORG-spine"],            # 骨盆旋转（含身体偏航）→ 大腿/臀/裙物理输入
-	"Spine": ["tweak_spine.001"],     # 腰段 → 裙子挂点跟随
-	"Spine3": ["ORG-spine.003"],      # 胸段 → 手臂/胸饰锚点跟随
-}
+## look_at 拥有的头颈骨：SOMA 驱动骨里的整条颈链。Neck1 必须在内——它映射
+## DEF-spine.003（胸颈段），漏掉的话注视接管期间 Neck1 仍被动作驱动、Neck2/Head
+## 被 look 驱动，脖子三段两套系统打架（真机"下巴对相机但脸朝天"的叠加感）。
+const HEAD_BONES := ["Neck1", "Neck2", "Head"]
 
 # 根运动开关：false = 完整应用根位移（走路会真的走动；配合腿部 IK 脚步精确落位）。
 # true = 锁 XZ 只留升降（AR 桌宠不想让它走远时用）——注意锁住后走路动画会原地踏步。
 const LOCK_ROOT_XZ := false
 
-# T-pose 补偿（翅膀手/外八修复）：源骨架 cskel27 的 rest 是标准 T-pose，本模型
-# rest 是 A-pose 且脚/小臂方向也有差异（_audit_retarget.gd 实测：upper_arm 差 41.9°、
-# 小臂段差 41°、脚段差 15°）。第六章公式的"世界增量传递"只在两边 rest 段方向一致时
-# 精确——不一致处会出现恒定的姿势偏移。补偿：给差异大的链乘一个最短弧旋转
-# R_swing（模型 rest 段方向 -> cskel27 T-pose 段方向，由 rest 位置自动算出）：
-#   G_T(b) = G_S(b) · R_swing · R_T(b)
-# 覆盖臂链（upper_arm/forearm/hand，差 41°）与脚链（foot/toe，差 15°）；
-# 脊柱方向差异是骨骼分段不同所致、增量小，不补偿。
-# 注意：四元数乘法在 Godot 里的复合顺序与矩阵直觉相反，所有复合一律用 Basis。
-const TPOSE_FIX := true
+# 四元数乘法在 Godot 里的复合顺序与矩阵直觉相反，所有复合一律用 Basis。
+# （原 c27 双模式时代的 TPOSE_FIX 逐骨 swing 表、EXTRA_TARGETS 附属映射、
+# CHEST_TWIST 胸段扭转补偿已随 c27 路径删除；SOMA_MAP 内嵌了全部平行链。）
 
-# cskel27 固定骨序（ardy/skeleton/definitions.py::CoreSkeleton27）。
-# Python 端按此顺序展开四元数数组；首个 motion 消息会带 names 字段做一致性校验。
-const SOURCE_NAMES := [
-	"Hips", "Spine", "Spine1", "Spine2", "Spine3", "Neck", "Head",
-	"RightShoulder", "RightArm", "RightForeArm", "RightHand", "RightHandEnd",
-	"RightHandThumb1", "LeftShoulder", "LeftArm", "LeftForeArm", "LeftHand",
-	"LeftHandEnd", "LeftHandThumb1", "RightUpLeg", "RightLeg", "RightFoot",
-	"RightToeBase", "LeftUpLeg", "LeftLeg", "LeftFoot", "LeftToeBase",
+# ============ SOMA 直发模式（消息 type=set_soma_frames，唯一模式）============
+# 服务端每骨发"T-pose→当前"的世界增量（ardy SOMA 模型输出直接抽取；
+# MotionBricks 由 SomaRetargeter 构造），客户端用本模型的一致 T-pose 摆 DEF 骨：
+#   G_T = q · T(b)
+# 没有 c27 中转的 27 骨映射损失；脊柱/锁骨/手都能按 SOMA 的段方向做**一致递推**
+# （父骨局部最短弧），扭转是确定的。
+const SOMA_DRIVE_NAMES := [
+	"Hips", "Spine1", "Spine2", "Chest", "Neck1", "Neck2", "Head",
+	"LeftShoulder", "LeftArm", "LeftForeArm", "LeftHand",
+	"RightShoulder", "RightArm", "RightForeArm", "RightHand",
+	"LeftLeg", "LeftShin", "LeftFoot", "LeftToeBase",
+	"RightLeg", "RightShin", "RightFoot", "RightToeBase",
 ]
 
-const ARDY_HUMAN_HEIGHT := 1.68   # cskel27 T-pose 总身高（米），根位移比例基准
-const PREROLL_FRAMES := 4.0       # 首帧到达后预滚的帧数，吸收网络/生成抖动
+# SOMA 骨 → 本模型 DEF 骨（数组 = 同一旋转驱动多条平行骨链，值第一个是主目标）。
+# 躯干按 5↔5 对位：Spine1..Chest ↔ DEF-spine..002，Neck1/Neck2 ↔ .003/.004。
+# 骨盆/裙/胸锚点走 ORG/tweak 平行链（内嵌在本表里）。
+const SOMA_MAP := {
+	"Hips": ["ORG-spine"],
+	"Spine1": ["DEF-spine", "tweak_spine.001"],
+	"Spine2": "DEF-spine.001",
+	"Chest": "DEF-spine.002",
+	"Neck1": ["DEF-spine.003", "ORG-spine.003"],
+	"Neck2": ["DEF-spine.004", "ORG-spine.004", "MCH-ROT-neck"],
+	"Head": ["DEF-spine.005", "ORG-spine.005", "MCH-ROT-head"],
+	"LeftShoulder": "DEF-shoulder.L", "RightShoulder": "DEF-shoulder.R",
+	"LeftArm": "DEF-upper_arm.L", "RightArm": "DEF-upper_arm.R",
+	"LeftForeArm": "DEF-forearm.L", "RightForeArm": "DEF-forearm.R",
+	"LeftHand": "DEF-hand.L", "RightHand": "DEF-hand.R",
+	"LeftLeg": "DEF-thigh.L", "RightLeg": "DEF-thigh.R",
+	"LeftShin": "DEF-shin.L", "RightShin": "DEF-shin.R",
+	"LeftFoot": "DEF-foot.L", "RightFoot": "DEF-foot.R",
+	"LeftToeBase": "DEF-toe.L", "RightToeBase": "DEF-toe.R",
+}
+
+# 一致 T-pose 的段目标：T(b) 的「本段」要指向的方向。
+# 数据源 = somaskel77 标准 T-pose（_mb_dump_ardy_tpose.py →
+# _mb_gen_client_consts.py 生成，与 soma_frames.SOMA_SEG_CHILD 同源）。
+# 头/手/脚趾无对应段 → 不做修正（继承父骨），与服务端段集纪律一致。
+const SOMA_TPOSE_SEGS := [
+	["DEF-spine", "DEF-spine.001", Vector3(-0.000, 1.000, -0.004)],
+	["DEF-spine.001", "DEF-spine.002", Vector3(-0.000, 0.994, -0.107)],
+	["DEF-spine.002", "DEF-spine.003", Vector3(-0.007, 1.000, -0.021)],
+	["DEF-spine.003", "DEF-spine.004", Vector3(-0.000, 0.958, 0.286)],
+	["DEF-spine.004", "DEF-spine.005", Vector3(-0.000, 0.953, 0.304)],
+	["DEF-shoulder.L", "DEF-upper_arm.L", Vector3(0.938, 0.000, -0.346)],
+	["DEF-upper_arm.L", "DEF-forearm.L", Vector3(1.000, 0.000, -0.000)],
+	["DEF-forearm.L", "DEF-hand.L", Vector3(1.000, -0.000, 0.000)],
+	["DEF-thigh.L", "DEF-shin.L", Vector3(-0.000, -1.000, -0.019)],
+	["DEF-shin.L", "DEF-foot.L", Vector3(0.000, -0.997, -0.082)],
+	["DEF-foot.L", "DEF-toe.L", Vector3(0.000, -0.357, 0.934)],
+	["DEF-shoulder.R", "DEF-upper_arm.R", Vector3(-0.938, 0.000, -0.346)],
+	["DEF-upper_arm.R", "DEF-forearm.R", Vector3(-1.000, 0.000, -0.000)],
+	["DEF-forearm.R", "DEF-hand.R", Vector3(-1.000, -0.000, 0.000)],
+	["DEF-thigh.R", "DEF-shin.R", Vector3(0.000, -1.000, -0.019)],
+	["DEF-shin.R", "DEF-foot.R", Vector3(0.000, -0.997, -0.082)],
+	["DEF-foot.R", "DEF-toe.R", Vector3(-0.000, -0.357, 0.934)],
+]
+
+# somaskel77 标准 T-pose 总身高（米），根位移比例基准
+const SOMA_HUMAN_HEIGHT := 1.7641
+
+# ---- 流式缓冲/节拍（仅当消息带 "pace":"adaptive" 时启用，ardy 老流保持原行为） ----
+# 服务端以固定 30fps 产帧、每 15 帧广播一批；生产速率只要略低于消费速率，老实现
+# （播放头只按 delta 前进）就会周期性跑水，然后一次跳过数帧——真机表现是"每隔
+# 不到一秒原地瞬移一下"。adaptive 模式按缓冲余量闭环变速 + 断粮冻结播放头。
+const PREROLL_FRAMES := 4.0       # 老流（ardy）：首帧到达后预滚帧数
+const TARGET_LEAD_FRAMES := 15.0  # adaptive：稳态缓冲目标（帧；30fps 下 0.5s = 一批）
+const MIN_LEAD_FRAMES := 2.0      # adaptive：余量低于此值立即冻结播放头等数据
+const PLAYBACK_SPEED_MIN := 0.7   # adaptive：生产略慢时靠放慢播放吸收
+const PLAYBACK_SPEED_MAX := 1.3
 const MAX_BUFFER_FRAMES := 240    # 缓冲上限（超过按丢帧处理）
 const STALL_TIMEOUT_SEC := 1.0    # 缓冲耗尽超过该时长视为停流（active=false，恢复注视）
 
@@ -103,8 +123,10 @@ var _playhead := -1.0             # 单位：帧（float）
 var _frames: Array = []           # [{t:int, pos:Vector3, rots:Array[Quaternion]×27}]
 var _motion_id := -1
 var _root_origin := Vector3.ZERO
+var _applied_offset := Vector3.ZERO  # 本帧写给 MotionAnchor 的根位移（commit 用）
 var _stall_t := 0.0
 var _loop_mode := false           # npz 调试回放：循环播放，忽略实时流消息
+var _adaptive := false            # 实时流是否用"缓冲余量闭环变速"（消息 pace=adaptive）
 var _cursor := 0                  # 插值区间起点索引（f0 = _frames[_cursor]）
 var _feet_origin := [Vector3.ZERO, Vector3.ZERO]   # 脚踝轨迹原点（[左,右]，ardy 米）
 
@@ -115,6 +137,7 @@ var _gT_frame := {}               # 本帧各映射骨全局旋转 Basis（锚�
 var _look_driven := {}            # 头颈骨 g_idx -> true（注视系统所有物）
 var _look_requested := false      # 外部请求的注视归属（set_head_look 命令的原值）
 var _look_owns_head := false      # 生效的注视归属：请求值且非 npz 回放。npz 循环回放
+var _anchor_missing_warned := false   # 锚点帧缺失诊断只打一次
                                   # 期间动作必须无条件接管头颈（与 pose_editor 回放
                                   # 同语义），否则大脑在 npz 期间下发 set_eyesight 会
                                   # 把头颈写跳过、头冻结在原地
@@ -145,6 +168,49 @@ func set_head_look(enabled: bool) -> void:
 func npz_playing() -> bool:
 	return _loop_mode
 
+
+## 把当前 ARDY 根位移"烧"进模型基础位置（model_stage.model_position），
+## 再把 MotionAnchor 偏移归零。新会话从 root=0 重新生成时角色才不会瞬移回
+## 摆放点：位置属于物理世界（用户拖拽摆放的模型位置），不随动作会话重置。
+## 根位移是"模型局部系世界米"，MotionAnchor 按 model_rotation 旋转后才生效，
+## 所以搬运时也要乘同一个旋转。
+## _applied_offset 是客户端自己缓存的本帧偏移（不读 stage 属性：测试替身
+## FakeStage 只实现 set_motion_offset；没有位置 API 时退化为只归零偏移）。
+func _commit_motion_offset() -> void:
+	if _model_stage == null:
+		return
+	var offset: Vector3 = _applied_offset
+	if offset.length_squared() < 1e-10:
+		return
+	if _model_stage.has_method("set_model_position"):
+		var world: Vector3 = Basis.from_euler(_model_stage.model_rotation) * offset
+		_model_stage.set_model_position(_model_stage.model_position + world)
+	_model_stage.set_motion_offset(Vector3.ZERO)
+	_applied_offset = Vector3.ZERO
+
+
+## 外部（receiver 的 recenter_model 命令）把累积位移清零并回到初始摆放点。
+## 必须把"会话原点/脚踝原点"一起重定到当前播放帧：否则下一帧 process_motion
+## 又会用旧的 (root - _root_origin) 把偏移写回去（原地弹回），脚踝 IK 也会
+## 因为 (feet - _feet_origin) 是整段路程而甩到旧位置。
+## 返回 true = 归位成功。
+func recenter_motion() -> bool:
+	if _model_stage == null or skeleton == null:
+		return false
+	if not _frames.is_empty():
+		var cursor: int = clampi(_cursor, 0, _frames.size() - 1)
+		var f: Dictionary = _frames[cursor]
+		_root_origin = f["pos"]
+		if f["feet"] != null:
+			_feet_origin = [f["feet"][0], f["feet"][1]]
+	# recenter_to_home 内部会 motion_offset=0 + 位置回 home + apply_transform
+	if _model_stage.has_method("recenter_to_home"):
+		_model_stage.recenter_to_home()
+	else:
+		_model_stage.set_motion_offset(Vector3.ZERO)
+	_applied_offset = Vector3.ZERO
+	return true
+
 # --- setup 时缓存的常量（骨名 -> 数据都用 Godot 骨骼索引做键） ---
 var _src_of_gidx := {}            # 映射骨 g_idx -> 源骨索引
 var _rest_global_basis := {}      # g_idx -> rest 全局旋转（Basis，含未映射父骨）
@@ -153,9 +219,12 @@ var _anchor_ancestor := {}        # 映射骨 g_idx -> 最近映射祖先 g_idx�
 var _anchor_path := {}            # 映射骨 g_idx -> 祖先到父骨的 rest 局部旋转积（Basis）
 var _parent_of := {}              # g_idx -> 父骨 g_idx（-1 = 无）
 var _apply_order: Array = []      # 映射骨按骨骼深度升序（父先于子写入）
-var _tpose_fix := {}              # T-pose 补偿（A-pose 模型）：g_idx -> R_swing 四元数
+var _tpose_seg := {}              # g_idx -> [child_g_idx, 目标段方向]
+var _tpose_chain := {}            # g_idx -> 一致 T-pose 全局 Basis
 var _warned_names := false
-var _primary_of_src: Array = []   # src 索引 -> 主目标骨 g_idx（BONE_MAP 值第一个；无则 -1）
+var _primary_of_src: Array = []   # src 索引 -> 主目标骨 g_idx（映射值第一个；无则 -1）
+var _src_names: Array = SOMA_DRIVE_NAMES   # 源骨序（消息 q 的索引顺序）
+var _chest_src_name := "Neck1"    # 胸口对应的源骨名（头部限位用）
 
 
 func setup(sk: Skeleton3D, model_stage) -> void:
@@ -165,8 +234,8 @@ func setup(sk: Skeleton3D, model_stage) -> void:
 		push_error("ArdyMotionClient: Skeleton3D 为空")
 		return
 	var src_idx := {}
-	for i in SOURCE_NAMES.size():
-		src_idx[SOURCE_NAMES[i]] = i
+	for i in _src_names.size():
+		src_idx[_src_names[i]] = i
 
 	var depth_of := {}
 	for i in skeleton.get_bone_count():
@@ -180,9 +249,10 @@ func setup(sk: Skeleton3D, model_stage) -> void:
 		_rest_local_basis[i] = skeleton.get_bone_rest(i).basis
 		_parent_of[i] = skeleton.get_bone_parent(i)
 
-	for src_name in BONE_MAP:
-		var tlist: Array = BONE_MAP[src_name] if BONE_MAP[src_name] is Array \
-			else [BONE_MAP[src_name]]
+	var bone_map: Dictionary = SOMA_MAP
+	for src_name in bone_map:
+		var tlist: Array = bone_map[src_name] if bone_map[src_name] is Array \
+			else [bone_map[src_name]]
 		for tname in tlist:
 			var g_idx := skeleton.find_bone(tname)
 			if g_idx < 0:
@@ -192,14 +262,6 @@ func setup(sk: Skeleton3D, model_stage) -> void:
 			_apply_order.append(g_idx)
 			if src_name in HEAD_BONES:
 				_look_driven[g_idx] = true   # 注视系统所有物（set_head_look 切换归属）
-	# 附属目标（衣服/骨盆/手臂锚点链，见 EXTRA_TARGETS 注释）
-	for src_name in EXTRA_TARGETS:
-		for target in EXTRA_TARGETS[src_name]:
-			var g_idx := skeleton.find_bone(target)
-			if g_idx < 0 or _src_of_gidx.has(g_idx):
-				continue
-			_src_of_gidx[g_idx] = src_idx[src_name]
-			_apply_order.append(g_idx)
 	_apply_order.sort_custom(func(a, b): return depth_of[a] < depth_of[b])
 
 	# 锚点路径预计算：映射骨的父骨可能是"未映射的中间骨"（Rigify 的 .001 变体，
@@ -221,42 +283,36 @@ func setup(sk: Skeleton3D, model_stage) -> void:
 		_anchor_path[g_idx] = path
 
 	# 头部限位基准：胸段参考骨 + 探针（DEF 头骨）+ 各头颈目标骨相对胸口的 rest 旋转
-	_chest_idx = skeleton.find_bone(BONE_MAP["Spine3"])
-	_head_probe_idx = skeleton.find_bone(BONE_MAP["Head"][0] if BONE_MAP["Head"] is Array \
-		else BONE_MAP["Head"])
+	_chest_idx = skeleton.find_bone("DEF-spine.003")
+	_head_probe_idx = skeleton.find_bone("DEF-spine.005")
 	if _chest_idx >= 0:
 		for src_name in HEAD_BONES:
-			var tlist: Array = BONE_MAP[src_name] if BONE_MAP[src_name] is Array \
-				else [BONE_MAP[src_name]]
+			if not bone_map.has(src_name):
+				continue
+			var tlist: Array = bone_map[src_name] if bone_map[src_name] is Array \
+				else [bone_map[src_name]]
 			for tname in tlist:
 				var gi := skeleton.find_bone(tname)
 				if gi >= 0:
 					_head_rel_rest[gi] = _rest_global_basis[_chest_idx].inverse() \
 						* _rest_global_basis[gi]
 
-	if TPOSE_FIX:
-		# 逐骨 rest 段方向对齐 cskel27 T-pose（方向取自 joints.p 实测值）。
-		# 每根骨用"自己那段"的 rest 方向做最短弧 swing，段方向即可逐段精确复现；
-		# 叶子骨（toe）沿用其父段的 swing。脊柱不做（分段差异大、增量小，避免扭转）。
-		for s in [[1.0, "L"], [-1.0, "R"]]:
-			var sx: float = s[0]
-			var sd: String = s[1]
-			_add_tpose_fix_bone("DEF-upper_arm." + sd, "DEF-upper_arm." + sd,
-				"DEF-forearm." + sd, Vector3(sx, 0, 0))
-			_add_tpose_fix_bone("DEF-forearm." + sd, "DEF-forearm." + sd,
-				"DEF-hand." + sd, Vector3(sx, 0, 0))
-			_add_tpose_fix_bone("DEF-hand." + sd, "DEF-hand." + sd,
-				"DEF-palm.01." + sd, Vector3(sx, 0, 0))
-			_add_tpose_fix_bone("DEF-thigh." + sd, "DEF-thigh." + sd,
-				"DEF-shin." + sd, Vector3(0, -1, 0))
-			_add_tpose_fix_bone("DEF-shin." + sd, "DEF-shin." + sd,
-				"DEF-foot." + sd, Vector3(0, -1, 0))
-			_add_tpose_fix_bone("DEF-foot." + sd, "DEF-foot." + sd,
-				"DEF-toe." + sd, Vector3(0, -0.342, 0.94))
-			_add_tpose_fix_bone("DEF-toe." + sd, "DEF-foot." + sd,
-				"DEF-toe." + sd, Vector3(0, -0.342, 0.94))
-		if _tpose_fix.is_empty():
-			push_warning("ArdyMotionClient: T-pose 补偿未生效（找不到链骨）")
+	# 主目标骨表（姿势编辑器导出/同步用，见 export_source_rotations 的公式注释）。
+	# 必须在 _build_chain_tpose 之前：附属骨的 T-pose 帧按"主目标 + rest 偏移"构造。
+	_primary_of_src.resize(_src_names.size())
+	_primary_of_src.fill(-1)
+	for src_name in bone_map:
+		var tlist: Array = bone_map[src_name] if bone_map[src_name] is Array \
+			else [bone_map[src_name]]
+		var prim := skeleton.find_bone(tlist[0])
+		if prim >= 0:
+			_primary_of_src[src_idx[src_name]] = prim
+
+	# 一致 T-pose（父骨递推 + 局部最短弧）。各段方向自检 0.00°；脊柱/锁骨/手都
+	# 按 SOMA 标准段方向摆，扭转确定。段目标与 soma_frames.SOMA_SEG_CHILD 同源。
+	for seg in SOMA_TPOSE_SEGS:
+		_add_tpose_seg(seg[0], seg[1], seg[2])
+	_build_chain_tpose()
 
 	# 腿部两骨 IK 常量（把脚踝精确踩到 ardy 轨迹上；旋转传递只保证段方向，
 	# 两副骨架骨长比例不同，脚贴地/迈步必须靠位置级 IK）
@@ -279,38 +335,74 @@ func setup(sk: Skeleton3D, model_stage) -> void:
 			"a_rest_shin": (a - k).normalized(),           # 小腿段 rest 世界方向
 			"rest_ankle": a,                               # rest 踝位置（骨架系）
 		}
-	# 主目标骨表（姿势编辑器导出/同步用，见 export_source_rotations 的公式注释）
-	_primary_of_src.resize(SOURCE_NAMES.size())
-	_primary_of_src.fill(-1)
-	for src_name in BONE_MAP:
-		var tlist: Array = BONE_MAP[src_name] if BONE_MAP[src_name] is Array \
-			else [BONE_MAP[src_name]]
-		var prim := skeleton.find_bone(tlist[0])
-		if prim >= 0:
-			_primary_of_src[src_idx[src_name]] = prim
 
-	print("ArdyMotionClient: 就绪，映射 %d/%d 骨，T-pose 补偿 %d 骨，腿 IK %d 条"
-		% [_apply_order.size(), BONE_MAP.size(), _tpose_fix.size(), _leg_ik.size()])
+	print("ArdyMotionClient: 就绪，映射 %d 骨，一致 T-pose 链 %d 骨，腿 IK %d 条"
+		% [_apply_order.size(), _tpose_chain.size(), _leg_ik.size()])
 
 
-## 把 probe_parent->probe_child 的 rest 段方向旋到 target_dir（最短弧），
-## swing 只给 bone_name 这一根骨。自带方向自检（防四元数约定翻车）。
-func _add_tpose_fix_bone(bone_name: String, probe_parent: String, probe_child: String, target_dir: Vector3) -> void:
+## SOMA 一致 T-pose 的段目标（bone→child 在 T-pose 里指向 target_dir）。
+func _add_tpose_seg(bone_name: String, child_name: String, target_dir: Vector3) -> void:
 	var gb := skeleton.find_bone(bone_name)
-	var gp := skeleton.find_bone(probe_parent)
-	var gc := skeleton.find_bone(probe_child)
-	if gb < 0 or gp < 0 or gc < 0:
+	var gc := skeleton.find_bone(child_name)
+	if gb < 0 or gc < 0:
 		return
-	var rest_dir: Vector3 = skeleton.get_bone_global_rest(gc).origin \
-		- skeleton.get_bone_global_rest(gp).origin
-	if rest_dir.length() < 1e-6:
+	_tpose_seg[gb] = [gc, target_dir.normalized()]
+
+
+## 按父骨递推构造一致 T-pose：T(b)=T(parent)·L_rest(b)·X(b)，X 为**骨局部**
+## 最短弧（把本段方向摆到 SOMA 标准方向，不引入轴向扭转）。父骨可能是未映射的
+## 中间骨，此时用"最近映射祖先的 T-pose × 沿途 rest 局部积"（与 _anchor_path 同法）。
+## 附属目标骨（同 src 的非主目标，如 ORG-spine.003/tweak_spine.001）不走层级
+## 递推，而是 **T(g) = T(prim)·(rest(prim)⁻¹·rest(g))**——刚体跟随主目标的
+## T-pose 帧并保持各自 rest 偏移。它们由主目标的源增量驱动
+## （G_T(g) = q(src)·T(g)），若用自己层级的递推帧，与主目标反解出的增量不闭合，
+## rest 往返/E1 零操作都会破（实测 ORG-spine.003 偏 5~15°）。
+## 自检：每段方向误差应 0.00°。
+func _build_chain_tpose() -> void:
+	if _tpose_seg.is_empty():
 		return
-	rest_dir = rest_dir.normalized()
-	var swing := _aligned_swing(rest_dir, target_dir)
-	if (Basis(swing) * rest_dir).distance_to(target_dir.normalized()) > 1e-3:
-		push_warning("ArdyMotionClient: R_swing 方向自检失败（%s）" % bone_name)
-		return
-	_tpose_fix[gb] = swing
+	_tpose_chain.clear()
+	# 第一遍：主目标骨的层级递推（_apply_order 深度序，父先于子）
+	for g_idx in _apply_order:
+		var src_i: int = _src_of_gidx[g_idx]
+		var prim: int = _primary_of_src[src_i] if src_i < _primary_of_src.size() else -1
+		if prim >= 0 and prim != g_idx:
+			continue   # 附属骨第二遍处理（其主目标可能比它深）
+		var anc: int = _anchor_ancestor.get(g_idx, -1)
+		var parent_t: Basis = (_tpose_chain[anc] if anc >= 0 else Basis.IDENTITY) \
+			* _anchor_path.get(g_idx, Basis.IDENTITY)
+		var base: Basis = parent_t * _rest_local_basis[g_idx]
+		if _tpose_seg.has(g_idx):
+			var pair: Array = _tpose_seg[g_idx]
+			var gc: int = pair[0]
+			var target: Vector3 = pair[1]
+			var d_world: Vector3 = skeleton.get_bone_global_rest(gc).origin \
+				- skeleton.get_bone_global_rest(g_idx).origin
+			if d_world.length() > 1e-6:
+				var u_local: Vector3 = (_rest_global_basis[g_idx].inverse() * d_world).normalized()
+				var tgt_local: Vector3 = (base.inverse() * target).normalized()
+				var q := _aligned_swing(u_local, tgt_local)
+				if (Basis(q) * u_local).distance_to(tgt_local) > 1e-3:
+					push_warning("ArdyMotionClient: 一致 T-pose swing 自检失败（%s）"
+						% skeleton.get_bone_name(g_idx))
+				else:
+					base = base * Basis(q)
+		_tpose_chain[g_idx] = base
+	# 第二遍：附属骨 = 主目标的 T-pose × rest 偏移（刚体跟随）
+	for g_idx in _apply_order:
+		var src_i: int = _src_of_gidx[g_idx]
+		var prim: int = _primary_of_src[src_i] if src_i < _primary_of_src.size() else -1
+		if prim < 0 or prim == g_idx or not _tpose_chain.has(prim):
+			continue
+		_tpose_chain[g_idx] = _tpose_chain[prim] \
+			* (_rest_global_basis[prim].inverse() * _rest_global_basis[g_idx])
+
+
+## 当前 T-pose 全局帧（一致递推版；未映射骨回退 rest 全局——防御性，主链全覆盖）。
+func _tpose_of(g_idx: int) -> Basis:
+	if _tpose_chain.has(g_idx):
+		return _tpose_chain[g_idx]
+	return _rest_global_basis[g_idx]
 
 
 # ---------------------------------------------------------------- 消息入口 ----
@@ -319,30 +411,37 @@ func on_frames(message: Dictionary) -> void:
 	if skeleton == null or _loop_mode:
 		return   # npz 调试回放进行中，忽略实时流
 	_fps = float(message.get("fps", 20.0))
+	_adaptive = str(message.get("pace", "")) == "adaptive"
 	var mid := int(message.get("motion_id", 0))
 	var names: Array = message.get("names", [])
 	if not _warned_names and not names.is_empty():
 		_warned_names = true
-		if names.size() != SOURCE_NAMES.size() or names != SOURCE_NAMES:
-			push_warning("ArdyMotionClient: 源骨序与 Godot 端 SOURCE_NAMES 不一致，动作会错乱！")
+		if names.size() != _src_names.size() or names != _src_names:
+			push_warning("ArdyMotionClient: 源骨序与 Godot 端 SOMA_DRIVE_NAMES 不一致，动作会错乱！消息 names=%s"
+				% str(names))
 	var start := int(message.get("start", 0))
 	var raw_frames: Array = message.get("frames", [])
 	if raw_frames.is_empty():
 		return
 
-	if mid != _motion_id:
+	var session_changed := mid != _motion_id
+	if session_changed:
+		# 新会话：先把上一会话走出来的根位移"烧"进模型基础位置，再重置
+		# 会话原点。否则新会话从 root=0 重新开始时 MotionAnchor 归零，
+		# 角色会瞬移回摆放点（go_to 走到目的地又弹回家、暂停/重连也会跳）。
+		_commit_motion_offset()
 		_motion_id = mid
 		_frames.clear()
 		_cursor = 0
-		_playhead = -1.0   # 首帧处理时重置到 start + preroll
+		_playhead = -1.0
 
 	for rf in raw_frames:
 		var q_flat: Array = rf.get("q", [])
-		if q_flat.size() < SOURCE_NAMES.size() * 4:
+		if q_flat.size() < _src_names.size() * 4:
 			continue
 		var rots: Array = []
-		rots.resize(SOURCE_NAMES.size())
-		for j in SOURCE_NAMES.size():
+		rots.resize(_src_names.size())
+		for j in _src_names.size():
 			var o := j * 4
 			rots[j] = Quaternion(q_flat[o], q_flat[o + 1], q_flat[o + 2], q_flat[o + 3]).normalized()
 		var r: Array = rf.get("root", [0.0, 0.0, 0.0])
@@ -360,9 +459,22 @@ func on_frames(message: Dictionary) -> void:
 		if _playhead >= 0.0:
 			_playhead = maxf(_playhead, float(_frames[0]["t"]))
 
-	# 首帧 / 大断流后重同步：直接跳到新数据起点（保留预滚）
+	# 首帧 / 大断流后重同步。
+	# 新会话（motion_id 变）**必须从这批的第一帧开始播**：以前 adaptive 流
+	# 一律把播放头放到"最新帧 − 15"，新会话第一批 60 帧时直接跳过前 0.5s
+	# 的位移——真机表现就是"开始走的前几步瞬移、后面正常"（跳过的 0.5s 里
+	# root 已经走了 ~1m，MotionAnchor 一步到位）。断流重同步仍用尾部回退
+	# 保缓冲：那是同一会话掉帧，必须追赶。
 	if _playhead < 0.0 or (_frames.size() > 0 and float(_frames[0]["t"]) > _playhead + _fps * 3.0):
-		_playhead = float(_frames[0]["t"]) + PREROLL_FRAMES
+		_commit_motion_offset()   # 大断流重同步：位置不丢
+		if _adaptive:
+			if session_changed:
+				_playhead = float(_frames[0]["t"])   # 新会话：从第一帧播
+			else:
+				var newest := float(_frames[_frames.size() - 1]["t"])
+				_playhead = maxf(float(_frames[0]["t"]), newest - TARGET_LEAD_FRAMES)
+		else:
+			_playhead = float(_frames[0]["t"]) + PREROLL_FRAMES
 		_cursor = 0
 		_root_origin = _frames[0]["pos"]
 		if _frames[0]["feet"] != null:
@@ -377,8 +489,7 @@ func on_stop() -> void:
 	_motion_id = -1
 	_playhead = -1.0
 	active = false
-	if _model_stage != null:
-		_model_stage.set_motion_offset(Vector3.ZERO)   # 根位移归零（模型回锚点）
+	_commit_motion_offset()   # 停流也保留当前位置（不瞬移回摆放点）
 	if skeleton != null:
 		for g_idx in _apply_order:
 			skeleton.reset_bone_pose(g_idx)   # 停流时回 rest（硬切；后续可改渐变）
@@ -394,8 +505,7 @@ func exit_npz_loop() -> void:
 	_motion_id = -1
 	_playhead = -1.0
 	active = false
-	if _model_stage != null:
-		_model_stage.set_motion_offset(Vector3.ZERO)
+	_commit_motion_offset()
 	if skeleton != null:
 		for g_idx in _apply_order:
 			skeleton.reset_bone_pose(g_idx)
@@ -403,23 +513,25 @@ func exit_npz_loop() -> void:
 
 # ------------------------------------------------------- npz 调试回放 ----
 
-## 读 generate.py 格式的 .npz（ZIP 内 .npy，无 batch 维）并循环播放。
-## 走与实时流完全相同的缓冲/插值/重定向路径，用于对照 viser 排查映射问题；
-## 调试期间实时流消息（set_motion_frames/motion_stop）被忽略。
+## 读 SOMA delta npz（ZIP 内 .npy，无 batch 维；soma_frames.save_delta_npz 格式：
+## rot_deltas [T,23,4] / root_positions [T,3] / feet [T,2,3] 可选 / fps）并循环播放。
+## npz 存的就是与服务端流同语义的 23 驱动骨"T-pose→当前"世界增量，直接入缓冲，
+## 走与实时流完全相同的插值/重定向/腿 IK 路径；调试期间实时流消息被忽略。
 func load_npz_loop(path: String) -> bool:
 	var npy := _read_npz(path)
-	if not npy.has("global_rot_mats") or not npy.has("root_positions"):
-		push_warning("ArdyMotionClient: npz 缺 global_rot_mats/root_positions: %s" % path)
+	if not npy.has("rot_deltas") or not npy.has("root_positions"):
+		push_warning("ArdyMotionClient: npz 缺 rot_deltas/root_positions: %s" % path)
 		return false
-	var shape: Array = npy["global_rot_mats"]["shape"]
-	if shape.size() != 4 or int(shape[1]) != SOURCE_NAMES.size():
-		push_warning("ArdyMotionClient: npz 形状异常 %s（期望 [T,27,3,3]）" % str(shape))
+	var shape: Array = npy["rot_deltas"]["shape"]
+	if shape.size() != 3 or int(shape[1]) != _src_names.size():
+		push_warning("ArdyMotionClient: npz 形状异常 %s（期望 [T,%d,4]）"
+			% [str(shape), _src_names.size()])
 		return false
 	var n_frames := int(shape[0])
-	var data: PackedFloat32Array = npy["global_rot_mats"]["data"]
+	var data: PackedFloat32Array = npy["rot_deltas"]["data"]
 	var roots: PackedFloat32Array = npy["root_positions"]["data"]
-	var has_pj: bool = npy.has("posed_joints")
-	var pj: PackedFloat32Array = npy["posed_joints"]["data"] if has_pj \
+	var has_feet: bool = npy.has("feet")
+	var feet_data: PackedFloat32Array = npy["feet"]["data"] if has_feet \
 		else PackedFloat32Array()
 	_fps = float(npy["fps"]["data"][0]) \
 		if npy.has("fps") and npy["fps"]["data"].size() > 0 else 20.0
@@ -427,24 +539,20 @@ func load_npz_loop(path: String) -> bool:
 	_frames.clear()
 	for f in n_frames:
 		var rots: Array = []
-		rots.resize(SOURCE_NAMES.size())
-		for j in SOURCE_NAMES.size():
-			var base := (f * SOURCE_NAMES.size() + j) * 9
-			# numpy 行主序 [m00..m22] -> Godot Basis 按列轴构造 -> 四元数
-			var basis := Basis(
-				Vector3(data[base], data[base + 3], data[base + 6]),
-				Vector3(data[base + 1], data[base + 4], data[base + 7]),
-				Vector3(data[base + 2], data[base + 5], data[base + 8]))
-			rots[j] = basis.get_rotation_quaternion().normalized()
+		rots.resize(_src_names.size())
+		for j in _src_names.size():
+			var base := (f * _src_names.size() + j) * 4
+			rots[j] = Quaternion(data[base], data[base + 1], data[base + 2],
+				data[base + 3]).normalized()
 		var o := f * 3
-		# 脚踝世界坐标（IK 用）：posed_joints 每帧 81 个 float，[骨*3+轴]。
-		# 无 posed_joints 的 npz（如姿势编辑器导出）feet=null，IK 跳过、
-		# 腿走纯旋转传递——不能退化成零向量，否则 IK 会把踝钉回 rest。
+		# 踝世界坐标（IK 用）：feet 每帧 6 个 float [L(3), R(3)]。
+		# 无 feet 的 npz（姿势编辑器未开 FK 时）feet=null，IK 跳过、腿走纯旋转
+		# 传递——不能退化成零向量，否则 IK 会把踝钉回 rest。
 		var feet = null
-		if has_pj:
-			var pbase := f * 81
-			feet = [Vector3(pj[pbase + 75], pj[pbase + 76], pj[pbase + 77]),   # 25 LeftFoot
-				Vector3(pj[pbase + 63], pj[pbase + 64], pj[pbase + 65])]       # 21 RightFoot
+		if has_feet:
+			var fb := f * 6
+			feet = [Vector3(feet_data[fb], feet_data[fb + 1], feet_data[fb + 2]),
+				Vector3(feet_data[fb + 3], feet_data[fb + 4], feet_data[fb + 5])]
 		_frames.append({"t": f, "pos": Vector3(roots[o], roots[o + 1], roots[o + 2]),
 			"rots": rots, "feet": feet})
 
@@ -530,23 +638,23 @@ func _np_header_field(header: String, prefix: String, suffix: String) -> String:
 
 # ------------------------------------------------ 姿势编辑器（同步/导出） ----
 
-## 编辑器姿势同步：从各 src 主目标骨（DEF-*）的当前全局反解 R_T，再按播放公式
-##   G_T(sub) = R_T · R_swing(sub) · G_S(sub)
-## 重写附属目标骨（ORG-*/MCH-*/EXTRA）。注意附属骨**不是**对齐到主目标的全局——
-## 每根目标骨都有自己的 rest 框架（头发挂在 MCH 链，Rigify 的 MCH rest 与 DEF
-## rest 朝向不同），必须套自己的 rest/swing；rest 状态下本函数必须是零操作
-## （pose 回 rest），否则一进编辑器头发/衣物锚点就被扭歪。锚点机制与
-## process_motion 完全一致，前提同样是主目标骨已由编辑器按用户输入摆好。
+## 编辑器姿势同步：从各 src 主目标骨（DEF-*）的当前全局反解源增量
+##   q(src) = G_T(prim) · T(prim)⁻¹
+## 再按播放公式 G_T(sub) = q(src) · T(sub) 重写附属目标骨（ORG-*/MCH-*/tweak）。
+## 注意附属骨**不是**对齐到主目标的全局——每根目标骨都有自己的 rest 框架
+## （头发挂在 MCH 链，Rigify 的 MCH rest 与 DEF rest 朝向不同），必须套自己的
+## T-pose 帧；rest 状态下本函数必须是零操作（pose 回 rest），否则一进编辑器
+## 头发/衣物锚点就被扭歪。锚点机制与 process_motion 完全一致，前提同样是主目标
+## 骨已由编辑器按用户输入摆好。
 func sync_from_primary_targets() -> void:
 	var rt_of: Array = []
-	rt_of.resize(SOURCE_NAMES.size())
-	for src_i in SOURCE_NAMES.size():
+	rt_of.resize(_src_names.size())
+	for src_i in _src_names.size():
 		var prim: int = _primary_of_src[src_i]
 		if prim < 0:
 			continue
 		rt_of[src_i] = skeleton.get_bone_global_pose(prim).basis \
-			* _rest_global_basis[prim].inverse() \
-			* Basis(_tpose_fix.get(prim, Quaternion.IDENTITY)).inverse()
+			* _tpose_of(prim).inverse()
 	_gT_frame.clear()
 	for g_idx in _apply_order:
 		var src_i: int = _src_of_gidx[g_idx]
@@ -554,9 +662,7 @@ func sync_from_primary_targets() -> void:
 		if prim < 0 or g_idx == prim:
 			_gT_frame[g_idx] = skeleton.get_bone_global_pose(g_idx).basis
 			continue
-		var gT: Basis = Basis(rt_of[src_i]) \
-			* Basis(_tpose_fix.get(g_idx, Quaternion.IDENTITY)) \
-			* _rest_global_basis[g_idx]
+		var gT: Basis = Basis(rt_of[src_i]) * _tpose_of(g_idx)
 		var anc: int = _anchor_ancestor[g_idx]
 		var anchor_basis: Basis = (_gT_frame[anc] if anc >= 0 else Basis.IDENTITY) \
 			* _anchor_path[g_idx]
@@ -565,22 +671,19 @@ func sync_from_primary_targets() -> void:
 		_gT_frame[g_idx] = gT
 
 
-## 编辑器导出：反解各 src 的 ardy 全局旋转 R_T。播放公式为
-##   G_T = R_T · R_swing · G_S   （process_motion 里的 Basis 复合，矩阵语义）
-## 故反解 R_T = G_T · G_S⁻¹ · R_swing⁻¹，G_T 取主目标骨当前全局（骨架系，不含
-## 节点变换）。返回按 SOURCE_NAMES 顺序的 27 个四元数；无目标的 src（Hips、
-## HandEnd/Thumb1）为单位阵。
+## 编辑器导出：反解各 src 的源增量 q = G_T · T⁻¹（G_T 取主目标骨当前全局，
+## 骨架系，不含节点变换）。返回按 _src_names 顺序的 23 个四元数（= SOMA delta
+## 语义，npz 的 rot_deltas 直接用）；未映射 src 为单位阵。
 func export_source_rotations() -> Array:
 	var rots: Array = []
-	rots.resize(SOURCE_NAMES.size())
-	for src_i in SOURCE_NAMES.size():
+	rots.resize(_src_names.size())
+	for src_i in _src_names.size():
 		var prim: int = _primary_of_src[src_i]
 		if prim < 0:
 			rots[src_i] = Quaternion.IDENTITY
 			continue
 		var rt: Basis = skeleton.get_bone_global_pose(prim).basis \
-			* _rest_global_basis[prim].inverse() \
-			* Basis(_tpose_fix.get(prim, Quaternion.IDENTITY)).inverse()
+			* _tpose_of(prim).inverse()
 		rots[src_i] = rt.get_rotation_quaternion().normalized()
 	return rots
 
@@ -591,7 +694,25 @@ func process_motion(delta: float) -> void:
 	if skeleton == null or _frames.is_empty():
 		active = false
 		return
-	_playhead += delta * _fps
+	# ---- 播放头推进：adaptive 流按缓冲余量闭环变速；其余恒定速率 ----
+	# 稳态目标 = TARGET_LEAD_FRAMES 帧余量。生产略慢 → 放慢播放吸收；略快 → 加速
+	# 排掉积压；余量见底 → 冻结播放头等下一批（**绝不跳帧追时间**，跳帧就是真机
+	# 看到的"瞬移"）。持续断粮超过 STALL_TIMEOUT_SEC 才认定停流，交回头部给注视。
+	var speed := 1.0
+	if _adaptive and not _loop_mode:
+		var newest := float(_frames[_frames.size() - 1]["t"])
+		var lead := newest - _playhead
+		if lead <= MIN_LEAD_FRAMES:
+			speed = 0.0
+			_stall_t += delta
+			if _stall_t > STALL_TIMEOUT_SEC:
+				active = false
+				return
+		else:
+			_stall_t = 0.0
+			var err: float = (lead - TARGET_LEAD_FRAMES) / TARGET_LEAD_FRAMES
+			speed = clampf(1.0 + err * 0.6, PLAYBACK_SPEED_MIN, PLAYBACK_SPEED_MAX)
+	_playhead += delta * _fps * speed
 	if _loop_mode and _frames.size() >= 2 and _playhead > float(_frames[_frames.size() - 1]["t"]):
 		_playhead = float(_frames[0]["t"])   # 循环回绕（root 原点不变，位移自然归零）
 		_cursor = 0
@@ -600,14 +721,15 @@ func process_motion(delta: float) -> void:
 	while not _loop_mode and _frames.size() >= 2 and float(_frames[1]["t"]) <= _playhead:
 		_frames.pop_front()
 		_cursor = maxi(_cursor - 1, 0)
-	# 缓冲耗尽：保持最后一帧姿势；持续耗尽则视为停流（让 look_at 接管头部）
-	if _frames.size() == 1 and float(_frames[0]["t"]) < _playhead - 1.0:
-		_stall_t += delta
-		if _stall_t > STALL_TIMEOUT_SEC:
-			active = false
-			return
-	elif _frames.size() > 1:
-		_stall_t = 0.0
+	# 老流（ardy）：缓冲耗尽保持最后一帧姿势；持续耗尽视为停流（让 look_at 接管头部）
+	if not _adaptive and not _loop_mode:
+		if _frames.size() == 1 and float(_frames[0]["t"]) < _playhead - 1.0:
+			_stall_t += delta
+			if _stall_t > STALL_TIMEOUT_SEC:
+				active = false
+				return
+		elif _frames.size() > 1:
+			_stall_t = 0.0
 
 	# 游标推进到 playhead 所在的插值区间 [frames[_cursor], frames[_cursor+1]]
 	_cursor = mini(_cursor, _frames.size() - 1)
@@ -628,29 +750,41 @@ func process_motion(delta: float) -> void:
 
 	# 根位移：整体作用于模型节点级 MotionAnchor（世界米 = ARDY 米 × 身高比例）。
 	# anchor 在缩放过的 imported_scene 之外，不能用骨骼局部的 scale 换算。
-	var world_factor: float = _model_stage.TARGET_MODEL_HEIGHT / ARDY_HUMAN_HEIGHT \
+	var world_factor: float = _model_stage.TARGET_MODEL_HEIGHT / SOMA_HUMAN_HEIGHT \
 		if _model_stage != null else 1.0
 	var root_delta: Vector3 = (root_pos - _root_origin) * world_factor
 	if LOCK_ROOT_XZ:
 		root_delta = Vector3(0.0, root_delta.y, 0.0)   # 原地动作：只保留蹲起/跳跃的升降
 	if _model_stage != null:
 		_model_stage.set_motion_offset(root_delta)
+		_applied_offset = root_delta
 
 	var _head_delta_ready := false
 	var _head_delta := Basis.IDENTITY   # 本帧头部限位的世界系修正增量
 
 	for g_idx in _apply_order:
-		if _look_owns_head and _look_driven.has(g_idx):
-			continue   # 注视接管期间动作不写头颈骨（look_at 每帧覆盖，避免打架）
-		var src_name: String = SOURCE_NAMES[_src_of_gidx[g_idx]]
-		var parent_g: int = _parent_of[g_idx]
+		var src_name: String = _src_names[_src_of_gidx[g_idx]]
 		var g_source: Quaternion = f0["rots"][_src_of_gidx[g_idx]]
 		if _frames.size() >= 2:
 			g_source = g_source.slerp(f1["rots"][_src_of_gidx[g_idx]], alpha)
-		# G_T = G_S · R_swing(差异链) · R_T；无补偿时 R_swing=单位阵。
-		# 全部用 Basis 复合（= 标准矩阵乘法，语义无歧义；四元数 * 的顺序别扭）。
-		var gT_basis: Basis = Basis(g_source) * Basis(_tpose_fix.get(g_idx, Quaternion.IDENTITY)) \
-			* _rest_global_basis[g_idx]
+		# G_T = q · T(b)：T(b) 是该骨的一致 T-pose 全局帧（父骨递推 + 局部最短
+		# 弧，扭转确定）。全用 Basis 复合（= 标准矩阵乘法，语义无歧义；四元数 *
+		# 的顺序别扭）。
+		var gT_basis: Basis = Basis(g_source) * _tpose_of(g_idx)
+		# 注视接管期间动作不写头颈骨的 pose（look_at 每帧覆盖，避免打架），
+		# 但 _gT_frame 必须照常更新：它是所有映射骨的锚点帧缓存，跳过写入会让
+		# "以头颈骨为锚祖先的骨"拿到陈旧/缺失的键（真机 Out of bounds 252 刷屏
+		# + process_motion 中断 + 上半身停更只剩根位移 = 模型滑行瞬移的根因）。
+		if _look_owns_head and _look_driven.has(g_idx):
+			# 注视全权接管：头颈链必须和"未接入动作"时**完全同一套骨、同一个
+			# rest 姿态**。只写 _gT_frame 不够——Neck1（DEF/ORG-spine.003）
+			# 不在 look 的写入集里（HEAD_SYNC_BONES 是 .004/.005/MCH），留下
+			# 动作写的前倾/侧弯脖子，look 的转头就会以歪脖子为支点：抬头时
+			# 后脑/头顶插进胸口（真机"头嵌入身体"）。这里每帧把动作驱动过的
+			# 头颈骨复位到 rest，随后 look_at 再按它自己的骨集写（等价无动作）。
+			_gT_frame[g_idx] = gT_basis
+			skeleton.reset_bone_pose(g_idx)
+			continue
 
 		# 头部限位：以 DEF 头骨为探针，在"胸口 × rest 头姿"坐标系里先限总摆角
 		# 再限欧拉分量（对齐 look_at 包络），得出一个世界系修正增量，统一应用到
@@ -658,7 +792,7 @@ func process_motion(delta: float) -> void:
 		# rest 姿势零修正；look_at 接管期间跳过（注视有自己的限位）；npz 循环回放
 		# 期间也跳过——离线 npz 是用户选定的内容，与 pose_editor 回放保持一致。
 		var clamp_active := head_clamp_enabled and not _loop_mode and not _look_owns_head
-		if src_name == "Spine3" and g_idx == _chest_idx \
+		if src_name == _chest_src_name and g_idx == _chest_idx \
 				and clamp_active and _head_probe_idx >= 0:
 			var gs_head: Quaternion = f0["rots"][_src_of_gidx[_head_probe_idx]]
 			if _frames.size() >= 2:
@@ -669,9 +803,17 @@ func process_motion(delta: float) -> void:
 			gT_basis = _head_delta * gT_basis
 
 		# 锚点：最近映射祖先的本帧全局 × 沿途 rest 旋转积；无映射祖先时 path
-		# 已是从骨架根到父骨的完整 rest 链（其上方全部静止）
+		# 已是从骨架根到父骨的完整 rest 链（其上方全部静止）。
+		# _gT_frame 理论上恒有键（跳过骨也更新），这里防御性退化到 rest 帧
+		# 并打一次诊断（缺键意味着上游有时序洞，宁可姿势退 rest 也不中断
+		# process_motion——中断会让炸点之后的所有骨骼停更）。
 		var anc: int = _anchor_ancestor[g_idx]
-		var anchor_basis: Basis = (_gT_frame[anc] if anc >= 0 else Basis.IDENTITY) \
+		if anc >= 0 and not _gT_frame.has(anc):
+			if not _anchor_missing_warned:
+				_anchor_missing_warned = true
+				push_warning("ArdyMotionClient: 锚点帧缺失 anc=%d g_idx=%d src=%s look_owns_head=%s —— 退化 rest 帧（一次性诊断）"
+						% [anc, g_idx, src_name, _look_owns_head])
+		var anchor_basis: Basis = (_gT_frame[anc] if (anc >= 0 and _gT_frame.has(anc)) else Basis.IDENTITY) \
 			* _anchor_path[g_idx]
 		var pose_basis: Basis = anchor_basis.inverse() * gT_basis
 		skeleton.set_bone_pose_rotation(g_idx, pose_basis.get_rotation_quaternion().normalized())
@@ -687,7 +829,7 @@ func process_motion(delta: float) -> void:
 	if not _leg_ik.is_empty() and f0["feet"] != null \
 			and (_frames.size() < 2 or f1["feet"] != null):
 		var model_scale: float = _model_stage.model_scale if _model_stage != null else 1.0
-		var wfactor: float = _model_stage.TARGET_MODEL_HEIGHT / ARDY_HUMAN_HEIGHT \
+		var wfactor: float = _model_stage.TARGET_MODEL_HEIGHT / SOMA_HUMAN_HEIGHT \
 			if _model_stage != null else 1.0
 		var k := wfactor / model_scale   # ardy 米 -> 骨架（GLB）单位
 		for side in ["L", "R"]:
@@ -772,9 +914,7 @@ func _aligned_swing(a_from: Vector3, a_to: Vector3) -> Quaternion:
 ## 以 DEF 头骨为探针：先限"头相对胸口的 rest 增量"的总摆角，再按 look_at 包络
 ## （yaw/pitch/roll）限欧拉分量；未超限时返回单位阵。
 func _compute_head_clamp_delta(chest_gT: Basis, gS_head: Quaternion) -> Basis:
-	var gT_probe: Basis = Basis(gS_head) \
-		* Basis(_tpose_fix.get(_head_probe_idx, Quaternion.IDENTITY)) \
-		* _rest_global_basis[_head_probe_idx]
+	var gT_probe: Basis = Basis(gS_head) * _tpose_of(_head_probe_idx)
 	var rel: Basis = chest_gT.inverse() * gT_probe
 	var excess: Basis = _head_rel_rest[_head_probe_idx].inverse() * rel
 	var q: Quaternion = excess.get_rotation_quaternion()
@@ -794,3 +934,4 @@ func _compute_head_clamp_delta(chest_gT: Basis, gS_head: Quaternion) -> Basis:
 		excess = Basis.from_euler(c, EULER_ORDER_YXZ)
 	# 世界系增量：使 gT_probe -> chest · rel_rest · excess_clamped
 	return chest_gT * excess * _head_rel_rest[_head_probe_idx].inverse() * chest_gT.inverse()
+

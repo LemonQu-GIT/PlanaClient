@@ -49,10 +49,22 @@ const BONE_ALIASES := {
 const FINGERS := ["f_index", "f_middle", "f_ring", "f_pinky", "thumb"]
 
 # 头部转头机制（与 character_controller.gd 的实现保持一致）：
-# MCH-ROT-neck 是转头主骨（其子级包含 head，head 只带动头发/装饰），
+# MCH-ROT-neck 是转头主骨（其子级包含 head，head 带动头发/装饰），
 # ORG-spine.004 / DEF-spine.004 是真正控制头颈的脊柱骨骼，需与转头角同步。
+# DEF/ORG-spine.005 是颈部皮肤/头骨段，也要同步。
+# **MCH-ROT-head 必须在同步集里**（实锤 _diag_face_look.gd + _diag_head_weights.gd）：
+# Face 网格 78% 蒙皮在 **DEF-spine.006** 上，而 .006 挂在
+# MCH-ROT-neck→neck→MCH-ROT-head→head 之下——脸不是跟 DEF .005，而是跟 MCH
+# 控制链。只写 .004/.005 时，动作流每帧写进 MCH-ROT-head 的"头部姿态"残留在
+# 脸上，look 的转角又叠在它上面 ⇒ 真机"接入 ardy 后始终拿下巴看人"（实测脸
+# 偏 68°）；单独跑 look（无动作）时 MCH-ROT-head 是 rest 所以正常。把 look 增量
+# 也写进 MCH-ROT-head 后，整颗头（脸/五官/头发）刚性跟随 look，偏差回到 3.5°
+# 的固定标定残差。
+# 动作流接管头颈时这些骨归 ardy_motion_client 写（HEAD_BONES 互斥），
+# 两侧集合覆盖同一条链。
 const HEAD_BONE := "MCH-ROT-neck"
-const HEAD_SYNC_BONES := ["ORG-spine.004", "DEF-spine.004"]
+const HEAD_SYNC_BONES := ["ORG-spine.004", "DEF-spine.004",
+		"ORG-spine.005", "DEF-spine.005", "MCH-ROT-head"]
 const HEAD_FORWARD_AXIS := Vector3(0, -1, 0)  # MCH-ROT-neck 局部“脸朝向”轴
 
 # 眼球驱动骨（注意不是 eye.L/R：眼球网格节点刚性挂在 MCH-eye.* 之下，

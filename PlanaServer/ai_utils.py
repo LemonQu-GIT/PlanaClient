@@ -524,6 +524,34 @@ def build_control_prompt(char=None, registry=None) -> str:
   hand/Lhand/Rhand 适合用户举起手展示东西、做手势时使用。
   world:<物体名> 使用[房间记忆]里显示的名字（如 水杯、键盘、iPad），她会转头看向那个东西被记住的位置；东西移动后需要重新下发，看完切回gaze。找不到该物体时会保持原视线。
   up/down/left/right 适合用户让你看某个方向时使用，你应当在可能时优先使用world:<物体名>而不是up/down/left/right；""")
+    if char.perceives_ar:
+        blocks.append(
+            f"""- motion: 控制{name}的全身动作（身体语言），格式为{{"action": "motion", "prompt": "a cute girl waving hands"}}。
+  prompt 必须是英文，并且必须以 "a cute girl" 作为主语开头，例如：
+  "a cute girl waving hands happily"、"a cute girl jumping in place with joy"、
+  "a cute girl twirling around playfully"、"a cute girl stretching her arms lazily"。
+  只描述身体动作本身（挥手/跳跃/跳舞/伸懒腰/跺脚/点头…），不要写表情和台词。
+  动作会立刻开始并一直保持，直到你下一次下发 motion；想让她安静下来就发
+  "a cute girl standing idle, relaxed, breathing softly"。
+  motion 适合与 chat/expression 搭配（比如开心说话时配上蹦蹦跳跳），平常闲着
+  也可以偶尔换个小动作让身体看起来更活；不要连续多轮重复同一个动作。""")
+    if char.perceives_ar:
+        blocks.append(
+            f"""- waypoint: 把{name}现在站的位置记成一个名字，以后可以让她走回这里。
+  格式为{{"action": "waypoint", "name": "门口"}}。
+  使用时机：老师说"记住这个位置/以后你就坐在这里/这里是你放伞的地方"，并且
+  老师刚把{name}移动/摆放到那个位置之后。名字用老师说的叫法（如 门口、床边、
+  书桌前）。重复记录同一个名字会覆盖旧位置。
+- go_to: 让{name}真的走过去（身体会一步步走到目标附近停下）。
+  格式为{{"action": "go_to", "target": "门口"}}；"user" 表示走到老师面前。
+  target 用[记住的位置]里列出的名字或 "user"。走到后程序会通知你结果，到时候再
+  用 chat 说话（走路期间不要聊天，走到了再说）。老师说"过来/到门口去/站到
+  床边"这类要她移动的请求时用；纯聊天不要乱走。
+  重要：老师说要去某个地方时，你**必须真的发 go_to 行为**——没有发过 go_to
+  就不要在 chat 里声称"尝试过了/走失败了"，程序不会替你走路，那样说是在撒谎。
+- recenter: 让{name}直接回到老师最后一次摆放她的位置（"回家"），格式为
+  {{"action": "recenter"}}。她走丢了、走得太远、或老师说"回来吧/回来/站回原来的
+  地方"时用；这是瞬间归位的兜底，不是走路，所以只有确实需要回原位时才用。""")
     blocks.append(
         f"""- digital: 把一件事交给你的"数字身体"——电脑里的另一个你，会调用工具真的去做，做完再回来向你汇报。
   格式为{{"action": "digital", "kind": "observe|code|system", "title": "一句话标题", "prompt": "给执行体的完整任务描述"}}。

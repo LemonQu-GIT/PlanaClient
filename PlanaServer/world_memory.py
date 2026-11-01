@@ -89,6 +89,7 @@ class WorldMemory:
         self.last_marker_valid = False
         self.last_marker_id = ""
         self.last_marker_transform = None
+        self.last_model_pose = None   # Godot 上报的模型位姿快照（on_model_pose 写）
         self.last_target_error = ""
         self._last_note_ts = 0.0
         self._last_status_note_ts = 0.0
@@ -145,16 +146,98 @@ class WorldMemory:
                 "scans": 0,
                 "entities": {},
                 "changes": [],
+                "waypoints": {},
             }
             rooms[room_id] = room
         room.setdefault("entities", {})
         room.setdefault("changes", [])
         room.setdefault("scans", 0)
+        room.setdefault("waypoints", {})
         if not isinstance(room["entities"], dict):
             room["entities"] = {}
         if not isinstance(room["changes"], list):
             room["changes"] = []
+        if not isinstance(room["waypoints"], dict):
+            room["waypoints"] = {}
         return room
+
+    # ------------------------------------------------ waypoints（记住的位置）----
+
+    def on_model_pose(self, p: list, fwd: list, user: list) -> None:
+        """缓存 Godot 上报的模型位姿（ARKit 世界系，米；约 10Hz）。
+
+        p=模型脚底（含 ardy 根位移），fwd=模型前方地面单位向量，
+        user=用户头部（ARKit 相机）。waypoint 记录与 go_to 导航都吃这份快照。
+        """
+        try:
+            self.last_model_pose = {
+                "p": [float(v) for v in p[:3]],
+                "fwd": [float(v) for v in fwd[:3]],
+                "user": [float(v) for v in user[:3]],
+                "ts": time.time(),
+            }
+        except (TypeError, ValueError, IndexError):
+            pass
+
+    def _pose_room(self, require_fresh: float = 3.0):
+        """((R, origin), model_p_marker) —— yolo_geo 的房间变换 + marker 系下的
+        模型脚底；位姿不新鲜/无 marker 返 None。"""
+        pose = getattr(self, "last_model_pose", None)
+        if not pose or time.time() - float(pose.get("ts", 0)) > require_fresh:
+            return None
+        if not self.last_marker_transform:
+            self.refresh_marker()
+        if not self.last_marker_transform:
+            return None
+        try:
+            rk = yolo_geo.room_from_marker(self.last_marker_transform)
+            p = yolo_geo.to_room(pose["p"], rk)
+        except (ValueError, KeyError, TypeError):
+            return None
+        return rk, [float(v) for v in p]
+
+    def record_waypoint(self, name: str) -> str | None:
+        """把模型当前位置记成名字（marker 系存 world.json waypoints）。
+
+        返回 None=成功；否则返回错误说明（给 LLM/日志）。
+        """
+        name = str(name).strip()
+        if not name:
+            return "没有给位置起名字"
+        got = self._pose_room()
+        if got is None:
+            pose = getattr(self, "last_model_pose", None)
+            if not pose or time.time() - float(pose.get("ts", 0)) > 3.0:
+                return "现在拿不到角色的位置（串流没开？）"
+            return "现在没有房间标记的位姿，定不了坐标"
+        room_id = self.room_id or self.last_marker_id
+        if not room_id:
+            return "没有房间标记，定不了坐标"
+        _, p = got
+        room = self._room(room_id)
+        room["waypoints"][name] = {"pos": p, "created": time.time()}
+        self.save()
+        return None
+
+    def waypoint_arkit(self, name: str) -> list | None:
+        """名字 -> 当前会话 ARKit 世界坐标（go_to 导航用）；没有返回 None。
+
+        marker transform 缺失时先按需补一次（服务刚重启还没扫描过的场景，
+        与 target_arkit 同款兜底）。
+        """
+        name = str(name).strip()
+        room = self.data.get("rooms", {}).get(self.room_id) or {}
+        wp = (room.get("waypoints") or {}).get(name)
+        if not wp:
+            return None
+        if not self.last_marker_transform and not self.refresh_marker():
+            return None
+        try:
+            rk = yolo_geo.room_from_marker(self.last_marker_transform)
+            point = yolo_geo.from_room(wp["pos"], rk)
+        except (ValueError, KeyError, TypeError):
+            return None
+        return [float(v) for v in point]
 
     # ------------------------------------------------------ 触发条件 ----
 
@@ -524,13 +607,13 @@ class WorldMemory:
         if not self.room_id:
             return ""
         room = self.data.get("rooms", {}).get(self.room_id)
-        if not isinstance(room, dict) or not room.get("entities"):
+        if not isinstance(room, dict):
             return ""
         prefix = ""
         if not self.last_marker_valid:
             prefix = ("[房间记忆] 本次启动还没看到房间标记，以下位置来自上次，"
                       "只能当作参考，不要主动断言“就在这里”。\n")
-        entities = sorted(room["entities"].values(),
+        entities = sorted((room.get("entities") or {}).values(),
                           key=lambda e: e.get("last_seen", 0),
                           reverse=True)
         entities = [e for e in entities
@@ -551,7 +634,8 @@ class WorldMemory:
                 bits.append(f"，{near[0]}旁边约{near[1]:.1f}m")
             bits.append(f"，最后看到 {_hm(float(entity.get('last_seen', 0)))}")
             lines.append("".join(bits))
-        if not lines:
+        waypoints = room.get("waypoints") or {}
+        if not lines and not waypoints:
             return ""
         text = "[房间记忆（桌面标记坐标系；你对这些东西的位置有记忆）]\n" + \
             "\n".join(lines)
@@ -569,6 +653,11 @@ class WorldMemory:
                 else:
                     text += (f"- 新看到 {label}"
                              f"（{_hm(float(change.get('t', 0)))}）\n")
+        waypoints = room.get("waypoints") or {}
+        if waypoints:
+            names = "、".join(waypoints.keys())
+            text += (f"\n[记住的位置（老师带你摆好的点，go_to 可以走过去）]："
+                     f"{names}\n")
         return (prefix + text).strip()
 
     def _nearest(self, entity: dict,

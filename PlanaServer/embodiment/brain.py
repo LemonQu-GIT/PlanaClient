@@ -15,7 +15,7 @@ import traceback
 from datetime import datetime
 
 import ai_utils
-from relay import ardy_motion, events
+from relay import events
 from relay.brain_console import brain as _brain, short as _short
 from relay.config_util import load_config
 
@@ -147,6 +147,7 @@ class Brain:
             pending_user_msg = None
             this_round_head_pat = False
             this_round_poke = False
+            this_round_nav = None
             if sees_ar:
                 if this_round_user_msg is None:
                     this_round_user_msg = events.pop_user_message()
@@ -154,16 +155,19 @@ class Brain:
                 pending_head_pat = False
                 this_round_poke = pending_poke or events.pop_poke()
                 pending_poke = False
+                this_round_nav = events.pop_nav_done()
             channel_trigger = cr.take_trigger()
 
             user_triggered = this_round_user_msg is not None
             head_pat_triggered = bool(this_round_head_pat)
             poke_triggered = bool(this_round_poke)
+            nav_triggered = this_round_nav is not None
             schedule_run = self._due_schedule()
             channel_kind = (channel_trigger or {}).get("kind", "")
 
             has_trigger = bool(user_triggered or head_pat_triggered
-                               or poke_triggered or channel_trigger or schedule_run)
+                               or poke_triggered or nav_triggered
+                               or channel_trigger or schedule_run)
             # 手机/桌面都不在，又没有外部触发：她不主动说话（说了也没人听），
             # 但数字身体仍在另一个循环里干活，这里只保持待机、不烧 token。
             if not has_trigger and mode == "away":
@@ -223,6 +227,8 @@ class Brain:
                     trigger_kind = "head_pat"
                 elif poke_triggered:
                     trigger_kind = "poke"
+                elif nav_triggered:
+                    trigger_kind = "nav_done"
                 elif channel_kind == "email":
                     trigger_kind = "email"
                     source = "email"
@@ -323,6 +329,37 @@ class Brain:
                     console.stage("✓", "INPUT", "戳一戳事件")
                     assembled_content = (
                         f"现在是 {now}。用户伸出食指戳了戳你的脸。请根据画面判断你的行为。"
+                        + visual_hint)
+                elif trigger_kind == "nav_done":
+                    no_respond_loops = 0
+                    nav = this_round_nav or {}
+                    nav_ok = bool(nav.get("ok"))
+                    nav_target = str(nav.get("target", ""))
+                    if nav_ok:
+                        console.stage("✓", "INPUT", f"导航到达：{nav_target}")
+                        nav_note = (f"你刚刚走到了「{nav_target}」，导航完成。"
+                                    f"如果老师在场，可以自然地汇报或打招呼。")
+                    else:
+                        reason_map = {
+                            "no-waypoint": "现在拿不到房间标记的位姿"
+                                           "（标记不在画面里或没扫描到），"
+                                           "定不了位置坐标",
+                            "timeout": "走了很久还没到（可能被挡住或太远）",
+                            "overrun": "走过头/超出安全距离，已经停下（怕走出房间）",
+                            "no-progress": "走着走着靠近不了目标（可能被挡住或方向不对）",
+                            "no-relay": "动作通道断了",
+                            "stopped": "被中途停止",
+                            "stale-pose": "拿不到自己的实时位置",
+                            "ardy-offline": "动作服务没在运行",
+                            "no-world": "世界记忆没就绪",
+                        }
+                        why = reason_map.get(str(nav.get("reason", "")),
+                                             str(nav.get("reason", "")))
+                        console.stage("✗", "INPUT", f"导航失败：{nav_target}（{why}）")
+                        nav_note = (f"你刚才试着走到「{nav_target}」但没有成功"
+                                    f"（{why}）。如实告诉老师即可。")
+                    assembled_content = (
+                        f"现在是 {now}。{nav_note}请根据画面判断你的行为。"
                         + visual_hint)
                 elif trigger_kind == "email":
                     no_respond_loops = 0
@@ -496,6 +533,17 @@ class Brain:
                 digital_block = rt.digital_block()
                 if digital_block:
                     assembled_content += f"\n\n{digital_block}"
+                # 可去位置（waypoints）：无条件注入，防 LLM 忘记自己能走/编造
+                # "尝试过但失败"（真机教训：go_to 没发却 chat 说位置偏差）
+                if sees_ar:
+                    _wm = getattr(mind, "world", None)
+                    _wps = list((_wm.data.get("rooms", {})
+                                 .get(_wm.room_id, {})
+                                 .get("waypoints") or {}).keys()) if _wm else []
+                    if _wps:
+                        assembled_content += (
+                            "\n[记住的位置（可以 go_to 走过去）]："
+                            + "、".join(_wps))
                 # 有 AR 画面的角色靠画面看房间；没有身体的角色（阿罗娜）
                 # 直接读共享的房间记忆（普拉娜看到后写进去的那份）。
                 room_block = mind.world_chat_block() \
@@ -815,9 +863,45 @@ class Brain:
                                 prompt = task.get("prompt")
                                 if prompt:
                                     last_activity_time = now_time
+                                    text = await actions.set_motion(str(prompt))
                                     console.stage("→", "ACTION",
-                                                  f"motion {_short(prompt, 60)}")
-                                    await ardy_motion.set_prompt(str(prompt))
+                                                  f"motion {_short(text, 60)}")
+                            elif action == "waypoint":
+                                if not sees_ar:
+                                    continue
+                                name = str(task.get("name", "")).strip()
+                                if not name:
+                                    continue
+                                last_activity_time = now_time
+                                error = await actions.record_waypoint(name)
+                                if error is None:
+                                    console.stage("→", "ACTION",
+                                                  f"waypoint 记住「{name}」")
+                                else:
+                                    console.stage("✗", "ACTION",
+                                                  f"waypoint「{name}」: {error}")
+                            elif action == "go_to":
+                                if not sees_ar:
+                                    continue
+                                target = str(task.get("target", "")).strip()
+                                if not target:
+                                    continue
+                                if actions.spawn_go_to(target):
+                                    last_activity_time = now_time
+                                    console.stage("→", "ACTION",
+                                                  f"go_to「{target}」（后台行走）")
+                                else:
+                                    console.stage("!", "ACTION",
+                                                  "go_to 忽略（导航进行中）")
+                            elif action == "recenter":
+                                if not sees_ar:
+                                    continue
+                                if await actions.recenter_position():
+                                    last_activity_time = now_time
+                                    console.stage("→", "ACTION", "recenter 回家")
+                                else:
+                                    console.stage("✗", "ACTION",
+                                                  "recenter 失败（Godot 不在线）")
                             elif action == "expression":
                                 if not self.char.has_face():
                                     continue

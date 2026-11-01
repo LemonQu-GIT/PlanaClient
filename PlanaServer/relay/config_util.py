@@ -21,7 +21,7 @@ DEFAULTS = {
         "host": "0.0.0.0",
         "port": 8765,
     },
-    # 传感器总线地址（hand_tracker.py / mocap_recorder.py 订阅相机帧用）
+    # 传感器总线地址（hand_tracker.py 等订阅相机帧用）
     "sensor": {
         "url": "ws://127.0.0.1:8765/sensor",
     },
@@ -67,6 +67,8 @@ DEFAULTS = {
     # ARDY 实时动作服务（ardy_api_server.py 独立进程）
     "ardy": {
         "home": r"E:\ardy",
+        # 模型昵称（registry）：soma = ARDY-SOMA-RP-30FPS-Horizon60（SOMA 直发）
+        "model": "soma",
         "api_host": "127.0.0.1",
         "api_port": 8766,
         "api_url": "http://127.0.0.1:8766",
@@ -76,6 +78,28 @@ DEFAULTS = {
                         "friendly and expressive body language"),
         # AI 主循环是否启动随机动作编排（空闲时随机跳跃/走动/跳舞/待机）
         "motion_choreography": True,
+    },
+    # MotionBricks 实时动作服务（motionbrick_api_server.py 独立进程，计划见
+    # motionbrick_plan.md；姿势驱动 inbetweening，idle/jog 行为映射到目标姿势）
+    "motionbrick": {
+        "home": r"E:\motionbricks",
+        "api_host": "127.0.0.1",
+        # 8766=ardy、8767=hand_tracker、8768=asr、8769=yolo，本服务用 8770
+        "api_port": 8770,
+        "send_fps": 30.0,
+        "jog_speed": 1.9,
+        # walk 行为的步速（m/s）；位移目标由 /behavior 的 delta 给出（米）
+        "walk_speed": 1.4,
+        # jog 走法：circle = 绕圈跑（默认，桌宠不会跑出画面）；straight = 一路向前
+        "jog_path": "circle",
+        "circle_radius": 1.5,
+        "circle_speed": 1.3,
+        # idle 姿势/动画：一段 SOMA delta npz（rot_deltas/root/feet，循环回放全部
+        # 帧，fps 取文件内字段）。默认 = 引擎自带 idle BVH 素材的 retarget 循环
+        # （_mb_dump_idle_clip.py 产出；生成器 idle 实测含胸/低头/朝向漂移——
+        # inbetweening 不保持静态 target，idle 循环素材才是正解）。
+        # 空 = 用 SOMA idle 片段生成。
+        "idle_pose_npz": "state/mb_idle_clip.npz",
     },
     # YOLO 检测服务（yolo_api.py 独立进程；server.py 进程不 import ultralytics）
     "yolo": {

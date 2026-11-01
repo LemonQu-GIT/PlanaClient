@@ -1,4 +1,4 @@
-"""现实世界身体的"动作层"：说话、表情、视线、头部注视、动作编排、离线动作回放。
+"""现实世界身体的"动作层"：说话、表情、视线、头部注视、动作出口、离线动作回放。
 
 这一层只关心**怎么表达**，不关心**要不要表达**（那由 embodiment/brain.py 的
 大脑与 runtime/router.py 的输出路由决定）。原来这些都堆在 ai_main.py 里，
@@ -9,7 +9,6 @@
         embodiment/brain.py    -> actions + runtime
 """
 import asyncio
-import random
 from pathlib import Path
 
 import ai_utils
@@ -18,12 +17,10 @@ from relay import (
     ardy_motion,
     audio_relay,
     control_channel,
+    events,
     tts_client,
 )
 from relay.brain_console import brain as _brain
-from relay.config_util import load_config
-
-config = load_config()
 
 LIP_SHAPE = "あ"            # 口型形态键（张嘴，expression_catalog.gd 中的真键）
 LIP_MAX = 0.7               # 口型强度上限
@@ -37,28 +34,20 @@ EXPR_FADE_SEC = 0.5         # expression 行为的表情渐变时长（秒），
 EYESIGHT_MODES = ("gaze", "idle", "up", "down", "left", "right",
                   "hand", "Lhand", "Rhand")
 
-# 动作编排池（英文 prompt：LLM2Vec 编码器英文最佳）。换动作在下一生成窗生效，
-# ardy 侧自然过渡不重启。走动会真的在摆放点附近走动（LOCK_ROOT_XZ=false）。
-MOTION_REPERTOIRE = [
-    "jumping in place joyfully, hopping on both feet with lively energy",
-    "walking around casually with a relaxed cheerful stride, strolling here and there",
-    "dancing happily, cute rhythmic dance with arm swings and hip sways",
-    "twirling around playfully, light dance steps, spinning with arms out",
-    "standing idle relaxed, subtle weight shifts, breathing softly, occasionally looking around",
-]
-MOTION_SWITCH_SEC_MIN = 18.0   # 每个动作的持续范围（秒），随机取值制造不规律感
-MOTION_SWITCH_SEC_MAX = 30.0
+# 动作出口（M1）：control LLM 在决策 JSON 的 motion 行为里自己写英文 prompt
+# （LLM2Vec 编码英文最佳），不再有本地编排池。换动作在下一生成窗生效，ardy 侧
+# 自然过渡不重启；走动会真的在摆放点附近走动（LOCK_ROOT_XZ=false）。
+MOTION_SUBJECT = "a cute girl"  # prompt 强制主语：模型只学过这类人称描述的动作
 
-# Godot 接入 /control 后自动循环播放的动捕 npz（mocap_recorder.py 产出，
-# 放 motions/ 下；*_fixed.npz 是 --repair 修过解算跳变帧的版本）。
-# 设为 None/"" 关闭"接入即播放"；resume_live_motion() 可退出。
+# Godot 接入 /control 后自动循环播放的动作 npz（SOMA delta 格式，放 motions/ 下，
+# generate_motion_offline.py 产出）。设为 None/"" 关闭"接入即播放"；resume_live_motion() 可退出。
 GODOT_CONNECT_NPZ = ""
 GODOT_CONNECT_DELAY_SEC = 1.0  # 等 Godot 场景/模型加载完再发播放命令
 
 _speak_lock = asyncio.Lock()   # 防止上一段还没说完下一轮又叠加推流
-_motion_task = None            # 动作编排任务引用（防 GC）
+_motion_prompt = None          # LLM 最近点名的动作 prompt（None=从未点名）
 _npz_connect_task = None       # "Godot 接入即播放 npz"看门任务引用（防 GC）
-_npz_playing = False           # Godot 正在循环播放离线动作 npz（编排/说话不切动作）
+_npz_playing = False           # Godot 正在循环播放离线动作 npz（说话不切动作）
 
 
 def _make_mouth_driver():
@@ -77,32 +66,138 @@ def _make_mouth_driver():
     return drive, rest
 
 
-async def _motion_choreography() -> None:
-    """动作编排：每 18~30 秒随机切换跳跃/走动/跳舞/待机。
+def _ensure_subject(prompt: str) -> str:
+    """动作 prompt 强制 "a cute girl" 主语：LLM 忘写时自动补上。"""
+    text = str(prompt).strip()
+    if not text.lower().startswith(MOTION_SUBJECT):
+        text = f"{MOTION_SUBJECT} {text}"
+    return text
 
-    说话期间跳过切换（动作由 speak 切到 TALK_PROMPT），说完由 speak
-    随机回到编排池，本任务只负责无语音时段的轮换。
+
+async def set_motion(prompt: str) -> str:
+    """LLM motion 行为出口：切换全身动作（英文 prompt，a cute girl 主语）。
+
+    动作下一窗生效并一直保持——LLM 是唯一的动作来源，没有本地兜底轮换；
+    说话时 speak 临时切 TALK_PROMPT，说完回到这里记住的动作。返回生效的
+    （补齐主语后的）prompt。
     """
-    last = None
-    while True:
-        try:
-            await asyncio.sleep(
-                random.uniform(MOTION_SWITCH_SEC_MIN, MOTION_SWITCH_SEC_MAX))
-            if _npz_playing or _speak_lock.locked():
-                continue   # npz 播放中/说话中：动作由对应流程控制，编排让位
-            # 内心世界的活力低时不去蹦跳跳舞（犯懒），其余照常随机轮换
-            world = inner_world.get_world()
-            pool = world.motion_filter(MOTION_REPERTOIRE) if world \
-                else MOTION_REPERTOIRE
-            choice = last
-            while choice == last:
-                choice = random.choice(pool)
-            last = choice
-            await ardy_motion.set_prompt(choice)
-            ai_utils.log(
-                f"embodiment: motion -> {choice[:48]}...", "INFO", save=False)
-        except Exception as error:
-            ai_utils.log(f"embodiment choreography error: {error}", "ERROR")
+    global _motion_prompt
+    text = _ensure_subject(prompt)
+    _motion_prompt = text
+    result = await ardy_motion.set_prompt(text)
+    if result is None:
+        ai_utils.log("embodiment: 动作没生效——ardy api server 不可达"
+                     "（python ardy_api_server.py）", "WARNING")
+    else:
+        ai_utils.log(f"embodiment: motion -> {text}", "INFO", save=False)
+    return text
+
+
+# ---------------------------------------------- 空间动作：waypoint / go_to ----
+
+def _world():
+    """世界记忆实例（inner_world.world）；未初始化返回 None。"""
+    inner = inner_world.get_world()
+    return getattr(inner, "world", None) if inner else None
+
+
+async def record_waypoint(name: str) -> str | None:
+    """waypoint 行为出口：把角色当前位置记成名字（"这里是门口"）。
+
+    坐标 = Godot model_pose 快照（ARKit 系）换算回 marker 系存 world.json。
+    成功返回 None，失败返回原因（brain 拿去 console 展示）。
+    """
+    world = _world()
+    if world is None:
+        return "世界记忆还没就绪"
+    error = await asyncio.to_thread(world.record_waypoint, name)
+    if error is None:
+        ai_utils.log(f"embodiment: waypoint '{name}' recorded", "INFO")
+    else:
+        ai_utils.log(f"embodiment: waypoint '{name}' failed: {error}",
+                     "WARNING", save=False)
+    return error
+
+
+_go_to_task = None   # 进行中的导航任务引用（防 GC + 防重入）
+
+
+def go_to_running() -> bool:
+    return _go_to_task is not None and not _go_to_task.done()
+
+
+async def _go_to_run(target: str) -> None:
+    """导航任务：查目标 -> 换算局部偏移 -> ardy 长轮询 -> 结果回投大脑。
+
+    目标 "user"=用户面前（ARKit 相机位置），其余为 waypoint 名。局部偏移
+    用的模型位姿/前方向量都来自 Godot 的 model_pose 快照（ARKit 系）。
+    """
+    import time as _time
+
+    world = _world()
+    if world is None:
+        ai_utils.log("embodiment: go_to 失败（no-world）", "WARNING")
+        events.push_nav_done(target, False, "no-world")
+        return
+    pose = getattr(world, "last_model_pose", None)
+    if target == "user":
+        p_target = list(pose["user"]) if pose else None
+    else:
+        p_target = await asyncio.to_thread(world.waypoint_arkit, target)
+    if not p_target:
+        ai_utils.log(
+            f"embodiment: go_to '{target}' 失败（no-waypoint：没有该位置记录"
+            f"或拿不到房间标记位姿）", "WARNING")
+        events.push_nav_done(target, False, "no-waypoint")
+        return
+    if not pose or _time.time() - float(pose.get("ts", 0)) > 2.5:
+        ai_utils.log(
+            "embodiment: go_to 失败（stale-pose：拿不到角色的实时位姿，"
+            "Godot 是否为带 model_pose 上报的新版且在线？）", "WARNING")
+        events.push_nav_done(target, False, "stale-pose")
+        return
+    p, fwd = pose["p"], pose["fwd"]
+    delta = [p_target[i] - p[i] for i in range(3)]
+    # 局部偏移（ardy 约定 +z 前、+x 左）：dz = delta·前向，dx = delta·左向，
+    # 左向 = up × fwd = (fz, 0, -fx)（面朝 +Z 时左手在 +X）
+    left = [fwd[2], 0.0, -fwd[0]]
+    dx = sum(delta[i] * left[i] for i in range(3))
+    dz = sum(delta[i] * fwd[i] for i in range(3))
+    ai_utils.log(
+        f"embodiment: go_to '{target}' local=({dx:+.2f},{dz:+.2f})m", "INFO")
+    result = await ardy_motion.navigate(
+        dx, dz, prompt_after=ardy_motion.IDLE_PROMPT)
+    if result is None:
+        events.push_nav_done(target, False, "ardy-offline")
+    else:
+        events.push_nav_done(target, bool(result.get("ok")),
+                             str(result.get("reason", "")))
+
+
+def spawn_go_to(target: str) -> bool:
+    """启动导航任务；已有导航进行中时忽略并返回 False。"""
+    global _go_to_task
+    if go_to_running():
+        ai_utils.log("embodiment: go_to 忽略（导航进行中）", "INFO", save=False)
+        return False
+    ai_utils.log(f"embodiment: go_to '{target}' dispatched", "INFO")
+    _go_to_task = asyncio.get_running_loop().create_task(_go_to_run(str(target)))
+    return True
+
+
+async def recenter_position() -> bool:
+    """把角色拉回老师最后摆放的位置（"回家"）。
+
+    走丢了 / 走得太远 / go_to 失败时的兜底：清掉 ARDY 累积根位移，XZ 回
+    home（用户最后一次拖拽摆放的点），不需要重启动作会话。返回是否送达。
+    """
+    sent = await control_channel.send_command({"type": "recenter_model"})
+    if sent:
+        ai_utils.log("embodiment: recenter -> home", "INFO")
+    else:
+        ai_utils.log("embodiment: recenter 失败（Godot 不在线）", "WARNING",
+                     save=False)
+    return sent > 0
 
 
 async def speak(text: str, character=None) -> bool:
@@ -130,14 +225,15 @@ async def speak(text: str, character=None) -> bool:
                          "see relay/tts_client.py header)", "ERROR")
             await control_channel.show_dialog(speak_text, DIALOG_HOLD_SEC)
             return False
-        # 说话期间动作切到"边说边打手势"；说完随机回到编排池。
-        # npz 播放期间不动 prompt（Godot 在播离线动作，实时流被忽略）
+        # 说话期间动作切到"边说边打手势"；说完回到 LLM 最近点名的动作
+        # （从未点名过就回 idle）。npz 播放期间不动 prompt（Godot 在播离线动作）
         if not _npz_playing:
             await ardy_motion.set_prompt(ardy_motion.TALK_PROMPT)
         sent = await audio_relay.stream_pcm_to_phones(pcm, "tts", drive)
         await rest()
         if not _npz_playing:
-            await ardy_motion.set_prompt(random.choice(MOTION_REPERTOIRE))
+            await ardy_motion.set_prompt(
+                _motion_prompt or ardy_motion.IDLE_PROMPT)
         hold = min(12.0, DIALOG_HOLD_SEC + 0.08 * len(speak_text))
         await control_channel.show_dialog(speak_text, hold)
         if not sent:
@@ -276,12 +372,9 @@ async def set_eyesight(mode: str) -> bool:
 
 
 def start_background() -> list:
-    """启动动作编排 / npz 看门任务（返回任务列表，供 ai_main 持有防 GC）。"""
-    global _motion_task, _npz_connect_task
+    """启动 npz 看门任务（返回任务列表，供 ai_main 持有防 GC）。"""
+    global _npz_connect_task
     tasks = []
-    if config["ardy"].get("motion_choreography", True):
-        _motion_task = asyncio.get_running_loop().create_task(_motion_choreography())
-        tasks.append(_motion_task)
     if GODOT_CONNECT_NPZ:
         _npz_connect_task = asyncio.get_running_loop().create_task(
             _play_npz_on_godot_connect())

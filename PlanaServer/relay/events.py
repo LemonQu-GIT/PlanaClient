@@ -38,6 +38,8 @@ user_message_queue: "queue.Queue[str]" = queue.Queue()
 head_pat_queue: "queue.Queue[bool]" = queue.Queue()
 # 戳一戳事件；每次戳一戳开始投一个 True
 poke_queue: "queue.Queue[bool]" = queue.Queue()
+# 导航结果（go_to 走完/失败）；元素为 {"target","ok","reason"}
+nav_done_queue: "queue.Queue[dict]" = queue.Queue()
 
 _last_trigger = 0.0           # 最近一次触发（开口/成句/摸头）的 monotonic 时刻
 _speech_pending = 0           # 语音管线中的 utterance 数（开口 -> 文本/丢弃）
@@ -124,3 +126,18 @@ def pop_poke() -> bool:
         return True
     except queue.Empty:
         return False
+
+
+def push_nav_done(target: str, ok: bool, reason: str = "") -> None:
+    """投递导航结果（go_to 任务收尾时调，进程内直推）：唤醒大脑汇报。"""
+    _mark_trigger()
+    nav_done_queue.put({"target": str(target), "ok": bool(ok),
+                        "reason": str(reason)})
+
+
+def pop_nav_done() -> dict | None:
+    """AI 主循环取走导航结果；没有返回 None。"""
+    try:
+        return nav_done_queue.get_nowait()
+    except queue.Empty:
+        return None

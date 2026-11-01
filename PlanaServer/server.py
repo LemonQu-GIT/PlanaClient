@@ -57,6 +57,8 @@ def _forward_model_position(payload: dict):
     """Godot 上报的事件转发（receiver.gd）。
 
     - model_pos（约 10Hz）：模型发声点位置转发到手机 /audio，空间音频用；
+    - model_pose（约 10Hz）：模型脚底/前方/用户头（ARKit 系）快照，存进
+      世界记忆供 waypoint 记录与 go_to 导航换算；
     - head_pat：摸头开始（character_controller.gd 检测手部贴近头部球体），
       投给 AI 主循环的摸头队列触发一轮大脑决策。返回协程由 control_channel
       自动调度。
@@ -67,6 +69,13 @@ def _forward_model_position(payload: dict):
         position = payload.get("p")
         if isinstance(position, list) and len(position) == 3:
             return broadcast_model_position(position)
+    elif payload.get("type") == "model_pose":
+        p, fwd, user = payload.get("p"), payload.get("fwd"), payload.get("user")
+        if all(isinstance(v, list) and len(v) == 3 for v in (p, fwd, user)):
+            from inner_world import get_world   # 延迟导入防循环依赖
+            world = getattr(get_world(), "world", None)
+            if world is not None:
+                world.on_model_pose(p, fwd, user)
     elif payload.get("type") == "head_pat":
         events.push_head_pat()
     elif payload.get("type") == "poke":

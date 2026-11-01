@@ -34,7 +34,8 @@ _warned_offline = False    # 服务不在时只警告一次，避免刷屏
 _start_task = None         # start() 的重试任务（服务可能晚于本进程启动）
 
 
-async def _request(method: str, path: str, payload: dict | None = None) -> dict | None:
+async def _request(method: str, path: str, payload: dict | None = None,
+                   timeout: float = 5.0) -> dict | None:
     """同步 urllib 提交到线程池执行；失败（服务未启动等）返回 None 并打印一次警告。"""
     global _warned_offline
     url = ARDY_API_URL.rstrip("/") + path
@@ -45,18 +46,23 @@ async def _request(method: str, path: str, payload: dict | None = None) -> dict 
     def call() -> dict:
         req = urllib.request.Request(
             url, data=data, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read()
         return json.loads(body) if body else {}
 
     try:
-        return await asyncio.to_thread(call)
+        result = await asyncio.to_thread(call)
+        if _warned_offline:
+            _warned_offline = False
+            log("ardy_motion: ardy api server is back", "INFO", save=False)
+        return result
     except (urllib.error.URLError, OSError, ValueError) as error:
         if not _warned_offline:
             _warned_offline = True
             log(f"ardy_motion: ardy api server not reachable at {ARDY_API_URL} "
                 f"({type(error).__name__}); start it with: python ardy_api_server.py",
                 "WARNING")
+        start()   # 服务可能晚于本进程启动：失败即拉起 /start 重试循环（幂等）
         return None
 
 
@@ -84,9 +90,26 @@ async def stop() -> None:
     await _request("POST", "/stop")
 
 
-async def set_prompt(prompt: str) -> None:
-    """切换动作语义（英文）。下一次自回归生成生效，动作自然过渡不重启。"""
-    await _request("POST", "/prompt", {"prompt": prompt})
+async def set_prompt(prompt: str) -> dict | None:
+    """切换动作语义（英文）。下一次自回归生成生效，动作自然过渡不重启。
+
+    返回服务响应（{"ok": true, ...}）；服务不可达返回 None（调用方可提示）。
+    """
+    return await _request("POST", "/prompt", {"prompt": prompt})
+
+
+async def navigate(dx: float, dz: float, prompt_after: str = "",
+                   timeout: float = 45.0) -> dict | None:
+    """让角色走到局部系目标点 (dx, dz)（米：+z 前方、+x 左方），挂起直到结果。
+
+    服务端用 Root2D 约束逐窗牵引行走（目标相对发起时的模型位置）；到达/
+    超时/失败后恢复 prompt_after（空则 idle）。返回
+    {"ok": bool, "reason": str, "elapsed": s}；服务不可达返回 None。
+    """
+    payload = {"dx": dx, "dz": dz}
+    if prompt_after:
+        payload["prompt_after"] = prompt_after
+    return await _request("POST", "/navigate", payload, timeout=timeout)
 
 
 async def status() -> dict | None:

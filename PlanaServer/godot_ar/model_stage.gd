@@ -25,6 +25,9 @@ var last_error := ""
 # ARDY 动作根位移（角色局部空间、世界米）。作用于 _motion_anchor 节点整体平移模型，
 # 与 model_position（用户拖拽/贴地摆放）相加互不冲突；朝向随 model_rotation 旋转。
 var motion_offset := Vector3.ZERO
+# 用户手动摆放的"家"位置（XZ；Y 每次贴地重算）。recenter_model 命令把角色
+# 从走远的位置拉回这里；用户拖动模型时自动更新，所以"家"= 最后一次手动摆的位置。
+var home_position := Vector3.ZERO
 
 var _world_root: Node3D
 var _motion_anchor: Node3D
@@ -106,6 +109,23 @@ func _update_motion_anchor() -> void:
 
 func set_model_position(value: Vector3) -> void:
 	model_position = value
+	apply_transform()
+
+
+## 记下当前**视觉位置**的 XZ 为"家"（用户拖拽模型时调用）。
+## 必须算上 MotionAnchor 的动作根位移：拖动时角色显示在 base+offset，
+## 用户眼里的"这里"是视觉位置，不是底层 base。Y 由贴地逻辑独立维护。
+func mark_home() -> void:
+	var visual: Vector3 = model_position \
+		+ Basis.from_euler(model_rotation) * motion_offset
+	home_position = Vector3(visual.x, 0.0, visual.z)
+
+
+## 回到"家"的位置（recenter_model 命令）：清掉动作累积位移，XZ 回 home，
+## Y 保留当前贴地高度，避免高度跳变。
+func recenter_to_home() -> void:
+	motion_offset = Vector3.ZERO
+	model_position = Vector3(home_position.x, model_position.y, home_position.z)
 	apply_transform()
 
 

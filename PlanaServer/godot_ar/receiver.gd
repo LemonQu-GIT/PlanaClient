@@ -27,6 +27,9 @@ const DepthDataScript := preload("res://depth_data.gd")
 const PoseTrackerScript := preload("res://pose_tracker.gd")
 const ModelStageScript := preload("res://model_stage.gd")
 const ArdyMotionClientScript := preload("res://ardy_motion_client.gd")
+# 动作流源：SOMA 直发（set_soma_frames，23 驱动骨"T-pose→当前"世界增量）。
+# ardy SOMA 模型与 MotionBricks 都发这套协议，零点同为 somaskel77 标准 T-pose。
+# npz 回放（play_npz / DEBUG_ARDY_NPZ）也用同一格式（soma_frames.save_delta_npz）。
 const DEBUG_ARDY_NPZ := ""  # 填 npz 路径 = 启动即循环播放（重定向调试开关）；空 = 走实时流
 const OcclusionManagerScript := preload("res://occlusion_manager.gd")
 const DofControllerScript := preload("res://dof_controller.gd")
@@ -41,6 +44,12 @@ const FALLBACK_RAW_IMAGE_WIDTH := 1920.0
 
 # 是否在摄像头画面上绘制手部关键点蓝线（hand_overlay）；运行时也可调 hand_overlay.set_draw_enabled()
 const SHOW_HAND_OVERLAY := false
+
+# 雨伞道具默认隐藏：它的蒙皮 100% 绑在一个 MMD 残留骨（GLB 里叫 "3"，挂在骨架
+# 根的残留链 3→2→1→? 上），不在任何 DEF-*/ORG-* 运动链里，任何动作都不会带动
+# 它——不隐藏就是一把浮在空中的黑伞（motionbrick/ardy/npz 全都一样）。
+# AI 真要展示时仍可经 set_mesh_visible 打开（"Plana's Umbrella_mesh"）。
+const HIDE_JUNK_UMBRELLA := true
 
 # 环境色温自动估计：定期把摄像头帧缩成小图取平均色，经亮度归一后作为模型全局染色，
 # 指数平滑避免画面内容突变导致颜色跳变。关掉后可回退到手动指定的 AMBIENT_TINT_FALLBACK。
@@ -259,6 +268,7 @@ func _build_preview() -> void:
 	model_stage.load_scene()
 	if model_stage.last_error != "":
 		last_error = model_stage.last_error
+	_hide_junk_props()
 	occlusion = OcclusionManagerScript.new()
 	occlusion.setup(depth_data, DepthDataScript.DEPTH_UV_ROTATION, DepthDataScript.DEPTH_UV_SCALE)
 	occlusion.prepare(model_stage.imported_scene)
@@ -357,11 +367,27 @@ func _setup_motion_client() -> void:
 	# 本函数在 _setup_character_controller 之后调用，此时引用才有效）
 	if character_controller != null:
 		character_controller.motion_client = motion_client
+		# 注视归属必须和角色真实的注视状态同步（look_enabled 默认 true）：
+		# motion client 自己默认 false（动作接管头颈），两者不一致时接入 ardy
+		# 后动作和 look 双写头颈（Neck1 残留生成的前倾脖子 → 抬头时头插进
+		# 身体）。起手就让 look 全权拥有头颈 = 不接动作时同一套骨；npz /
+		# eyesight idle 再经 set_head_look(false) 交还动作。
+		motion_client.set_head_look(character_controller.look_enabled)
 	# 重定向调试开关：非空则启动即循环播放该 npz（走与实时流相同的重定向路径，
 	# 便于对照 viser 排查映射；调试完置空即恢复实时流）。
 	if DEBUG_ARDY_NPZ != "" and FileAccess.file_exists(DEBUG_ARDY_NPZ):
 		if motion_client.load_npz_loop(DEBUG_ARDY_NPZ):
 			_start_npz_visual_gate()
+
+
+## 隐藏绑在残留骨上的道具（雨伞）：它不在任何运动链里，动作时只会浮在原地。
+func _hide_junk_props() -> void:
+	if not HIDE_JUNK_UMBRELLA or model_stage == null or model_stage.imported_scene == null:
+		return
+	var umbrella := ModelStageScript.find_mesh_instance(
+		model_stage.imported_scene, "Plana's Umbrella_mesh")
+	if umbrella != null:
+		umbrella.visible = false
 
 
 func _setup_cloth() -> void:
@@ -450,6 +476,7 @@ func _process(delta: float) -> void:
 	if _model_pos_timer >= MODEL_POS_INTERVAL:
 		_model_pos_timer = 0.0
 		_send_model_pos()
+		_send_model_pose()
 	_update_hud()
 
 
@@ -722,6 +749,7 @@ func _apply_pan_motion(relative: Vector2) -> void:
 		# 垂直拖拽控制前后（主要），水平拖拽控制左右（辅助）
 		offset = fwd * (-relative.y) * DRAG_FORWARD_SPEED + right * relative.x * DRAG_LATERAL_SPEED
 	model_stage.set_model_position(model_stage.model_position + offset)
+	model_stage.mark_home()   # 用户最后手动摆的位置 = "家"（recenter_model 回这里）
 
 
 # ---------- iPhone 下发串流设置：只消费 return 部分（回传流），见 frame_publisher.gd ----------
@@ -767,6 +795,32 @@ func _voice_origin_godot() -> Vector3:
 		0.0, ModelStageScript.TARGET_MODEL_HEIGHT * 0.9, 0.0)
 
 
+# ---------- 模型位姿上报：/control -> Python（waypoint 记录 / go_to 导航） ----------
+
+## 模型"脚底"位置（含 ARDY 根位移 MotionAnchor）+ 模型前方地面单位向量 +
+## 用户头部位置，全部换算到 ARKit 世界系。Python 侧（world_memory.on_model_pose）
+## 缓存最新一份：老师说"记住这里"就存这份脚底位置，"走到 x"就据此算局部偏移。
+func _send_model_pose() -> void:
+	if model_stage.imported_scene == null:
+		return
+	var map: Variant = pose_tracker.godot_to_arkit_map(virtual_camera)
+	if map == null:
+		return
+	var p: Vector3 = map * model_stage.imported_scene.global_position
+	# 模型面朝 +Z（model_stage 约定）；地面投影成单位向量（导航平面运动）
+	var fwd: Vector3 = map.basis * (model_stage.imported_scene
+			.global_transform.basis * Vector3(0, 0, 1))
+	fwd.y = 0.0
+	fwd = fwd.normalized() if fwd.length() > 0.0001 else Vector3(0, 0, 1)
+	var user: Vector3 = map * virtual_camera.global_position
+	control_client.send_message({
+		"type": "model_pose",
+		"p": [p.x, p.y, p.z],
+		"fwd": [fwd.x, fwd.y, fwd.z],
+		"user": [user.x, user.y, user.z],
+	})
+
+
 # ---------- Python 控制通道：表情等指令（/control，见 control_client.gd） ----------
 
 func _on_control_command(message: Dictionary) -> void:
@@ -783,13 +837,19 @@ func _on_control_command(message: Dictionary) -> void:
 				"shape": shape,
 				"targets": targets,
 			})
-		"set_motion_frames":
-			# ARDY 动作帧（ardy_api_server.py 每个自回归窗一批，经 /control 转发）
+		"set_soma_frames":
+			# SOMA 直发帧（23 驱动骨"T-pose→当前"世界增量）：ardy_api_server.py
+			# 与 motionbrick_api_server.py 同协议，经 /control 转发
 			if motion_client != null:
 				motion_client.on_frames(message)
 		"motion_stop":
 			if motion_client != null:
 				motion_client.on_stop()
+		"recenter_model":
+			# 把 ARDY 累积根位移清零并回到用户最后一次摆放的位置（"走丢了回家"）。
+			# go_to 失败/走太远时的兜底；纯客户端操作，不需要重启动作会话。
+			if motion_client != null:
+				motion_client.recenter_motion()
 		"play_npz":
 			# 播放离线动作 npz（循环）；播放期间实时流被忽略（ai_main.play_motion_npz）。
 			# 回放成功后动作完全接管头颈（挂起注视，与 pose_editor 回放同语义）
@@ -958,7 +1018,9 @@ func _handle_set_head_look(enabled: bool) -> void:
 	if character_controller.look_enabled and character_controller.eyesight_mode == "idle":
 		character_controller.set_eyesight("gaze")   # 恢复注视时退出视线冻结
 	if not character_controller.look_enabled and character_controller.api != null:
-		for bn in ["MCH-ROT-neck", "ORG-spine.004", "DEF-spine.004"]:
+		# 复位整条头颈链（含 MCH-ROT-head：脸跟它，见 mmd_bone_api.HEAD_SYNC_BONES）
+		for bn in ["MCH-ROT-neck", "ORG-spine.004", "DEF-spine.004",
+				"ORG-spine.005", "DEF-spine.005", "MCH-ROT-head"]:
 			character_controller.api.reset_bone(bn)
 	if motion_client != null:
 		motion_client.set_head_look(enabled)
@@ -1054,3 +1116,4 @@ func _input(event: InputEvent) -> void:
 				model_stage.model_rotation.z))
 		elif pan_dragging:
 			_apply_pan_motion(event.relative)
+
