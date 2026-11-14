@@ -104,6 +104,8 @@ var dof: DofControllerScript
 
 # UI 与渲染节点
 var started_at := 0.0
+var export_mode := false   # 离线视频导出模式（run_video_export.py）：线上链路全部停用
+var _export_canvas := Vector2i.ZERO   # 导出画布（请求指定；ZERO=默认 1080x1920）
 var frames := 0
 var last_error := ""
 var camera_texture: ImageTexture
@@ -131,6 +133,18 @@ var spring_simulator  # 头发/大衣/配饰共享的弹簧骨模拟器
 # 恢复。回放中收到的 set_head_look/set_eyesight 只记录到这里（否则大脑在 npz
 # 播放中下发 set_eyesight 会把头颈归属夺走，头冻结不再跟随 npz）。
 var _npz_look_saved := {}
+# npz 回放期间头颈是否交给注视系统（剧情模式 story_player.py 的 set_npz_look_capture
+# 命令打开；默认 false = 主程序语义，npz 完全接管头颈）
+var npz_look_capture := false
+# 剧情模式（npz_look_capture）下的注视意图，由 set_eyesight 更新：
+#   "look" = 注视系统接管头颈（gaze/up/down/left/right）
+#   "idle" = 视线冻结（注视停写，头保持）
+#   "npz"  = 用动作 npz 自带的头部转向（注视完全让位）
+# 动作 npz 切换 / 重进回放时按它重新落一次头颈归属；非剧情模式不使用。
+var npz_look_intent := "look"
+# 切到 "npz" 意图时要用的渐变秒数（视线事件的 fade；-1 = 立刻交还头颈）。
+# 只对**这一次**交还生效，应用后清回 -1。
+var npz_look_intent_fade := -1.0
 
 # 编辑器（未追踪到 AR 位姿时）的环视视角
 var editor_target := Vector3(0.0, 0.0, -2.0)
@@ -158,19 +172,30 @@ var _voice_bone_resolved := false
 
 func _ready() -> void:
 	started_at = Time.get_ticks_msec() / 1000.0
+	# 导出模式必须最先判定：_build_preview 会摆编辑器轨道机位，pose_tracker 又以
+	# "首个位姿帧那一刻的机位"为参考系基准——导出时相机必须停在原点等位姿，
+	# 否则整条录制轨迹相对编辑器预览整体偏移一个轨道机位（模型小一半、位置偏后）
+	var export_request := _export_request_path()
+	export_mode = export_request != ""
+	if export_mode:
+		# 导出画布在 _build_interface 前生效：请求里带画布尺寸（与回放录制同
+		# 分辨率）+ 按该几何重算的深度 UV 裁剪补偿（遮挡/贴地/投影都吃它）
+		_apply_export_request_canvas(export_request)
 	_build_interface()
 	_build_preview()
 	_build_hand_overlay()
 	_build_dialog_bubble()
-	sensor_client.frame_received.connect(_on_sensor_frame)
-	sensor_client.touch_received.connect(_on_touch_message)
-	sensor_client.settings_received.connect(_on_stream_settings)
-	sensor_client.connect_socket()
-	control_client.command_received.connect(_on_control_command)
-	control_client.connect_socket()
+	if export_request == "":
+		sensor_client.frame_received.connect(_on_sensor_frame)
+		sensor_client.touch_received.connect(_on_touch_message)
+		sensor_client.settings_received.connect(_on_stream_settings)
+		sensor_client.connect_socket()
+		control_client.command_received.connect(_on_control_command)
+		control_client.connect_socket()
 	hand_client = HandClientScript.new()
 	hand_client.setup(hand_overlay, depth_data, virtual_camera, preview_viewport)
-	hand_client.connect_socket()
+	if export_request == "":
+		hand_client.connect_socket()
 	# 摸头互动：把手部关键点世界坐标的获取方式注入角色控制器
 	if character_controller != null:
 		character_controller.hand_points_provider = hand_client.get_world_points
@@ -178,11 +203,61 @@ func _ready() -> void:
 		character_controller.hand_look_provider = hand_client.get_hand_anchors
 		# 戳一戳检测：食指尖位置/伸直判定获取方式
 		character_controller.hand_index_provider = hand_client.get_index_tips
+	if export_request != "":
+		# 离线视频导出模式（run_video_export.py）：不连任何线上服务，场景树
+		# 由 export_controller 暂停并逐帧驱动（传感器帧/手部/剧情指令都由它注入）
+		# export_controller.gd 不入库（本地调试组件）：顶层 preload 会让新 clone
+		# 编译失败，因此在导出分支内按需加载
+		var controller_script: GDScript = load("res://export_controller.gd")
+		if controller_script == null:
+			push_error("res://export_controller.gd 缺失：离线视频导出组件（本地工具，不入库）")
+			return
+		var controller: Node = controller_script.new()
+		controller.name = "ExportController"
+		# 先 setup 再入树：_ready（建 WS 连接、暂停场景树）要用到 setup 的结果
+		controller.setup(self, export_request)
+		add_child(controller)
+		return
 	frame_publisher.setup(self, stream_viewport)
 	frame_publisher.connect_socket()
 	RenderingServer.frame_post_draw.connect(_on_frame_post_draw)
 	set_process(true)
 	set_physics_process(true)
+
+
+## 离线视频导出的请求文件路径：引擎命令行 user args 带 --plana-export=<路径>。
+static func _export_request_path() -> String:
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--plana-export="):
+			return arg.substr("--plana-export=".length())
+	return ""
+
+
+## 导出画布（请求里编排器按回放录制分辨率写好的 canvas 字段）：
+## stream_viewport 用它当尺寸，深度 UV 裁剪补偿按同几何重算。
+## 无该字段（旧编排器）保持默认 1080x1920 + 类常量，行为不变。
+func _apply_export_request_canvas(request_path: String) -> void:
+	var file := FileAccess.open(request_path, FileAccess.READ)
+	if file == null:
+		return
+	var parsed: Variant = JSON.parse_string(file.get_as_text())
+	if not parsed is Dictionary:
+		return
+	var canvas: Dictionary = parsed.get("canvas", {}) if parsed.has("canvas") else {}
+	var w := int(canvas.get("w", 0))
+	var h := int(canvas.get("h", 0))
+	if w > 0 and h > 0:
+		_export_canvas = Vector2i(w, h)
+	var scale: Variant = canvas.get("depth_uv_scale", null)
+	if scale is Array and (scale as Array).size() >= 2:
+		depth_data.uv_scale = Vector2(float(scale[0]), float(scale[1]))
+
+
+## 导出模式专用的手动步进：按固定 delta 跑一遍"物理链 + 每帧链"，模拟与
+## 输出帧严格 1:1（正常运行的实时驱动见 _process / _physics_process）。
+func step_frame(delta: float) -> void:
+	_physics_process(delta)
+	_process(delta)
 
 
 func _build_interface() -> void:
@@ -270,7 +345,7 @@ func _build_preview() -> void:
 		last_error = model_stage.last_error
 	_hide_junk_props()
 	occlusion = OcclusionManagerScript.new()
-	occlusion.setup(depth_data, DepthDataScript.DEPTH_UV_ROTATION, DepthDataScript.DEPTH_UV_SCALE)
+	occlusion.setup(depth_data, depth_data.uv_rotation, depth_data.uv_scale)
 	occlusion.prepare(model_stage.imported_scene)
 
 	# 环境色温和局部溢色给卡通明暗叠加柔和补光，不驱动实时投影；
@@ -300,7 +375,7 @@ func _build_preview() -> void:
 	# 模型投影阴影：把骨骼胶囊在最强关键光下的剪影投到带深度的摄像头背景上
 	# （复用背景景深材质，逐帧解析骨架 → 胶囊 → 着色器 uniform）
 	cast_shadow = CastShadowControllerScript.new()
-	cast_shadow.build([dof.material, dof.model_material], virtual_camera, model_stage.skeleton, preview_viewport, DepthDataScript.DEPTH_UV_SCALE)
+	cast_shadow.build([dof.material, dof.model_material], virtual_camera, model_stage.skeleton, preview_viewport, depth_data.uv_scale)
 	# Halo 辉光：掩码视口 + 合成层加法混合（须在 occlusion.prepare 之后，材质工厂才可用）
 	halo_glow = HaloGlowScript.new()
 	halo_glow.build(stream_viewport, camera_view, model_stage, occlusion, virtual_camera)
@@ -309,7 +384,8 @@ func _build_preview() -> void:
 	_setup_motion_client()
 	_setup_cloth()
 	_setup_spring_bones()
-	_update_editor_camera()
+	if not export_mode:
+		_update_editor_camera()
 
 
 func _build_hand_overlay() -> void:
@@ -328,6 +404,11 @@ func _build_dialog_bubble() -> void:
 	dialog_bubble.name = "DialogBubble"
 	dialog_bubble.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	dialog_bubble.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	# 导出模式整棵树暂停、逐帧手动步进，气泡的 _process/弹入 tween 若跟着暂停
+	# 会永远停在 modulate.a=0（show_dialog 先置 0 再淡入）→ 导出视频里气泡隐形。
+	# ALWAYS 让它跟引擎帧走（live 不暂停无影响）；台词的定长消失由导出端
+	# 在 t+dur 调度 hide_dialog，不依赖气泡自己的 _duration 倒计时（那是墙钟）。
+	dialog_bubble.process_mode = Node.PROCESS_MODE_ALWAYS
 	stream_viewport.add_child(dialog_bubble)
 	dialog_bubble.setup(model_stage.skeleton, virtual_camera)
 	# 串流画布比设计画布大时像素指标等比放大，保持画面内相对大小
@@ -461,16 +542,25 @@ func _process(delta: float) -> void:
 		cast_shadow.update(delta, occlusion.key_lights)
 		# 真实投影阴影激活时调暗地面假阴影贴片，避免双重阴影
 		model_stage.set_ground_shadow_opacity(0.18 * (1.0 - 0.8 * cast_shadow.strength))
-	sensor_client.poll(delta)
-	control_client.poll(delta)
+	if not export_mode:
+		# 导出模式：socket 全部未连接，轮询只会做无谓的重连尝试（还可能与
+		# 注入的手部数据竞争），全部跳过；其余视觉更新照常
+		sensor_client.poll(delta)
+		control_client.poll(delta)
 	if not pose_tracker.has_pose:
-		_update_editor_camera()
+		# 导出模式相机必须停在原点等位姿：pose_tracker 以"收到首帧位姿那一刻的
+		# 机位"为参考系基准（initial_camera_position），编辑器回放预览正是从
+		# 原点播种的——若让编辑器轨道机位（editor_target+3m）当基准，整条录制
+		# 轨迹会整体偏移一个机位，导出画面里模型比预览小一半、位置偏后。
+		if not export_mode:
+			_update_editor_camera()
 	elif pan_dragging or not ground_y_ready:
 		# 只在拖拽移动模型、或首次尚未贴地时，才根据深度更新模型高度；
 		# 平时深度变化（如手挡在镜头前）不改变模型位置。
 		_apply_depth_grounding()
-	hand_client.poll(delta)
-	frame_publisher.poll(delta)
+	if not export_mode:
+		hand_client.poll(delta)
+		frame_publisher.poll(delta)
 	dof.update(delta, latest_image.get_size(), depth_data.has_data, model_stage.imported_scene != null)
 	_model_pos_timer += delta
 	if _model_pos_timer >= MODEL_POS_INTERVAL:
@@ -572,13 +662,17 @@ func _canvas_size() -> Vector2i:
 # 串流视口分辨率：长边 = 手机端下发的回传长边（默认 1920），短边按设计画布
 #（竖屏 9:16）比例推算。桌面窗口大小不参与，串流分辨率与窗口彻底解耦
 func _resize_stream_viewport() -> void:
-	var design := get_window().content_scale_size
-	if design.x <= 0 or design.y <= 0:
-		design = Vector2i(720, 1280)
-	var long_side := frame_publisher.max_long_side
-	var target := Vector2i(
-		maxi(int(round(float(long_side) * float(design.x) / float(design.y))), 1),
-		long_side)
+	var target: Vector2i
+	if _export_canvas != Vector2i.ZERO:
+		target = _export_canvas   # 导出：画布=回放录制分辨率（请求指定）
+	else:
+		var design := get_window().content_scale_size
+		if design.x <= 0 or design.y <= 0:
+			design = Vector2i(720, 1280)
+		var long_side := frame_publisher.max_long_side
+		target = Vector2i(
+			maxi(int(round(float(long_side) * float(design.x) / float(design.y))), 1),
+			long_side)
 	if stream_viewport.size == target:
 		return
 	stream_viewport.size = target
@@ -633,6 +727,20 @@ func _update_ambient_tint(delta: float) -> void:
 func _apply_depth_grounding() -> void:
 	if not depth_data.has_data or model_stage.imported_scene == null:
 		return
+	if not ground_y_ready:
+		# 首锁用底带多采样估计：单点探测在近水平相机下会锁到墙面高度（=相机
+		# 高度），而贴地只在"未贴地/拖动"时跑，锁错后模型就一直悬浮。
+		# 导出（逐帧）与实时回放共用这里，保证和编辑器回放预览所见一致。
+		var est := DepthDataScript.estimate_floor_y(
+			depth_data, virtual_camera, Vector2(preview_viewport.size))
+		if is_finite(est):
+			ground_y = est
+			ground_y_ready = true
+			model_stage.set_model_position(Vector3(
+				model_stage.model_position.x,
+				ground_y + ModelStageScript.MODEL_GROUND_OFFSET,
+				model_stage.model_position.z))
+			return
 	var probe := Vector3(
 		model_stage.model_position.x,
 		ground_y if ground_y_ready else model_stage.model_position.y,
@@ -654,6 +762,9 @@ func _apply_depth_grounding() -> void:
 	var world := virtual_camera.project_position(clamped_px, d)
 	var target_y := world.y
 	if not is_finite(target_y):
+		return
+	# 地面必然低于相机：高于此约束的采样来自墙面/家具，拒绝（防正反馈越修越高）
+	if target_y > virtual_camera.global_position.y - 0.25:
 		return
 	if not ground_y_ready:
 		ground_y = target_y
@@ -850,6 +961,19 @@ func _on_control_command(message: Dictionary) -> void:
 			# go_to 失败/走太远时的兜底；纯客户端操作，不需要重启动作会话。
 			if motion_client != null:
 				motion_client.recenter_motion()
+		"set_npz_look_capture":
+			# 剧情模式（story_player.py）：npz 回放期间头颈是否交给注视系统。
+			# false（默认）= 主程序语义：npz 完全接管头颈（pose_editor 回放同语义）；
+			# true = npz 只驱动身体，视线事件照常生效（剧情里 idle 基础动作一直在播，
+			# 不开这个就永远改不了看的方向）。
+			npz_look_capture = bool(message.get("enabled", true))
+			if motion_client != null:
+				motion_client.set_npz_look_capture(npz_look_capture)
+			if npz_look_capture:
+				_npz_look_saved = {}
+				npz_look_intent = "look"
+				_apply_npz_look_intent()
+			print("receiver: npz_look_capture=%s" % str(npz_look_capture))
 		"play_npz":
 			# 播放离线动作 npz（循环）；播放期间实时流被忽略（ai_main.play_motion_npz）。
 			# 回放成功后动作完全接管头颈（挂起注视，与 pose_editor 回放同语义）
@@ -865,26 +989,35 @@ func _on_control_command(message: Dictionary) -> void:
 			# 暂停/恢复头部实时看向相机（眼睛/眨眼/表情不受影响）。
 			# 暂停：注视停写 + 头颈骨回 rest，动作的头颈旋转接管（头发经 MCH 链跟随）；
 			# 恢复：注视平滑重新接管（每帧覆盖动作写入）。
-			# npz 回放期间只记录请求，退出回放后恢复（回放中动作始终接管头颈）。
-			if motion_client != null and motion_client.npz_playing():
+			# 主程序 npz 回放期间只记录请求，退出回放后恢复（回放中动作始终接管头颈）；
+			# 剧情模式（npz_look_capture）直接生效——"npz 原始头部"就靠这个开关。
+			if motion_client != null and motion_client.npz_playing() \
+					and not npz_look_capture:
 				_npz_look_saved["look"] = bool(message.get("enabled", true))
 			else:
 				_handle_set_head_look(bool(message.get("enabled", true)))
 		"set_eyesight":
 			# AI 视线控制（ai_main.set_eyesight）：gaze=注视用户（默认）；
-			# idle=停止跟踪（视线停在原地）；up/down/left/right=看向用户视角四方向；
-			# hand/Lhand/Rhand=盯着手看（手不在画面 Godot 端自动回看相机，模式不变）。
+			# idle=停止跟踪（视线停在原地）；up/down/left/right=模型自己的四个极限
+			# 转头角度（相对肩/胸，与相机位置无关）；hand/Lhand/Rhand=盯着手看
+			# （手不在画面 Godot 端自动回看相机，模式不变）；
+			# npz=不接管头部、用动作 npz 自带的头部转向（剧情模式专用，见 npz_look_intent）。
+			# fade（可选）= 渐变转头秒数（剧情/编辑器视线事件的设置；缺省 = 指数平滑）。
 			# idle 时头颈骨也要冻结在原地：动作同步跳过头颈写入（复用 set_head_look
 			# 的归属标志），恢复其他模式时动作恢复写头颈、注视接管。
-			# npz 回放期间只记录请求，退出回放后恢复。
-			if motion_client != null and motion_client.npz_playing():
+			# 主程序 npz 回放期间只记录请求，退出回放后恢复；剧情模式直接生效。
+			var look_fade := float(message.get("fade", -1.0))
+			if motion_client != null and motion_client.npz_playing() \
+					and not npz_look_capture:
 				_npz_look_saved["eyesight"] = str(message.get("mode", "gaze"))
+				_npz_look_saved["eyesight_fade"] = look_fade
 			else:
-				_handle_set_eyesight(str(message.get("mode", "gaze")))
+				_handle_set_eyesight(str(message.get("mode", "gaze")), look_fade)
 		"set_eyesight_arkit":
 			# ai_main.set_eyesight("world:<名字>")：Python 已把 world.json 里的
 			# 房间坐标换成 ARKit 世界坐标；这里再换算到 Godot 世界，交给角色看向该点。
-			if motion_client != null and motion_client.npz_playing():
+			if motion_client != null and motion_client.npz_playing() \
+					and not npz_look_capture:
 				_npz_look_saved["eyesight"] = "world"
 				_npz_look_saved["eyesight_arkit"] = message.get("arkit")
 			else:
@@ -909,6 +1042,43 @@ func _on_control_command(message: Dictionary) -> void:
 					"node": mesh_name,
 					"found": mesh != null,
 				})
+		"set_model_position":
+			# 剧情模式（story_player.py）：把角色摆到剧情坐标。
+			# x/z 是世界坐标（AR 会话原点 = 手机开始串流时的位置），yaw 是朝向角（度），
+			# y 是相对地面的高度偏移。手机接入后 model_position.y 由深度贴地维护，
+			# 这里优先用 ground_y，保证剧情里 y=0 就是站在真实地面上。
+			if model_stage != null:
+				var px := float(message.get("x", model_stage.model_position.x))
+				var pz := float(message.get("z", model_stage.model_position.z))
+				var py: float = model_stage.model_position.y
+				if ground_y_ready:
+					py = ground_y + ModelStageScript.MODEL_GROUND_OFFSET
+				py += float(message.get("y", 0.0))
+				var yaw := float(message.get("yaw", 0.0))
+				model_stage.set_model_position(Vector3(px, py, pz))
+				model_stage.set_model_rotation(Vector3(0.0, deg_to_rad(yaw), 0.0))
+				model_stage.mark_home()
+				print("receiver: set_model_position (%.2f, %.2f, %.2f) yaw=%.1f"
+					% [px, py, pz, yaw])
+			control_client.send_message({
+				"type": "set_model_position_result",
+				"ok": model_stage != null,
+			})
+		"story_reset":
+			# 剧情重播前的清场：停 npz 回放、关台词气泡、清全部表情、视线回 gaze。
+			# 故意不动模型位置：由剧情自己的位置事件决定，没有位置事件就保留
+			# 老师手动摆放的地方（"家"）。
+			if motion_client != null and motion_client.npz_playing():
+				motion_client.exit_npz_loop()
+				_end_npz_visual_gate()
+			if dialog_bubble != null:
+				dialog_bubble.hide_dialog()
+			if character_controller != null:
+				for entry in ExpressionCatalog.KEYS:
+					character_controller.set_expression(str(entry.get("name", "")), 0.0, 0.0)
+				character_controller.blink_expression_enabled = true
+				_handle_set_eyesight("gaze")
+			print("receiver: story_reset")
 		"show_dialog":
 			# AI 说话冒泡（ai_main._speak_text）：模型头顶显示台词气泡。
 			# duration<=0 常驻；>0 显示指定秒数后自动淡出（协议见 dialog_bubble.gd 头）
@@ -981,10 +1151,17 @@ static func _collect_shape_info(root: Node) -> Array:
 
 # ------------------------------------------------ npz 回放的注视挂起 ----
 
-## 进入 npz 循环回放：动作完全接管头颈（与 pose_editor 回放同语义）。
+## 进入 npz 循环回放：主程序语义下动作完全接管头颈（与 pose_editor 回放同语义），
 ## look_at 停写头颈/眼球，回放前的注视状态记入 _npz_look_saved，退出时恢复。
+## 剧情模式（npz_look_capture）下按当前注视意图决定归属（见 npz_look_intent）。
 func _start_npz_visual_gate() -> void:
 	if motion_client == null:
+		return
+	if npz_look_capture:
+		# 剧情模式：npz 只驱动身体，但"视线冻结"/"npz 原始头部"两种意图例外。
+		# 动作切换/重进回放时按当前意图重新落一次头颈归属，否则会被默认的
+		# 注视接管覆盖（冻结失效 / npz 头部看不到）。
+		_apply_npz_look_intent()
 		return
 	if _npz_look_saved.is_empty() and character_controller != null:
 		_npz_look_saved = {"look": character_controller.look_enabled,
@@ -994,6 +1171,31 @@ func _start_npz_visual_gate() -> void:
 	motion_client.set_head_look(false)   # 挂起注视归属请求，动作接管头颈
 
 
+## 剧情模式下按注视意图设置头颈归属（receiver 侧与 story_editor 的
+## _apply_look_state 同语义）：
+##   look = 注视系统接管头颈；idle = 注视停写（冻结）；npz = 用动作自带的头部转向
+func _apply_npz_look_intent() -> void:
+	if character_controller == null:
+		return
+	match npz_look_intent:
+		"npz":
+			# 交还头颈：有 fade 时从当前注视头姿缓缓淡到动作 npz 的头姿；
+			# 眼球回正（npz 不驱动眼球，停在上一帧注视方向会像斜视）。
+			var fade := npz_look_intent_fade
+			npz_look_intent_fade = -1.0
+			character_controller.release_eyesight(fade)
+			if motion_client != null:
+				motion_client.set_head_look(false)
+		"idle":
+			character_controller.look_enabled = true
+			if motion_client != null:
+				motion_client.set_head_look(false)
+		_:
+			character_controller.look_enabled = true
+			if motion_client != null:
+				motion_client.set_head_look(true)
+
+
 ## 退出 npz 循环回放：按回放前的状态恢复注视（期间记录的 set_head_look/
 ## set_eyesight 请求一并生效）。
 func _end_npz_visual_gate() -> void:
@@ -1001,13 +1203,14 @@ func _end_npz_visual_gate() -> void:
 		return
 	var look: bool = _npz_look_saved.get("look", true)
 	var eyesight: String = _npz_look_saved.get("eyesight", "gaze")
+	var look_fade: float = float(_npz_look_saved.get("eyesight_fade", -1.0))
 	var saved_arkit: Variant = _npz_look_saved.get("eyesight_arkit")
 	_npz_look_saved = {}
 	_handle_set_head_look(look)
 	if eyesight == "world" and saved_arkit is Array:
 		_handle_set_eyesight_arkit({"arkit": saved_arkit})
 	else:
-		_handle_set_eyesight(eyesight)
+		_handle_set_eyesight(eyesight, look_fade)
 
 
 ## set_head_look 命令的处理体（npz 回放挂起时由 _end_npz_visual_gate 复用）
@@ -1026,12 +1229,24 @@ func _handle_set_head_look(enabled: bool) -> void:
 		motion_client.set_head_look(enabled)
 
 
-## set_eyesight 命令的处理体（npz 回放挂起时由 _end_npz_visual_gate 复用）
-func _handle_set_eyesight(mode: String) -> void:
+## set_eyesight 命令的处理体（npz 回放挂起时由 _end_npz_visual_gate 复用）。
+## 剧情模式（npz_look_capture）额外支持 "npz"：不接管头部、用动作自带的头部转向。
+## fade = 渐变转头秒数（视线事件的设置；<0 = 不指定，用指数平滑）。
+func _handle_set_eyesight(mode: String, fade := -1.0) -> void:
 	if character_controller == null:
 		return
-	character_controller.set_eyesight(mode)
-	if motion_client != null:
+	if mode == "npz" and npz_look_capture:
+		npz_look_intent = "npz"
+		npz_look_intent_fade = fade
+		_apply_npz_look_intent()
+		return
+	npz_look_intent = "idle" if mode == "idle" else "look"
+	npz_look_intent_fade = -1.0
+	character_controller.set_eyesight(mode, fade)
+	if npz_look_capture:
+		# 剧情模式：从 npz/冻结切回来时同时恢复 look_enabled 与头颈归属
+		_apply_npz_look_intent()
+	elif motion_client != null:
 		motion_client.set_head_look(character_controller.eyesight_mode != "idle")
 
 
@@ -1116,4 +1331,3 @@ func _input(event: InputEvent) -> void:
 				model_stage.model_rotation.z))
 		elif pan_dragging:
 			_apply_pan_motion(event.relative)
-

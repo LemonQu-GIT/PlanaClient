@@ -1,9 +1,10 @@
+import argparse
 import asyncio
 import logging
+import os
 
 import websockets
 
-from ai_main import ai_main
 from relay import control_channel, events
 from relay.config_util import load_config
 from relay.audio_relay import (
@@ -107,7 +108,8 @@ async def handle(websocket):
         await _handle_sensor_subscriber(websocket)
 
 
-async def main() -> None:
+async def main(story_path: str = "", replay_path: str = "",
+               replay_rate: float = 1.0, replay_start: float = 0.0) -> None:
     config = load_config()
     host = str(config["relay"]["host"])
     port = int(config["relay"]["port"])
@@ -118,16 +120,53 @@ async def main() -> None:
     print("  phone subscribes return stream at /subscribe")
     print("  phone audio (asr+test bgm) at     /audio")
     print("  control commands (expressions) at /control")
+    if story_path:
+        print(f"  剧情模式（不需要 LLM/TTS/ardy）: {story_path}")
+    if replay_path:
+        print(f"  回放模式（虚拟手机，AI/ASR/TTS 照常）: {replay_path}")
     # compression=None：默认的 permessage-deflate 会对 JPEG/深度载荷逐帧做空转压缩，
     # CPU 开销大而 JPEG 几乎压不动；深度压缩改在转发时显式完成。
     control_channel.set_main_loop(asyncio.get_running_loop())
+    tasks = [asyncio.Future(), _stats_task(), loop_watchdog()]
+    if story_path:
+        # 剧情模式：只跑剧情播放器（不 import ai_main，避免拉起大脑/数字身体/邮件）
+        from story_player import story_main
+        tasks.append(story_main(story_path, config))
+    else:
+        from ai_main import ai_main
+        tasks.append(ai_main())
+    if replay_path:
+        # 回放模式：AI 主循环照常跑，只是"手机"换成录制文件（relay/replay_feeder.py）
+        from relay.replay_feeder import replay_main
+        tasks.append(replay_main(replay_path, port, rate=replay_rate, start_at=replay_start))
     async with websockets.serve(handle, host, port, max_size=64 * 1024 * 1024, compression=None):
-        await asyncio.gather(asyncio.Future(), _stats_task(), loop_watchdog(), ai_main())
+        await asyncio.gather(*tasks)
+
+
+def _parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="PlanaClient 统一中继服务器（/phone /sensor /publish /subscribe "
+        "/audio /control 共用一个端口）")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument(
+        "--story", metavar="FILE", default=os.environ.get("PLANA_STORY", ""),
+        help="剧情模式：播放指定剧情 JSON。"
+        "不启动 AI 主循环，不需要 LLM / TTS / ardy API 进程")
+    source.add_argument(
+        "--replay", metavar="FILE", default="",
+        help="回放模式：把手机录制的 .plnarec 文件当作虚拟手机喂进链路"
+        "（录制功能见 PlanaClient-iOS-record 仓库）。AI/ASR/TTS/Godot 照常")
+    parser.add_argument("--replay-rate", type=float, default=1.0,
+                        help="回放倍速（默认 1.0 = 实时）")
+    parser.add_argument("--replay-start", type=float, default=0.0,
+                        help="从录制的第几秒开始回放（默认 0）")
+    return parser.parse_args(argv)
 
 
 if __name__ == "__main__":
+    _args = _parse_args()
     try:
-        asyncio.run(main())
+        asyncio.run(main(_args.story, _args.replay, _args.replay_rate, _args.replay_start))
     except KeyboardInterrupt:
         import ai_utils
         ai_utils.log("relay server exit", "EVENT")

@@ -24,7 +24,7 @@ PlanaClient 是一套「两个 AI 角色 × 多个身体」的桌面 AI 陪伴�
 - **chat（对话）**：带着长期记忆和画面生成回复，回复语言由 `tts.text_lang` 决定（默认中文；日语参考音频跨语言合成，不经翻译）。说话出口统一为：GPT-SoVITS 合成推流到手机 + 按音频 RMS 驱动「あ」口型 + 头顶对话气泡 + 动作切到「边说边打手势」。
 - **memory（长期记忆）**：`memory/{角色}/memory.md` 一行一条（`- [重要度1-10][类型][日期] 内容`），每轮**全量注入**该角色对话 system prompt（无检索环节、零召回失败）；对话结束后由 LLM 抽取值得长期保存的新条目（带查重）自动追加。可直接手动编辑，重启生效。对话上下文也持久化在同目录，跨重启续聊。
 - **expression（表情）**：大脑可下发 11 种 MMD 风格表情 + 恢复默认（笑、吃惊、生气、委屈、流泪、星星眼、墨镜、混乱……目录在 config 每角色 `expression` 段，加一行即进 prompt）；切换时旧表情先渐变归零，闭眼类表情自动暂停随机眨眼；摸头互动时系统临时挂「笑い」。口型「あ」与眨眼「まばたき」由系统自驱动。
-- **lookat（视线）**：`gaze` 注视用户（默认）/ `idle` / `up` `down` `left` `right` / `hand` `Lhand` `Rhand` 盯着举起的手看（手出画面自动回看相机）；`set_head_look` 暂停/恢复「头部看向相机」——播放大幅离线动作时自动暂停，防扭脖穿模。
+- **lookat（视线）**：`gaze` 注视用户（默认）/ `idle` / `up` `down` `left` `right` / `hand` `Lhand` `Rhand` 盯着举起的手看（手出画面自动回看相机）；`set_head_look` 暂停/恢复「头部看向相机」——播放大幅离线动作时自动暂停，防扭脖穿模。转头限位（左右 60°、抬 55°、低 45°）是**相对肩/胸朝向**的偏角：动作模型把身体转过去（背对用户）后，头最多偏到肩膀允许的角度，不会拧 180° 从背后看回来。`up`/`down`/`left`/`right` 就是这四个极限角度本身（模型自己的方向，随手机怎么移动都不变）。
 - **schedule（计划）**：大脑可自己排计划（绝对时间或相对 `1d10h`），到点**无条件打断**去抖窗口提醒你。
 - **工具调用**：`get_current_time`、`run_command`、`recall_scenes`（检索更早日期的视觉情景记忆；近两天的已直接在 prompt 里）。定义在 `configs/tools.json`，`llm.tools` 逐个开关；`run_command` 默认关闭。
 - **主动说话**：空闲时按 `talk_frequency`（`low`=20 s / `normal`=10 s / `high`=5 s 基础间隔）醒来自己决定要不要找你说话；空闲轮次自动拉长间隔（上限 90 s）。两人共享主动冷却（`llm.proactive_cooldown_sec`），不会你一句我一句刷屏。
@@ -129,7 +129,7 @@ LLM 不再每轮凭空扮演状态，而是维护一套**持续存在、跨轮�
 | 端口 | 进程 | 用途 |
 |---|---|---|
 | 8765 | `server.py` | 统一 WebSocket 中继（`/phone` `/sensor` `/publish` `/subscribe` `/audio` `/control`） |
-| 8766 | `ardy_api_server.py` | ARDY 动作生成 HTTP API（`/status` `/start` `/stop` `/prompt`） |
+| 8766 | `ardy_api_server.py` | ARDY 动作生成 HTTP API（`/status` `/start` `/stop` `/prompt` `/navigate` `/generate_offline`） |
 | 8767 | `hand_tracker.py` | 手部关键点推送（Godot 订阅） |
 | 8768 | `asr_api.py` | Qwen3-ASR 语音转写 HTTP API（`POST /asr`） |
 | 8769 | `yolo_api.py` | YOLO 检测 HTTP API（`/health` `/status` `/snapshot`） |
@@ -167,7 +167,7 @@ PlanaClient/
 │  ├─ ai_utils.py / memory_utils.py  # LLM 调用与人设 / 长期记忆读写抽取
 │  ├─ mocap_recorder.py       #   动捕录制（订阅 /sensor，产出 ardy npz）
 │  ├─ generate_motion_offline.py  # 离线动作烘焙（prompt → npz）
-│  ├─ run_godot.py / run_pose_editor.py  # Godot 主场景 / 姿势编辑器启动器
+│  ├─ run_godot.py            #   Godot 主场景启动器
 │  ├─ relay/                  #   传感器/回传/音频/控制链路 + TTS/YOLO 客户端 + token 记账 + 日志
 │  ├─ configs/                #   config.json（首次自动生成，不入库）+ tools.json（LLM 工具定义）
 │  ├─ memory/                 #   world.json + 每角色目录（运行时生成，可手编，不入库）
@@ -286,12 +286,13 @@ python server.py
 **⑨ 可选工具**
 
 ```powershell
-# 离线烘焙动作：编辑 generate_motion_offline.py 顶部的 PROMPT / DURATION_SEC / OUTPUT_PATH
+# 离线烘焙动作（先起 ardy_api_server.py；本脚本只是 HTTP 客户端，不加载模型）
 python generate_motion_offline.py
+#   交互：每轮问 prompt / duration（秒）/ 续接 npz；直接回车退出
+python generate_motion_offline.py --prompt "a cute girl waving" --duration 6
+#   在已有动作末尾继续延长（输出 = 原动作全部帧 + 新生成帧，文件更长）
+python generate_motion_offline.py --continue motions/xxx.npz --duration 4
 # 产出的 npz 放进 PlanaServer/motions/，运行时 AI 可触发循环播放
-
-# 姿势编辑器：手调模型姿势并导出 ardy 格式 npz（详见「Godot 工程进阶」）
-python run_pose_editor.py
 
 # 动捕录制：对着摄像头做动作，录制成 ardy npz
 python mocap_recorder.py
@@ -460,7 +461,7 @@ K 字节  可选深度 float32（米）
 {"type": "set_expression", "shape": "なごみ", "value": 1.0, "duration": 0.5}
 {"type": "set_motion_frames", ...}    // ARDY 动作窗：27 关节四元数 + 根位移
 {"type": "play_npz", "path": "..."}   // 循环播放离线动作
-{"type": "set_eyesight", "mode": "hand"}   // 视线模式（gaze/idle/up/down/left/right/hand/Lhand/Rhand）
+{"type": "set_eyesight", "mode": "hand"}   // 视线模式（gaze/idle/up/down/left/right/hand/Lhand/Rhand）；可选 "fade": 秒 = 渐变转头（省略=指数平滑）
 {"type": "set_head_look", "enabled": false}  // 暂停/恢复头部看向相机
 {"type": "set_blink", "enabled": false}      // 开关随机眨眼（闭眼类表情联动）
 {"type": "show_dialog", "text": "..."}       // 头顶对话气泡
@@ -469,27 +470,6 @@ K 字节  可选深度 float32（米）
 Godot 还会上报 `model_pos`（模型发声点世界坐标，约 10 Hz，驱动手机端空间音频）与 `head_pat`/`poke` 交互事件（触发 AI）。
 
 ## Godot 工程进阶
-
-### 姿势编辑器（Pose Editor）
-
-独立调试场景（不影响 AR 主流程），手调模型姿势并导出成 ardy 格式 `.npz`：
-
-```powershell
-# 仓库根目录
-python run_pose_editor.py
-```
-
-- **关节编辑**：22 个映射关节处绘制 XYZ 旋转轴 gizmo + 旋转圈，左键点选最近关节后可直接拖轴（Blender 式抓取，鼠标捕获可无限拖）；右侧面板 SpinBox 输入相对 rest 的局部欧拉角（度）。主目标 DEF 骨直接写局部旋转，附属骨（ORG-*/MCH-*/头发 MCH 链）按播放公式自动同步，rest 状态下同步是零操作。
-- **根位移与整体旋转**：根位移（米，ardy 单位）作用于 MotionAnchor；整体旋转在导出时叠加进所有骨的 `R_T` 并决定 `global_root_heading`。
-- **导出与回放校验**：「保存 npz…」默认存到 `PlanaServer/motions/`，格式与 ardy `generate.py` 一致（20 帧 @20fps 静态循环，默认不含 `posed_joints`——播放端腿部 IK 缺该键时自动跳过、走纯旋转传递，精确往返）；「回放校验」把当前姿势走完整重定向管线（含腿部 IK）看真实效果，「播放 npz…」可打开任意 ardy npz 对照。
-- **撤销/恢复**：Ctrl+Z / Ctrl+Y，最多 64 步整姿势快照；SpinBox 连续微调按 0.8 s 时间窗合并为一步。
-- headless 测试（往返精度 / npz 格式 / FK 一致性 / 附属骨同步）：
-
-```powershell
-PlanaServer/engine/Godot_v4.7.2-stable_win64.exe --headless --path PlanaServer/godot_ar --script res://_test_pose_editor.gd
-```
-
-导出公式（`ardy_motion_client.gd::export_source_rotations`）：播放公式 `G_T = R_T · R_swing · G_S` 反解为 `R_T = G_T · G_S⁻¹ · R_swing⁻¹`；cskel27 关节坐标来自 `ardy_cskel27.gd`（`E:\ardy\ardy\assets\skeletons\cskel27\joints.p`）。
 
 ### 布料 C++ 内核（ClothSolver GDExtension）
 
