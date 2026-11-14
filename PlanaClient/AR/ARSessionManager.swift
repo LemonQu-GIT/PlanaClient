@@ -19,6 +19,9 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     // 每帧（ARKit 60fps）回调当前相机变换，供空间音频做监听者位姿；
     // 在 ARKit 内部线程调用，消费方自行切线程（避开 30fps 的发送门控）
     var onCameraTransform: ((simd_float4x4) -> Void)?
+    // 录制钩子（SessionRecorder）：每帧必达——录制固定原生 2K@60fps，
+    // 不受下方串流 fps 门控；回调在 ARKit 内部线程，录制器内部异步落盘
+    var onRecordFrame: ((ARFrame) -> Void)?
 
     // 相机画面发送上限：ARKit 原始帧为 1920x1440，长边超过上限时等比缩小（GPU 侧，
     // 开销极小）；上限即手机端"传出分辨率"档位（2K=2560 会被钳制到原生 1920）。
@@ -104,6 +107,9 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
         updateStats(frame)
         updateMarkerStabilization(frame)
 
+        // 录制：每帧必达（固定原生分辨率 60fps），放在串流门控之前
+        onRecordFrame?(frame)
+
         guard isStreaming else { return }
 
         // 传出帧率由设置决定：30fps 隔帧发送，60fps 全发
@@ -111,7 +117,7 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
         guard sentFrameCount % (outgoingFps >= 60 ? 1 : 2) == 0 else { return }
 
         guard let jpeg = makeJPEG(from: frame.capturedImage) else { return }
-        let depthPayload = makeDepthPayload(from: frame.sceneDepth?.depthMap)
+        let depthPayload = Self.makeDepthPayload(from: frame.sceneDepth?.depthMap)
         let cameraTransform = frame.camera.transform
         let scaledSize = scaledCameraSize(of: frame.capturedImage)
         let sensorFrame = SensorFrame(
@@ -133,6 +139,36 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
         )
 
         onFrame?(sensorFrame)
+    }
+
+    // MARK: - 录制采样
+
+    /// 为录制器组装一帧采样（ARKit 回调线程调用，只做轻量元数据打包）。
+    /// 相机信息按原生分辨率表达（录制固定不缩放，语义与串流 2K 档一致：
+    /// width/height = 竖屏取向后的原始尺寸，rawWidth/rawHeight = 横向传感器
+    /// 原始分辨率，intrinsics 以 raw 分辨率表达）；JPEG 编码/深度转换在
+    /// SessionRecorder 自己的队列上完成，不占 ARKit 线程。
+    func makeRecordSample(from frame: ARFrame, motion: MotionSample?) -> SessionRecorder.FrameSample {
+        let orientedSize = CIImage(cvPixelBuffer: frame.capturedImage)
+            .oriented(.right)
+            .extent.size
+        return SessionRecorder.FrameSample(
+            pixelBuffer: frame.capturedImage,
+            depthBuffer: frame.sceneDepth?.depthMap,
+            timestamp: frame.timestamp,
+            camera: CameraInfo(
+                width: Int(orientedSize.width),
+                height: Int(orientedSize.height),
+                rawWidth: CVPixelBufferGetWidth(frame.capturedImage),
+                rawHeight: CVPixelBufferGetHeight(frame.capturedImage),
+                intrinsics: Matrix3x3(frame.camera.intrinsics),
+                transform: Matrix4x4(frame.camera.transform),
+                pose: CameraPose(frame.camera.transform)
+            ),
+            trackingState: trackingStateText,
+            marker: currentMarkerInfo(),
+            motion: motion
+        )
     }
 
     // MARK: - 房间标记（ARImageAnchor）
@@ -365,7 +401,9 @@ final class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
         )
     }
 
-    private func makeDepthPayload(from pixelBuffer: CVPixelBuffer?) -> DepthPayload? {
+    /// float32 深度 → float16 位模式。串流路径与录制器共用（录制器在自己的
+    /// 队列上调用，像素缓冲由调用方持有）。static：不依赖实例状态。
+    static func makeDepthPayload(from pixelBuffer: CVPixelBuffer?) -> DepthPayload? {
         guard let pixelBuffer else { return nil }
 
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)

@@ -28,9 +28,24 @@ import simd
 /// 都 attach→connect→installTap→start、断开时 detach→removeTap→stop，反复重建
 /// 引擎图在时序敏感时会触发 AVAudioEngine 内部断言直接闪退（偶现于快速重连）。
 /// 输入 tap 也跨连接保留（引擎停止期间不会回调），仅在硬件格式变化时重装。
+/// 录制器需要的音频事件（与上行协议一一对应，顺序即线上顺序）。
+/// 断网录制时也会照常产生（本地 VAD 照跑，只是不上传）。
+enum AudioRecordEvent {
+    case speechStart
+    case utteranceBegin(byteCount: Int)
+    case utteranceChunk(Data)
+    case utteranceEnd
+}
+
 @MainActor
 final class AudioClient: ObservableObject {
     @Published private(set) var isConnected = false
+
+    /// 录制钩子：语音事件逐个喂给 SessionRecorder（由 SensorAppState 接线）
+    var onRecordEvent: ((AudioRecordEvent) -> Void)?
+    /// 录制钩子：连续麦克风 PCM（16kHz mono s16，VAD 之前的一切有效块）。
+    /// 下行播放期间的回声块不回调（与 ASR 路径同口径，避免 TTS 灌进麦克风轨）。
+    var onMicChunk: ((Data) -> Void)?
 
     private var task: URLSessionWebSocketTask?
     private let engine = AVAudioEngine()
@@ -141,6 +156,32 @@ final class AudioClient: ObservableObject {
         task?.cancel()
         task = nil
         isConnected = false
+        stopEngine()
+    }
+
+    // MARK: - 录制用麦克风采集（不建立连接）
+
+    /// 离线录制：只拉起引擎与输入 tap，不连 WebSocket。已连接时引擎本来
+    /// 就在跑（startEngine 有幂等护栏），这里直接 no-op。
+    func startCaptureOnly() {
+        guard task == nil, !engineRunning else { return }
+        Task {
+            let granted: Bool = await withCheckedContinuation { continuation in
+                AVAudioSession.sharedInstance().requestRecordPermission { granted in
+                    continuation.resume(returning: granted)
+                }
+            }
+            guard granted else {
+                print("audio: microphone permission denied (recording capture disabled)")
+                return
+            }
+            self.startEngine(recordEnabled: true)
+        }
+    }
+
+    /// 离线录制结束：仅在从未连接过的情况下停引擎（连接场景由 disconnect 负责）
+    func stopCaptureOnly() {
+        guard task == nil else { return }
         stopEngine()
     }
 
@@ -296,8 +337,9 @@ final class AudioClient: ObservableObject {
     }
 
     /// tap 转出的 16k 块在主线程做 VAD：维护预滚 -> 触发成句 -> 句尾上传。
+    /// 不再 guard isConnected：离线录制（startCaptureOnly）也要喂 VAD 与
+    /// 录制事件；不在线时 sendUtterance 内部会跳过上传。
     private func handleMicChunk(_ data: Data) {
-        guard isConnected else { return }
         // 下行播放期间麦克风收到的是 TTS 回声：整段丢弃并清空 VAD 状态，
         // 播完再静默一小段，滤掉房间回声尾巴
         let now = ProcessInfo.processInfo.systemUptime
@@ -307,6 +349,8 @@ final class AudioClient: ObservableObject {
         }
         let rms = AudioClient.rms(of: data)
         let frames = data.count / MemoryLayout<Int16>.size
+        // 连续麦克风录制：过了回声闸门的块一律落盘（VAD 之外的也录）
+        onMicChunk?(data)
         // 预滚缓冲始终维护：触发块先并入预滚，触发时整个预滚（含触发块）作为句子开头
         preRoll.append(data)
         preRollFrames += frames
@@ -327,6 +371,7 @@ final class AudioClient: ObservableObject {
             lastVoiceFrames = utteranceFrames
             // 通知 PC 用户开口了：AI 侧据此进入"说话中"占位，去抖等待窗口不会
             // 在这句话转写完成前把触发交给 AI（见 relay/events.py 的去抖说明）
+            onRecordEvent?(.speechStart)
             if let task {
                 Task { try? await task.send(.string("speech_start")) }
             }
@@ -390,22 +435,34 @@ final class AudioClient: ObservableObject {
 
     /// 整句上传：asr_begin:<总字节数> -> 64KB 二进制分块 -> asr_end，
     /// PC 收齐后整句 Whisper 转写。await 每个 send 天然保序并施加背压。
+    /// 录制：每个协议事件按"发送成功后"记账（离线不发送则直接记账），
+    /// 保证录制文件里的协议序列 == PC 实际收到的序列。
     private func sendUtterance(_ pcm: Data) async {
-        guard isConnected, !isSendingUtterance, let task else { return }
+        guard !isSendingUtterance, task != nil || onRecordEvent != nil else { return }
         isSendingUtterance = true
         defer { isSendingUtterance = false }
         let duration = Double(pcm.count) / 2 / pcmFormat.sampleRate
         print("audio: sending utterance \(String(format: "%.1f", duration))s")
         do {
-            try await task.send(.string("asr_begin:\(pcm.count)"))
+            if let task {
+                try await task.send(.string("asr_begin:\(pcm.count)"))
+            }
+            onRecordEvent?(.utteranceBegin(byteCount: pcm.count))
             let chunkBytes = 64 * 1024
             var offset = 0
             while offset < pcm.count {
                 let end = min(offset + chunkBytes, pcm.count)
-                try await task.send(.data(pcm.subdata(in: offset..<end)))
+                let chunk = pcm.subdata(in: offset..<end)
+                if let task {
+                    try await task.send(.data(chunk))
+                }
+                onRecordEvent?(.utteranceChunk(chunk))
                 offset = end
             }
-            try await task.send(.string("asr_end"))
+            if let task {
+                try await task.send(.string("asr_end"))
+            }
+            onRecordEvent?(.utteranceEnd)
         } catch {
             print("audio: utterance send failed: \(error.localizedDescription)")
         }

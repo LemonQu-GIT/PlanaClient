@@ -23,6 +23,8 @@ struct ContentView: View {
             TouchRelayView(
                 canSend: { appState.webSocket.isConnected },
                 send: { packet in
+                    // 录制进行中先记账（事件时间在主线程打），再照常发送
+                    appState.recorder.appendTouch(packet)
                     Task { await appState.webSocket.sendTouch(packet) }
                 }
             )
@@ -141,6 +143,18 @@ struct ContentView: View {
             Text(appState.streamClient.latencyMs.map { "\($0) ms" } ?? "-- ms")
                 .font(.subheadline.monospacedDigit().weight(.semibold))
                 .foregroundStyle(.secondary)
+            // 录制中：胶囊尾部追加红点 + 时长
+            if appState.recorder.isRecording {
+                Rectangle()
+                    .fill(.quaternary)
+                    .frame(width: 1, height: 14)
+                Circle()
+                    .fill(Color.red)
+                    .frame(width: 10, height: 10)
+                Text("REC \(Self.recorderClock(appState.recorder.elapsed))")
+                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.red)
+            }
         }
         .foregroundStyle(.primary)
         .padding(.horizontal, 18)
@@ -205,6 +219,45 @@ struct ContentView: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(!appState.webSocket.isConnected)
+
+                // 录制开关：不依赖连接状态（断网也能录，传感器本地拉起）
+                Button {
+                    appState.toggleRecording()
+                } label: {
+                    Label(appState.recorder.isRecording ? "Stop Debug" : "Debug",
+                          systemImage: appState.recorder.isRecording ? "stop.circle.fill" : "record.circle")
+                }
+                .buttonStyle(.bordered)
+                .tint(appState.recorder.isRecording ? .red : .primary)
+            }
+
+            // 录制状态行：进行中显示时长/帧数/体积；停止后提供分享
+            if appState.recorder.isRecording {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 10, height: 10)
+                    Text("REC \(Self.recorderClock(appState.recorder.elapsed))")
+                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.red)
+                    Spacer()
+                    Text("\(appState.recorder.frames) 帧 · \(ByteCountFormatter.string(fromByteCount: appState.recorder.bytes, countStyle: .binary))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            } else if let recordingURL = appState.recorder.lastFileURL {
+                HStack(spacing: 10) {
+                    ShareLink(item: recordingURL) {
+                        Label("分享录制", systemImage: "square.and.arrow.up")
+                    }
+                    .buttonStyle(.bordered)
+                    Text(recordingURL.lastPathComponent)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                }
             }
 
             HStack(spacing: 8) {
@@ -347,6 +400,12 @@ struct ContentView: View {
     }
 
     static let projectURL = URL(string: "https://github.com/LemonQu-GIT/PlanaClient")!
+
+    /// 秒 → m:ss（录制时长展示）
+    static func recorderClock(_ interval: TimeInterval) -> String {
+        let total = Int(interval)
+        return "\(total / 60):\(String(format: "%02d", total % 60))"
+    }
 }
 
 @MainActor
@@ -397,6 +456,7 @@ final class SensorAppState: ObservableObject {
     let audioClient = AudioClient()
     let motion = MotionManager()
     let arSession: ARSessionManager
+    let recorder = SessionRecorder()
     private var cancellables = Set<AnyCancellable>()
     private var settingsPushTask: Task<Void, Never>?
 
@@ -411,6 +471,31 @@ final class SensorAppState: ObservableObject {
             Task {
                 await webSocket?.send(frame: outbound)
             }
+        }
+        // 录制：每帧喂给录制器（ARKit 线程回调；录制器内部异步编码落盘）。
+        // motion 拼接点与串流路径一致——附最新的 CoreMotion 采样进元数据
+        arSession.onRecordFrame = { [weak arSession, weak motion, weak recorder] frame in
+            guard let recorder, recorder.isActive else { return }
+            guard let sample = arSession?.makeRecordSample(from: frame, motion: motion?.latestMotion) else { return }
+            recorder.captureFrame(sample)
+        }
+        // 音频协议事件 → 录制器（speech_start / asr_begin / 分块 / asr_end）
+        audioClient.onRecordEvent = { [weak recorder] event in
+            guard let recorder else { return }
+            switch event {
+            case .speechStart:
+                recorder.appendSpeechStart()
+            case .utteranceBegin(let byteCount):
+                recorder.appendUtteranceBegin(byteCount: byteCount)
+            case .utteranceChunk(let data):
+                recorder.appendUtteranceChunk(data)
+            case .utteranceEnd:
+                recorder.appendUtteranceEnd()
+            }
+        }
+        // 连续麦克风 PCM → 录制器（不走 VAD，全程环境音也落盘；通道 9）
+        audioClient.onMicChunk = { [weak recorder] data in
+            recorder?.appendMicChunk(data)
         }
         // 空间音频：ARKit 60fps 相机位姿喂给 AudioClient（在 ARKit 线程回调，
         // 切到主线程更新声源位置——转头时声音始终钉在模型的世界方向）
@@ -428,12 +513,20 @@ final class SensorAppState: ObservableObject {
                 Task { @MainActor in
                     guard let self else { return }
                     if connected {
-                        self.arSession.start()
                         self.motion.start()
+                        // 离线录制中接入网络：AR 会话已在跑，不重新 run
+                        // （resetTracking 会换世界原点，把录制里的坐标系切断）
+                        if !self.recorder.isRecording {
+                            self.arSession.start()
+                        }
                         self.isStreaming = true
                         self.arSession.isStreaming = true
                         // 连接建立即下发当前串流设置（Godot 重启后靠它重新对齐）
                         await self.pushStreamSettings()
+                    } else if self.recorder.isRecording {
+                        // 录制进行中断线：传感器继续跑（录制不依赖连接），只停串流
+                        self.isStreaming = false
+                        self.arSession.isStreaming = false
                     } else {
                         self.arSession.stop()
                         self.motion.stop()
@@ -473,9 +566,18 @@ final class SensorAppState: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+        recorder.objectWillChange
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    self?.objectWillChange.send()
+                }
+            }
+            .store(in: &cancellables)
     }
 
     func stop() {
+        // app 退出/视图卸载兜底：录制中的文件先收尾（写结束标记并关闭）
+        recorder.stop()
         arSession.stop()
         motion.stop()
         webSocket.disconnect()
@@ -506,6 +608,29 @@ final class SensorAppState: ObservableObject {
         }
     }
 
+    // MARK: - 录制
+
+    /// 录制不依赖连接：断网时本地拉起 AR 会话/运动/麦克风（不连 PC）；
+    /// 连接状态下只开关录制，传感器本来就由连接 sink 管理。
+    /// 停止时若从未连接过，把本地拉起的传感器一并停掉。
+    func toggleRecording() {
+        if recorder.isRecording {
+            recorder.stop()
+            if !webSocket.isConnected {
+                arSession.stop()
+                motion.stop()
+                audioClient.stopCaptureOnly()
+            }
+        } else {
+            if !webSocket.isConnected {
+                arSession.start()
+                motion.start()
+            }
+            audioClient.startCaptureOnly()
+            recorder.start()
+        }
+    }
+
     // MARK: - 串流设置下发
 
     /// 把当前设置以 JSON 文本发到 /phone，中继转发给 Godot（消费 return 部分）
@@ -518,6 +643,7 @@ final class SensorAppState: ObservableObject {
         )
         guard let data = try? JSONEncoder().encode(packet),
               let text = String(data: data, encoding: .utf8) else { return }
+        recorder.appendSettings(text)
         await webSocket.sendText(text)
     }
 

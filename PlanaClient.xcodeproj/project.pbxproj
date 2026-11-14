@@ -19,6 +19,7 @@
 		11AA00000000000000000011 /* StreamPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11BB00000000000000000013 /* StreamPreviewView.swift */; };
 		11AA00000000000000000012 /* TouchRelayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11BB00000000000000000014 /* TouchRelayView.swift */; };
 		11AA00000000000000000013 /* AudioClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11BB00000000000000000015 /* AudioClient.swift */; };
+		11AA00000000000000000014 /* SessionRecorder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11BB00000000000000000016 /* SessionRecorder.swift */; };
 		11AA00000000000000000009 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 11BB00000000000000000011 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -35,6 +36,7 @@
 		11BB00000000000000000013 /* StreamPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AR/StreamPreviewView.swift; sourceTree = "<group>"; };
 		11BB00000000000000000014 /* TouchRelayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Network/TouchRelayView.swift; sourceTree = "<group>"; };
 		11BB00000000000000000015 /* AudioClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Network/AudioClient.swift; sourceTree = "<group>"; };
+		11BB00000000000000000016 /* SessionRecorder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sensors/SessionRecorder.swift; sourceTree = "<group>"; };
 		11BB00000000000000000009 /* PlanaClient.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = PlanaClient.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		11BB00000000000000000010 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		11BB00000000000000000011 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -68,6 +70,7 @@
 				11BB00000000000000000004 /* ARSessionManager.swift */,
 				11BB00000000000000000005 /* SensorFrame.swift */,
 				11BB00000000000000000006 /* MotionManager.swift */,
+				11BB00000000000000000016 /* SessionRecorder.swift */,
 				11BB00000000000000000007 /* WebSocketClient.swift */,
 				11BB00000000000000000008 /* Packet.swift */,
 				11BB00000000000000000012 /* StreamClient.swift */,
@@ -163,6 +166,7 @@
 				11AA00000000000000000004 /* ARSessionManager.swift in Sources */,
 				11AA00000000000000000005 /* SensorFrame.swift in Sources */,
 				11AA00000000000000000006 /* MotionManager.swift in Sources */,
+				11AA00000000000000000014 /* SessionRecorder.swift in Sources */,
 				11AA00000000000000000007 /* WebSocketClient.swift in Sources */,
 				11AA00000000000000000008 /* Packet.swift in Sources */,
 				11AA00000000000000000010 /* StreamClient.swift in Sources */,
@@ -189,7 +193,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.4;
+				MARKETING_VERSION = 0.1.7;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.planaclient.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -212,7 +216,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.1.4;
+				MARKETING_VERSION = 0.1.7;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.planaclient.app;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
