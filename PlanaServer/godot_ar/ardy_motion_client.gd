@@ -101,6 +101,15 @@ const SOMA_TPOSE_SEGS := [
 
 # somaskel77 标准 T-pose 总身高（米），根位移比例基准
 const SOMA_HUMAN_HEIGHT := 1.7641
+# somaskel77 标准 T-pose 骨盆在踝上方的高度（米；与总身高同源，somaskel77
+# neutral joints：Hips.y − mean(LeftFoot.y, RightFoot.y) = 0.9379）。
+# 根位移 Y 用"直腿髋踝距"比例缩放（腿形保持），XZ 仍用总身高比例。
+const SOMA_STAND_PELVIS_ABV_ANKLE := 0.9379
+# somaskel77 标准 T-pose 站立脚位（踝 xz，米；neutral：±0.1004 / −0.0169）。
+# 脚踝锚定的"站立参考"：坐姿等首帧非站立的 npz/流，脚相对站立位的前伸量
+# 必须保留——否则脚踝被钉在髋正下方，大腿抬不成水平（坐着但腿是站的）。
+const SOMA_STAND_FOOT_L := Vector2(0.1004, -0.0169)
+const SOMA_STAND_FOOT_R := Vector2(-0.1005, -0.0166)
 
 # ---- 流式缓冲/节拍（仅当消息带 "pace":"adaptive" 时启用，ardy 老流保持原行为） ----
 # 服务端以固定 30fps 产帧、每 15 帧广播一批；生产速率只要略低于消费速率，老实现
@@ -129,6 +138,9 @@ var _loop_mode := false           # npz 调试回放：循环播放，忽略实�
 var _adaptive := false            # 实时流是否用"缓冲余量闭环变速"（消息 pace=adaptive）
 var _cursor := 0                  # 插值区间起点索引（f0 = _frames[_cursor]）
 var _feet_origin := [Vector3.ZERO, Vector3.ZERO]   # 脚踝轨迹原点（[左,右]，ardy 米）
+var _feet_pose_off := [Vector3.ZERO, Vector3.ZERO] # 首帧脚位−站立脚位的姿态偏移（soma 米）
+var _soma_pelvis_above_ankle := 0.0  # 模型 rest 直腿髋踝距（ardy 米，setup 实测）
+var _leg_yfactor := 0.0              # 根位移 Y 的腿长比例因子（0 = 退回总身高比例）
 
 # 腿部两骨 IK：把脚踝精确踩到 ardy 轨迹上（旋转传递只能保证段方向，骨长比例
 # 不同的两副骨架做不到脚贴地）。setup 时预计算，process_motion 末尾覆盖腿骨姿势。
@@ -136,11 +148,24 @@ var _leg_ik := {}                 # "L"/"R" -> 求解所需常量字典
 var _gT_frame := {}               # 本帧各映射骨全局旋转 Basis（锚点与 IK 查询用）
 var _look_driven := {}            # 头颈骨 g_idx -> true（注视系统所有物）
 var _look_requested := false      # 外部请求的注视归属（set_head_look 命令的原值）
-var _look_owns_head := false      # 生效的注视归属：请求值且非 npz 回放。npz 循环回放
+var _look_owns_head := false      # 生效的注视归属：请求值且（非 npz 回放 或 开了
+                                  # npz_look_capture）。否则 npz 循环回放期间动作必须
+                                  # 无条件接管头颈（与 pose_editor 回放同语义），避免
+                                  # 大脑在 npz 期间下发 set_eyesight 把头写跳过后冻结
+## npz 回放期间的头颈归属：false（默认，与 pose_editor 回放一致）= 动作完全接管头颈；
+## true = npz 只驱动身体、头颈交给 look_at。剧情模式必须开（视线事件要能生效，
+## 而剧情里 idle 基础动作是一直在播的）。
+var npz_look_capture := false
+
+# ---- npz 循环回放的播放控制（姿势编辑器时间轴用；对实时流无影响）----
+## 暂停：播放头不前进，但仍按当前播放头写骨骼（拖时间轴可逐帧看姿势）。
+var npz_paused := false
+## 循环区间（帧号，含头不含尾；-1 = 不限制）。裁剪动作长度 = 只播这个区间。
+var npz_loop_start := -1
+var npz_loop_end := -1
+var _npz_raw := {}                # 最近一次 load_npz_loop 的原始 .npy 解析结果
+var _npz_path := ""
 var _anchor_missing_warned := false   # 锚点帧缺失诊断只打一次
-                                  # 期间动作必须无条件接管头颈（与 pose_editor 回放
-                                  # 同语义），否则大脑在 npz 期间下发 set_eyesight 会
-                                  # 把头颈写跳过、头冻结在原地
 
 # 头部限位（穿模防护）：对齐 look_at 的安全包络（max_yaw 60 / pitch_up 55 /
 # pitch_down 45），对"头相对胸口"的旋转增量做欧拉限位——舞蹈甩头超出颈椎
@@ -161,7 +186,15 @@ var _head_rel_rest := {}          # 头颈目标骨 g_idx -> 相对胸口的 res
 ## set_eyesight/set_head_look 不再夺走头颈，动作的头始终跟随 npz。
 func set_head_look(enabled: bool) -> void:
 	_look_requested = enabled
-	_look_owns_head = enabled and not _loop_mode
+	_look_owns_head = enabled and (not _loop_mode or npz_look_capture)
+
+
+## npz 回放期间的头部归属（剧情模式）：true = npz 只驱动身体，头颈继续由 look_at
+## 接管（视线事件要生效）；false = 默认语义，npz 完全接管头颈。
+func set_npz_look_capture(enabled: bool) -> void:
+	npz_look_capture = enabled
+	if _loop_mode:
+		_look_owns_head = enabled and _look_requested
 
 
 ## 是否正在循环回放 npz（receiver 的注视挂起判定用）
@@ -184,6 +217,8 @@ func _commit_motion_offset() -> void:
 		return
 	if _model_stage.has_method("set_model_position"):
 		var world: Vector3 = Basis.from_euler(_model_stage.model_rotation) * offset
+		world.y = 0.0   # Y 不入位置：根高是会话内姿态（坐/蹲），平坦世界持久化
+		# 会让会话结束回站立 rest 的模型沉进地面
 		_model_stage.set_model_position(_model_stage.model_position + world)
 	_model_stage.set_motion_offset(Vector3.ZERO)
 	_applied_offset = Vector3.ZERO
@@ -199,10 +234,7 @@ func recenter_motion() -> bool:
 		return false
 	if not _frames.is_empty():
 		var cursor: int = clampi(_cursor, 0, _frames.size() - 1)
-		var f: Dictionary = _frames[cursor]
-		_root_origin = f["pos"]
-		if f["feet"] != null:
-			_feet_origin = [f["feet"][0], f["feet"][1]]
+		_anchor_session_origin(_frames[cursor])
 	# recenter_to_home 内部会 motion_offset=0 + 位置回 home + apply_transform
 	if _model_stage.has_method("recenter_to_home"):
 		_model_stage.recenter_to_home()
@@ -336,8 +368,56 @@ func setup(sk: Skeleton3D, model_stage) -> void:
 			"rest_ankle": a,                               # rest 踝位置（骨架系）
 		}
 
-	print("ArdyMotionClient: 就绪，映射 %d 骨，一致 T-pose 链 %d 骨，腿 IK %d 条"
-		% [_apply_order.size(), _tpose_chain.size(), _leg_ik.size()])
+	# SOMA 根高度基准：模型 rest（站立，脚踩地）时骨盆在踝上方的高度，折算成
+	# ardy 米。会话根锚点 Y 用"踝高 + somaskel77 直腿髋踝距"而不是首帧根——
+	# 生成/npz 的首帧可能已经是坐姿等非站立姿态（SOMA 直出坐姿 root_y≈0.57 vs
+	# 站立≈0.99），按首帧锚定会把初始下落整个吞掉：node 不降 + 腿 IK 把踝钉在
+	# 站立 rest → 坐姿动作全程直腿站立渲染（上半身却是坐姿）。
+	# Y 位移按"模型髋踝距 / somaskel77 髋踝距"缩放（腿形保持：坐得同样深时
+	# 大腿方向与 soma 一致）；XZ 仍用总身高比例（步幅语义不变）。
+	var rest_pelvis := skeleton.find_bone("ORG-spine")
+	var foot_l := skeleton.find_bone("DEF-foot.L")
+	var foot_r := skeleton.find_bone("DEF-foot.R")
+	_soma_pelvis_above_ankle = 0.0
+	if rest_pelvis >= 0 and foot_l >= 0 and _model_stage != null:
+		var ankle_y: float = skeleton.get_bone_global_rest(foot_l).origin.y
+		if foot_r >= 0:
+			ankle_y = (ankle_y + skeleton.get_bone_global_rest(foot_r).origin.y) * 0.5
+		var hip_above_ankle: float = skeleton.get_bone_global_rest(rest_pelvis).origin.y - ankle_y
+		# 骨架(GLB)单位 → 世界米(×model_scale) → ardy 米(×SOMA_H/TARGET)
+		_soma_pelvis_above_ankle = maxf(hip_above_ankle * _model_stage.model_scale
+			* SOMA_HUMAN_HEIGHT / _model_stage.TARGET_MODEL_HEIGHT, 0.0)
+		_leg_yfactor = _soma_pelvis_above_ankle * (_model_stage.TARGET_MODEL_HEIGHT
+			/ SOMA_HUMAN_HEIGHT) / SOMA_STAND_PELVIS_ABV_ANKLE
+
+	print("ArdyMotionClient: 就绪，映射 %d 骨，一致 T-pose 链 %d 骨，腿 IK %d 条，根高基准 %.3fm（Y 比例 %.3f）"
+		% [_apply_order.size(), _tpose_chain.size(), _leg_ik.size(), _soma_pelvis_above_ankle, _leg_yfactor])
+
+
+## 会话锚点：根原点 Y = "踝高 + somaskel77 直腿髋踝距"（"模型呈 rest 站立"
+## 对应的 soma 根高）；脚踝原点取首帧（轨迹参考），另存"首帧脚位 − 站立脚位"
+## 的姿态偏移（按腿长比例缩放，见 process_motion 踝目标）。无 feet 退回首帧（旧语义）。
+func _anchor_session_origin(f: Dictionary) -> void:
+	_root_origin = f["pos"]
+	if f["feet"] != null:
+		_feet_origin = [f["feet"][0], f["feet"][1]]
+		_root_origin.y = (_feet_origin[0].y + _feet_origin[1].y) * 0.5 + SOMA_STAND_PELVIS_ABV_ANKLE
+		# 姿态偏移：坐姿等首帧脚相对站立脚位的前伸量，按腿长比例折算（骨架单位）。
+		# 走路步幅走总身高比例（k），这里只修"脚相对髋的静止几何"。
+		var pose_ratio := _feet_pose_ratio()
+		_feet_pose_off = [
+			(Vector3(_feet_origin[0].x, 0.0, _feet_origin[0].z) - Vector3(SOMA_STAND_FOOT_L.x, 0.0, SOMA_STAND_FOOT_L.y)) * pose_ratio,
+			(Vector3(_feet_origin[1].x, 0.0, _feet_origin[1].z) - Vector3(SOMA_STAND_FOOT_R.x, 0.0, SOMA_STAND_FOOT_R.y)) * pose_ratio,
+		]
+	else:
+		_feet_pose_off = [Vector3.ZERO, Vector3.ZERO]
+
+
+## 首帧脚位偏移的缩放比 = 腿长比例 / 总身高比例（无模型基准时退 1 = 旧行为）。
+func _feet_pose_ratio() -> float:
+	if _model_stage == null or _leg_yfactor <= 0.0:
+		return 1.0
+	return _leg_yfactor / (_model_stage.TARGET_MODEL_HEIGHT / SOMA_HUMAN_HEIGHT)
 
 
 ## SOMA 一致 T-pose 的段目标（bone→child 在 T-pose 里指向 target_dir）。
@@ -476,9 +556,7 @@ func on_frames(message: Dictionary) -> void:
 		else:
 			_playhead = float(_frames[0]["t"]) + PREROLL_FRAMES
 		_cursor = 0
-		_root_origin = _frames[0]["pos"]
-		if _frames[0]["feet"] != null:
-			_feet_origin = [_frames[0]["feet"][0], _frames[0]["feet"][1]]
+		_anchor_session_origin(_frames[0])
 	_stall_t = 0.0
 
 
@@ -499,6 +577,11 @@ func on_stop() -> void:
 ## 头颈归属恢复为回放前外部请求的状态（回放期间 set_head_look 的请求被挂起）。
 func exit_npz_loop() -> void:
 	_loop_mode = false
+	npz_paused = false
+	npz_loop_start = -1
+	npz_loop_end = -1
+	_npz_raw = {}
+	_npz_path = ""
 	_look_owns_head = _look_requested
 	_frames.clear()
 	_cursor = 0
@@ -558,14 +641,103 @@ func load_npz_loop(path: String) -> bool:
 
 	_motion_id = -2
 	_loop_mode = true
-	_look_owns_head = false   # 回放期间动作无条件接管头颈（挂起注视归属请求）
+	npz_paused = false
+	npz_loop_start = -1
+	npz_loop_end = -1
+	_npz_raw = npy
+	_npz_path = path
+	# 回放期间动作无条件接管头颈（挂起注视归属请求）；剧情模式 npz_look_capture=true
+	# 时例外：npz 只驱动身体，头颈交给 look_at（否则一直播 idle 就永远改不了视线）
+	_look_owns_head = npz_look_capture and _look_requested
 	_playhead = 0.0
-	_root_origin = _frames[0]["pos"]
-	if _frames[0]["feet"] != null:
-		_feet_origin = [_frames[0]["feet"][0], _frames[0]["feet"][1]]
+	_anchor_session_origin(_frames[0])
 	_stall_t = 0.0
 	print("ArdyMotionClient: npz 循环回放 %d 帧 @%.0ffps (%s)" % [n_frames, _fps, path])
 	return true
+
+
+# ------------------------------------------------- npz 回放控制（时间轴/裁剪） ----
+
+## 当前回放的帧数（未在回放返回 0）。
+func npz_frame_count() -> int:
+	return _frames.size() if _loop_mode else 0
+
+
+## 当前回放的 fps（未在回放返回 0）。
+func npz_fps() -> float:
+	return _fps if _loop_mode else 0.0
+
+
+## 当前回放的文件路径（未在回放为空串）。
+func npz_source_path() -> String:
+	return _npz_path if _loop_mode else ""
+
+
+## 播放头位置（帧，float；未在回放返回 -1）。
+func npz_playhead() -> float:
+	return _playhead if _loop_mode else -1.0
+
+
+## 可播放区间（帧号，含头不含尾）：没裁剪时 = [0, 帧数]。
+func npz_range() -> Vector2i:
+	var n := npz_frame_count()
+	if n <= 0:
+		return Vector2i(0, 0)
+	if npz_loop_start < 0 or npz_loop_end <= npz_loop_start:
+		return Vector2i(0, n)
+	var lo := clampi(npz_loop_start, 0, n - 1)
+	var hi := clampi(npz_loop_end, lo + 1, n)
+	return Vector2i(lo, hi)
+
+
+## 可播放的第一帧（区间头，含）。
+func npz_play_min() -> int:
+	return npz_range().x
+
+
+## 可播放的最后一帧（区间尾减一，含）。
+func npz_play_max() -> int:
+	var r := npz_range()
+	return maxi(r.y - 1, r.x)
+
+
+## 设置循环区间（裁剪动作长度）：只播 [start, end) 帧，播放头被拉到区间内。
+## 传整段 = 恢复全片循环。
+func set_npz_range(start: int, end: int) -> void:
+	var n := npz_frame_count()
+	if n <= 0:
+		return
+	var lo := clampi(start, 0, n - 1)
+	var hi := clampi(end, lo + 1, n)
+	if lo <= 0 and hi >= n:
+		npz_loop_start = -1          # 整段 = 不裁剪
+		npz_loop_end = -1
+	else:
+		npz_loop_start = lo
+		npz_loop_end = hi
+	if _playhead < float(npz_play_min()) or _playhead > float(npz_play_max()):
+		npz_seek(float(npz_play_min()))
+
+
+## 跳转到某一帧（暂停时可直接逐帧看姿势）。
+func npz_seek(frame: float) -> void:
+	if not _loop_mode or _frames.is_empty():
+		return
+	_playhead = clampf(frame, float(npz_play_min()), float(npz_play_max()))
+	_cursor = 0
+
+
+## 回放缓冲某一帧的拷贝（裁剪导出用）：{pos: Vector3, rots: Array[Quaternion], feet}。
+func npz_frame_at(index: int) -> Dictionary:
+	if not _loop_mode or index < 0 or index >= _frames.size():
+		return {}
+	return _frames[index]
+
+
+## 回放文件的原始 .npy 解析结果（键 -> {shape, data}，Global_rot_mats/posed_joints 等
+## 附加数组裁剪时要原样切帧带过去；rot_deltas/root_positions/feet/fps 由帧数据重写）。
+func npz_raw_arrays() -> Dictionary:
+	return _npz_raw
 
 
 func _read_npz(path: String) -> Dictionary:
@@ -699,7 +871,9 @@ func process_motion(delta: float) -> void:
 	# 排掉积压；余量见底 → 冻结播放头等下一批（**绝不跳帧追时间**，跳帧就是真机
 	# 看到的"瞬移"）。持续断粮超过 STALL_TIMEOUT_SEC 才认定停流，交回头部给注视。
 	var speed := 1.0
-	if _adaptive and not _loop_mode:
+	if _loop_mode and npz_paused:
+		speed = 0.0      # 时间轴暂停：播放头不动，但仍按当前帧写骨骼（可逐帧看）
+	elif _adaptive and not _loop_mode:
 		var newest := float(_frames[_frames.size() - 1]["t"])
 		var lead := newest - _playhead
 		if lead <= MIN_LEAD_FRAMES:
@@ -713,9 +887,13 @@ func process_motion(delta: float) -> void:
 			var err: float = (lead - TARGET_LEAD_FRAMES) / TARGET_LEAD_FRAMES
 			speed = clampf(1.0 + err * 0.6, PLAYBACK_SPEED_MIN, PLAYBACK_SPEED_MAX)
 	_playhead += delta * _fps * speed
-	if _loop_mode and _frames.size() >= 2 and _playhead > float(_frames[_frames.size() - 1]["t"]):
-		_playhead = float(_frames[0]["t"])   # 循环回绕（root 原点不变，位移自然归零）
-		_cursor = 0
+	if _loop_mode and _frames.size() >= 2:
+		# 循环回绕：只在裁剪区间内绕（区间由姿势编辑器时间轴设定，默认全片）
+		var lo := float(npz_play_min())
+		var hi := float(npz_play_max())
+		if _playhead > hi or _playhead < lo:
+			_playhead = lo
+			_cursor = 0
 
 	# 丢弃已播完的帧（流式模式限制内存；循环回放不丢帧，回绕需完整数据）
 	while not _loop_mode and _frames.size() >= 2 and float(_frames[1]["t"]) <= _playhead:
@@ -753,6 +931,10 @@ func process_motion(delta: float) -> void:
 	var world_factor: float = _model_stage.TARGET_MODEL_HEIGHT / SOMA_HUMAN_HEIGHT \
 		if _model_stage != null else 1.0
 	var root_delta: Vector3 = (root_pos - _root_origin) * world_factor
+	# Y 改按腿长比例：髋踝垂直压缩等比 → 坐/蹲深度与 soma 腿形一致（总身高比例
+	# 会过度下压——模型腿占身比小于 somaskel77）。无 feet 的会话退回总身高比例。
+	if _leg_yfactor > 0.0 and f0["feet"] != null:
+		root_delta.y = (root_pos.y - _root_origin.y) * _leg_yfactor
 	if LOCK_ROOT_XZ:
 		root_delta = Vector3(0.0, root_delta.y, 0.0)   # 原地动作：只保留蹲起/跳跃的升降
 	if _model_stage != null:
@@ -782,7 +964,14 @@ func process_motion(delta: float) -> void:
 			# 动作写的前倾/侧弯脖子，look 的转头就会以歪脖子为支点：抬头时
 			# 后脑/头顶插进胸口（真机"头嵌入身体"）。这里每帧把动作驱动过的
 			# 头颈骨复位到 rest，随后 look_at 再按它自己的骨集写（等价无动作）。
-			_gT_frame[g_idx] = gT_basis
+			# _gT_frame 必须写**复位后的真实全局**（锚×rest 局部），不能写动作帧
+			# gT_basis：手臂链的锚点祖先正是 ORG-spine.003，若按动作帧算手臂
+			# 局部、父骨却已复位，双臂会整体差"复位差"（坐姿颈前倾 53° → 双臂
+			# 拧 53°，上身看着后仰——story/look 模式专属，站走不暴露）。
+			var anc0: int = _anchor_ancestor[g_idx]
+			var anchor0: Basis = (_gT_frame[anc0] if (anc0 >= 0 and _gT_frame.has(anc0))
+				else Basis.IDENTITY) * _anchor_path[g_idx]
+			_gT_frame[g_idx] = anchor0 * _rest_local_basis[g_idx]
 			skeleton.reset_bone_pose(g_idx)
 			continue
 
@@ -839,7 +1028,8 @@ func process_motion(delta: float) -> void:
 			# 骨架系目标 = rest 踝 + 踝轨迹增量 − 根位移（LOCK_ROOT_XZ 后的
 			# root_delta 就是 anchor 实际应用的偏移，骨架系里只差除以 model_scale）
 			var target: Vector3 = leg.rest_ankle \
-				+ (f_now - _feet_origin[si]) * k - root_delta / model_scale
+				+ (f_now - _feet_origin[si]) * k + _feet_pose_off[si] * k \
+				- root_delta / model_scale
 			_solve_leg_ik(leg, target, _gT_frame[leg.foot])
 
 	active = true

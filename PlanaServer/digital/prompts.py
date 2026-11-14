@@ -60,6 +60,8 @@ _RULES_GIT = """\
    是幂等的，可以直接重跑。
    如果任务的目标是**你自己的**仓库，不要指望任务收尾的自动 PR——那是给老师
    主仓库用的；直接在 github_tool 里完成上传，并在汇报里贴出文件 URL。
+
+8. 你可以读取关于本项目的记忆，但是不要修改本次项目相关的记忆文件。
 """
 
 
@@ -111,7 +113,7 @@ def build_prompt(task: dict, cfg: dict | None = None,
             parts.append("（只在这里工作；仓库是老师项目的独立副本，"
                          "改动留在副本里，由老师审查后合并。）")
     if kind == "code":
-        parts.append("提示：先看仓库现状（git status / 相关文件），改动尽量小而清楚；"
+        parts.append("提示：先看仓库现状（git status / 相关文件，需要时git pull更新），改动尽量小而清楚；"
                      "有测试命令就跑一遍，把结果写进汇报。")
     elif kind == "observe":
         parts.append("提示：这是只读任务，不要修改任何文件；结论直接写进汇报。")

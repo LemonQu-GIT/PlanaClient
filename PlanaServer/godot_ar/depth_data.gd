@@ -16,6 +16,11 @@ var width := 0
 var height := 0
 var map := PackedFloat32Array()
 var has_data := false
+# 深度图→屏幕的方向/裁剪补偿（实例可覆盖）：默认值按"9:16 画布 + 3:4 相机图"
+# 标定；导出画布与图像同分辨率（3:4）时裁剪消失，须按画布/图像几何重算
+# （公式：s=max(画宽/图宽,画高/图高)，scale=(画高/(图高·s), 画宽/(图宽·s))）
+var uv_rotation := DEPTH_UV_ROTATION
+var uv_scale := DEPTH_UV_SCALE
 
 
 func update_from_bytes(data: PackedByteArray, w: int, h: int, encoding: String) -> void:
@@ -50,14 +55,44 @@ func decode(data: PackedByteArray, w: int, h: int, encoding: String) -> PackedFl
 # 屏幕 UV → 深度图 UV：先旋转补偿传感器方向，再在中心缩放视场差异
 func transform_uv(uv: Vector2) -> Vector2:
 	var duv := uv
-	match DEPTH_UV_ROTATION & 3:
+	match uv_rotation & 3:
 		1:
 			duv = Vector2(uv.y, 1.0 - uv.x)
 		2:
 			duv = Vector2(1.0 - uv.x, 1.0 - uv.y)
 		3:
 			duv = Vector2(1.0 - uv.y, uv.x)
-	return (duv - Vector2(0.5, 0.5)) * DEPTH_UV_SCALE + Vector2(0.5, 0.5)
+	return (duv - Vector2(0.5, 0.5)) * uv_scale + Vector2(0.5, 0.5)
+
+
+## 底部带多采样地面估计：把画面底部一条带的深度点反投影回世界，取偏低分位的 y
+## 当作地面高度。单点探测依赖"模型脚底那个像素恰好是地面"——相机接近水平时
+## 该像素常落在墙/床上，首帧一锁就锁在相机高度（贴地 gating 只在拖动或未贴地时
+## 跑，锁错后永远修不回来，模型从此悬浮）。地面必然低于相机：用这条硬约束过滤
+## 墙面点，再取 30% 分位偏向最低的大平面（地板），抗床/桌面占满底带的干扰。
+## 候选不足（当前画面看不到地面）返回 NAN，调用方保持未贴地下帧重试。
+static func estimate_floor_y(depth: DepthData, camera: Camera3D, vs: Vector2) -> float:
+	if depth == null or not depth.has_data or camera == null:
+		return NAN
+	var cam_y := camera.global_position.y
+	var ys := PackedFloat32Array()
+	for row in 3:
+		for col in 4:
+			var u := 0.125 + 0.25 * float(col)
+			var v := 0.74 + 0.09 * float(row)   # 底部带三行：0.74 / 0.83 / 0.92
+			var d := depth.sample(Vector2(u, v), DEPTH_SAMPLE_RADIUS, DEPTH_GROUND_PERCENTILE)
+			if not is_finite(d) or d <= DEPTH_MIN_METERS:
+				continue
+			var world := camera.project_position(Vector2(u * vs.x, v * vs.y), d)
+			if not is_finite(world.y):
+				continue
+			if world.y > cam_y - 0.35:
+				continue
+			ys.append(world.y)
+	if ys.size() < 4:
+		return NAN
+	ys.sort()
+	return ys[int(0.3 * float(ys.size() - 1))]
 
 
 # 邻域采样：取 radius 邻域内的有效深度值，返回 percentile 分位数（0.5 = 中值，滤噪）。

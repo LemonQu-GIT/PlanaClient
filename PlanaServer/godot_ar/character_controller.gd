@@ -40,21 +40,27 @@ var skeleton: Skeleton3D
 var camera: Camera3D
 
 # ---- 头部朝向（look-at）调参（转发给 MMDBoneAPI）----
+# 注意：yaw/pitch 都是**相对身体（肩/胸）朝向**的偏角，限位也在相对坐标系里。
+# 动作把身体转过去（背对相机）时头只会在肩膀允许的范围内偏，不会拧 180°
+# 从背后看回来（参考骨与实现见 mmd_bone_api.gd 的 BODY_REF_BONE）。
 var look_enabled := true
 var look_speed := 10.0                      # 头转向摄像机的平滑速度，越大越跟手
 var look_delay := 0.2                       # 摄像机目标延迟（秒）
-var max_yaw_deg := 60.0                     # 左右摇头最大角度
-var max_pitch_up_deg := 55.0                # 抬头最大角度
-var max_pitch_down_deg := 45.0              # 低头最大角度
+var max_yaw_deg := 60.0                     # 左右摇头最大角度（相对肩部朝向）
+var max_pitch_up_deg := 55.0                # 抬头最大角度（相对身体姿态）
+var max_pitch_down_deg := 45.0              # 低头最大角度（相对身体姿态）
+var look_fade_sec := -1.0                   # 本次视线切换的渐变秒数（<0 = 指数平滑）
 
 # ---- 视线模式（AI 远程控制，set_eyesight）----
 # gaze=注视相机（默认）；idle=停止跟踪（process_character 停写头颈/眼球，
 # 视线停在原地，眨眼/表情照常；receiver 会同步让动作跳过头颈写入防打架）；
-# up/down/left/right=看向"用户视角"的四个方向（目标点见 _eyesight_target）；
+# up/down/left/right=模型**自己**的四个极限转头角度（相对肩/胸、与相机位置无关，
+#   见 mmd_bone_api.look_at_fixed；方向沿用旧版用户视角：面朝相机时「看左」= 画面左）；
 # hand/Lhand/Rhand=盯着用户的手（锚点见 _hand_look_target，手不在画面回看相机）；
 # world=看向世界记忆里的某个东西（目标点由 receiver 的 set_eyesight_arkit 换算后注入）
 var eyesight_mode := "gaze"
 var eyesight_world_point: Variant = null
+var _look_written := false                  # 上一帧是否在写头颈（重新接管时同步角度）
 
 # 动作客户端引用（receiver 注入）：呼吸系统读 motion_client.active 判断
 # 动作/npz 播放是否激活（激活时呼吸让位）。
@@ -198,10 +204,18 @@ func process_character(delta: float) -> void:
 	# 呼吸先写胸段（注视在其上叠头颈，蒙皮连续）；动作流激活时内部自动让位
 	_process_breathing(delta)
 	# look_enabled=false 时完全停写头颈/眼球（npz 播放等场景，头随身体动作）；
-	# eyesight_mode=idle 时同样停写（视线冻结在原地），眨眼/表情照常推进
-	if camera != null and look_enabled and eyesight_mode != "idle":
+	# eyesight_mode=idle 时同样停写（视线冻结在原地），眨眼/表情照常推进。
+	# 重新接管头颈（npz/冻结/暂停注视之后）时先把当前头姿读成注视角度，否则会从
+	# 陈旧角度起步——切回注视的第一帧头会跳一下。
+	var look_active: bool = camera != null and look_enabled and eyesight_mode != "idle"
+	if look_active:
+		if not _look_written:
+			api.sync_look_pose()
+		_look_written = true
 		if eyesight_mode in ["up", "down", "left", "right"]:
-			api.look_at_point(_eyesight_target(eyesight_mode), delta)
+			# 模型自己的四个极限转头角度（相对肩/胸），不随相机位置变化
+			var angles := _fixed_look_angles(eyesight_mode)
+			api.look_at_fixed(angles.x, angles.y, delta)
 		elif eyesight_mode in ["hand", "Lhand", "Rhand"]:
 			# 看手：手不在画面（没检测到/该侧手缺失）时回看相机，模式不变，
 			# 手回来继续看——look_at_point 自带平滑，两种目标切换不跳变
@@ -216,6 +230,10 @@ func process_character(delta: float) -> void:
 			api.look_at_point(world_target, delta)
 		else:
 			api.look_at_point(camera.global_position, delta)
+	else:
+		_look_written = false
+		# "npz 原始头部"的交还渐变：动作客户端本帧已写过头颈，这里再往注视旧姿势混
+		api.process_release(delta)
 	_process_petting(delta)
 	_process_poking()
 	_process_blink(delta)
@@ -223,14 +241,19 @@ func process_character(delta: float) -> void:
 
 
 ## 切换视线模式（receiver 转发 Python 的 set_eyesight 命令）。
+## fade：本次切换的"渐变转头"秒数（剧情/编辑器视线事件的 fade）；
+## 负数/省略 = 不指定，用 look_speed 的指数平滑（AI 实时视线一直是这个语义）。
 ## 未知模式回退 gaze；idle 由 process_character 停写、receiver 让动作跳过头颈；
 ## hand/Lhand/Rhand 的看手/回看相机切换在 process_character 每帧完成。
-func set_eyesight(mode: String) -> void:
+func set_eyesight(mode: String, fade := -1.0) -> void:
 	if not mode in ["gaze", "idle", "up", "down", "left", "right",
 			"hand", "Lhand", "Rhand", "world"]:
 		print("character_controller: 未知视线模式 %s，回退 gaze" % mode)
 		mode = "gaze"
 	eyesight_mode = mode
+	look_fade_sec = fade
+	if api != null:
+		api.request_look_fade(fade)
 	if mode != "world":
 		eyesight_world_point = null
 
@@ -242,27 +265,32 @@ func set_eyesight_world_point(point: Vector3) -> void:
 	eyesight_mode = "world"
 
 
-## 视线模式的目标点（世界坐标）。left/right 以"用户视角"为准（AR 画面左=用户
-## 的左），由"头→相机"的水平方向推出；up/down 混入该水平分量，避免正上/正下
-## 目标在水平面投影为零（look_at_point 的 yaw 计算会退化直接返回）。俯仰取
-## 54°/45° 恰好贴 look_at_point 的抬头/低头限位，转头幅度则交给 yaw 包络裁剪。
-func _eyesight_target(mode: String) -> Vector3:
-	var head_pos := camera.global_position
-	if _pet_head >= 0:
-		head_pos = _bone_world_pos(_pet_head)
-	var to_cam := camera.global_position - head_pos
-	to_cam.y = 0.0
-	to_cam = to_cam.normalized() if to_cam.length_squared() > 0.0001 else Vector3.FORWARD
+## 把头部交还给动作（剧情「npz 原始头部」）：注视停止写头颈，fade 秒内从当前
+## 注视头姿缓缓淡到动作 npz / 实时流写的头姿（fade < 0 = 立刻交还，旧语义）。
+## 与 set_eyesight 的 fade 是同一套语义（视线事件的「渐变 s」）。
+func release_eyesight(fade := -1.0) -> void:
+	look_enabled = false
+	_look_written = false
+	look_fade_sec = fade
+	if api != null:
+		api.release_look(fade)
+
+
+## up/down/left/right 的固定相对角度（yaw°, pitch°）：就是头相对肩/胸的四个极限
+## 转头角度，和相机/手机位置无关。方向沿用旧版"用户视角"的约定（模型面朝相机时
+## 「看左」= 画面左、「看右」= 画面右），只是不再随相机位置变化：
+## 左 = -max_yaw、右 = +max_yaw、上 = +max_pitch_up、下 = -max_pitch_down。
+func _fixed_look_angles(mode: String) -> Vector2:
 	match mode:
 		"up":
-			return head_pos + (to_cam + Vector3.UP * 1.4).normalized() * 2.0
+			return Vector2(0.0, max_pitch_up_deg)
 		"down":
-			return head_pos + (to_cam - Vector3.UP).normalized() * 2.0
+			return Vector2(0.0, -max_pitch_down_deg)
 		"left":
-			return head_pos + to_cam.cross(Vector3.UP) * 2.0
+			return Vector2(-max_yaw_deg, 0.0)
 		"right":
-			return head_pos - to_cam.cross(Vector3.UP) * 2.0
-	return camera.global_position
+			return Vector2(max_yaw_deg, 0.0)
+	return Vector2.ZERO
 
 
 ## hand/Lhand/Rhand 模式的注视目标（世界坐标）。Lhand 只看左手、Rhand 只看

@@ -340,16 +340,32 @@ def drive_deltas_from_yup_globals(G77, names) -> np.ndarray:
 #   root_positions[T,3]     根世界位移（Y-up，米）
 #   feet          [T,2,3]   可选，踝世界坐标（LeftFoot/RightFoot，供腿 IK）
 #   fps           scalar
-# 客户端 load_npz_loop 直接入缓冲（与实时流同一套管线），无任何二次换算。
+#   posed_joints  [T,77,3]  可选，77 关节全量位置（somaskel77，含手指）——供
+#   global_rot_mats[T,77,3,3] 可选，77 关节全量全局旋转    ardy 上游 visualize.py
+#                                      原生可视化；模型直出=delta 同源，旧文件用
+#                                      backfill_delta_viz.py 回填（手指 relaxed）
+#   text          scalar str 可选，生成 prompt
+# Godot 客户端 load_npz_loop 按名取 delta 三件套，多余键自动忽略，无任何二次换算。
 
-def save_delta_npz(path, rot_deltas, root_positions, fps, feet=None) -> None:
-    """写 SOMA delta npz（rot_deltas [T,23,4]，root [T,3]，feet 可选 [T,2,3]）。"""
+def save_delta_npz(path, rot_deltas, root_positions, fps, feet=None,
+                   posed_joints=None, global_rot_mats=None, text=None) -> None:
+    """写 SOMA delta npz（rot_deltas [T,23,4]，root [T,3]，feet 可选 [T,2,3]）。
+
+    posed_joints/global_rot_mats（77 关节全量，可选）让 ardy 上游 visualize.py
+    不改一行即可正确显示手指；Godot 端按键取数不受影响。
+    """
     import numpy as _np
     payload = {"rot_deltas": _np.asarray(rot_deltas, dtype=np.float32),
                "root_positions": _np.asarray(root_positions, dtype=np.float32),
                "fps": _np.asarray(float(fps))}
     if feet is not None:
         payload["feet"] = _np.asarray(feet, dtype=np.float32)
+    if posed_joints is not None:
+        payload["posed_joints"] = _np.asarray(posed_joints, dtype=np.float32)
+    if global_rot_mats is not None:
+        payload["global_rot_mats"] = _np.asarray(global_rot_mats, dtype=np.float32)
+    if text is not None:
+        payload["text"] = _np.asarray(str(text))
     _np.savez(path, **payload)
 
 

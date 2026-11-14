@@ -193,6 +193,16 @@ DEFAULTS = {
     },
     # PlanaDesktop 桥（状态快照/命令箱，见 runtime/state.py）
     "desktop": {"enabled": True, "heartbeat_sec": 30},
+    # 剧情模式（server.py --story / PLANA_STORY；story_player.py）：
+    # 按剧情文件的时间轴驱动 Godot + 手机语音，不需要 LLM / TTS / ardy API 进程
+    "story": {
+        # Godot /control 与手机 /audio 都就绪后延迟多久开始（等场景稳定）
+        "start_delay_sec": 1.5,
+        # 等手机（/audio）接入再开演；没有手机只想在 PC 验证时设 false
+        "require_phone": True,
+        # 没有动作/基础动作事件时兜底循环的动作（相对 PlanaServer 目录）
+        "idle_npz": "motions/idle.npz",
+    },
     # 邮箱通道（Plana 的独立数字身份；channels/email.py）
     "email": {
         "enabled": True,

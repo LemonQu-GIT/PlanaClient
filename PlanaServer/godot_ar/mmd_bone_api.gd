@@ -67,6 +67,23 @@ const HEAD_SYNC_BONES := ["ORG-spine.004", "DEF-spine.004",
 		"ORG-spine.005", "DEF-spine.005", "MCH-ROT-head"]
 const HEAD_FORWARD_AXIS := Vector3(0, -1, 0)  # MCH-ROT-neck 局部“脸朝向”轴
 
+# ---- 转头限位的基准：身体（肩/胸）而不是 rest 的绝对朝向 ----
+# 转头角（yaw）限位必须是"头相对肩膀的最大偏角"。用 rest 绝对朝向当基准时，
+# 动作把身体转过去（背对相机）以后，注视系统仍然按 rest 朝向算出 ~180° 转角，
+# 脖子被硬拧成从背后看回来——不是正常人的头。改为相对身体后：身体背对时头最多
+# 偏 max_yaw_deg（像人扭过头看肩膀后方），要"看后面"只能靠身体自己转过去。
+# 参考骨取**胸段** DEF-spine.002：look 接管头颈时动作层会把 .003（Neck1）复位到
+# rest，头颈链继承下来的正好是胸骨的旋转 ⇒ "头随身体"的中性朝向 = 胸骨 delta ×
+# rest 头姿，在有动作/无动作两种情况下都一致（不把颈部的额外前倾算进基准）。
+const BODY_REF_BONE := "spine.002"
+const BODY_REF_FALLBACK := ["spine.003", "spine"]
+# |相对身体 yaw| 接近正后方（>160°）时限位方向本身没有意义：atan2 在 ±180° 处
+# 会变号，身体正好背对时动画噪声会让头在左右极限之间来回跳。这个带内沿用
+# "已经转过去的那一侧"（没转过就保持正前方）；带外一律按正常限幅——目标从一侧
+# 绕到另一侧时头会从正面扫过去，和真人"目光跟着人走"一致。
+const BEHIND_YAW_RAD := PI * 160.0 / 180.0
+const KEEP_SIDE_MIN_RAD := PI * 5.0 / 180.0  # 已经转过去 5° 以上才沿用该侧
+
 # 眼球驱动骨（注意不是 eye.L/R：眼球网格节点刚性挂在 MCH-eye.* 之下，
 # eye.L/R 只是 Blender 里的控制骨，在 Godot 里转动不会带动任何网格）
 const EYE_BONES := {"L": "MCH-eye.L", "R": "MCH-eye.R"}
@@ -86,9 +103,9 @@ var skeleton: Skeleton3D
 var look_enabled := true
 var look_speed := 10.0            # 头转向目标的平滑速度，越大越跟手
 var look_delay := 0.2             # 目标延迟（秒），用历史队列实现
-var max_yaw_deg := 60.0           # 左右摇头最大角度
-var max_pitch_up_deg := 55.0      # 抬头最大角度
-var max_pitch_down_deg := 45.0    # 低头最大角度
+var max_yaw_deg := 60.0           # 左右摇头最大角度（相对身体/肩部朝向，不是绝对朝向）
+var max_pitch_up_deg := 55.0      # 抬头最大角度（相对身体姿态）
+var max_pitch_down_deg := 45.0    # 低头最大角度（相对身体姿态）
 var move_eyes := false            # 眼球实时追踪目标（无延迟；character_controller 中默认开启）
 var eye_speed := 20.0             # 眼球平滑速度，远大于头部 look_speed，形成“眼先头后”
 var max_eye_angle_deg := 30.0     # 眼球相对头部朝向的最大偏角
@@ -110,6 +127,24 @@ var _cur_pitch := 0.0
 var _look_history: Array = []  # [{"time": float, "yaw": float, "pitch": float}]
 var _eye_cur: Dictionary = {}  # side -> Quaternion（眼球当前模型空间朝向）
 var _lid_seg_cache: Dictionary = {}  # 眼睑弧基名 -> 段骨名列表
+# 身体参考骨（BODY_REF_BONE）解析结果：-2=还没解析，-1=模型没有该骨（退化为旧语义）
+var _body_ref_idx := -2
+var _body_ref_rest := Quaternion.IDENTITY  # 该骨 rest 全局旋转
+# 注视过渡（视线事件的"渐变时间"，见 request_look_fade()）：
+var look_fade_sec := -1.0        # 渐变秒数；<0 = 不指定（用 look_speed 指数平滑）
+var _transition_pending := false # 有一条待开始的渐变（下次写注视时生效）
+var _trans_active := false       # 渐变进行中
+var _trans_dur := 0.0
+var _trans_t := 0.0
+var _trans_from_yaw := 0.0
+var _trans_from_pitch := 0.0
+var _trans_snap := false         # fade=0 的请求：这一次直接对齐到目标（瞬转）
+# 交还头颈（"npz 原始头部"）时的渐变，见 release_look()：
+var _release_active := false
+var _release_t := 0.0
+var _release_dur := 0.0
+var _release_from_head := {}     # bone idx -> 注视写下的**局部**四元数（起点）
+var _release_from_eye := {}      # 眼球骨 idx -> 注视写下的局部四元数
 
 
 func setup(sk: Skeleton3D) -> void:
@@ -117,6 +152,7 @@ func setup(sk: Skeleton3D) -> void:
 	_rest_local.clear()
 	_rest_global_rot.clear()
 	_alias_cache.clear()
+	_body_ref_idx = -2
 	if skeleton == null or not is_instance_valid(skeleton):
 		push_error("MMDBoneAPI: Skeleton3D 为空")
 		return
@@ -215,6 +251,20 @@ func reset_bone(bone_name: String) -> void:
 		skeleton.set_bone_pose_position(idx, skeleton.get_bone_rest(idx).origin)
 
 
+## 眼球回到 rest 朝向（跟随头部的正前方）。
+## 剧情"npz 原始头部"用：npz 不驱动眼球，不复位就会停在上一帧注视方向——头被
+## 动作 npz 转开时看起来像斜视。同时清掉追踪平滑状态（_eye_cur），之后重新接管
+## 注视时不会从旧朝向跳一下。
+func reset_eyes() -> void:
+	for side in EYE_BONES:
+		var idx := bone_idx(EYE_BONES[side])
+		if idx < 0:
+			continue
+		skeleton.set_bone_pose_rotation(idx, _rest_local[idx])
+		skeleton.set_bone_pose_position(idx, skeleton.get_bone_rest(idx).origin)
+		_eye_cur[side] = _rest_global_rot[idx]
+
+
 ## 还原全部骨骼到 rest 姿势（含位移）。
 func reset_pose() -> void:
 	if skeleton == null:
@@ -230,15 +280,28 @@ func _reset_look_state() -> void:
 	_cur_yaw = 0.0
 	_cur_pitch = 0.0
 	_look_history.clear()
+	_transition_pending = false
+	_trans_active = false
+	_trans_dur = 0.0
+	_trans_t = 0.0
+	_trans_snap = false
+	_release_active = false
+	_release_t = 0.0
+	_release_dur = 0.0
+	_release_from_head.clear()
+	_release_from_eye.clear()
 
 
 ## 让角色转头看向模型空间中的一个世界坐标点（默认看向摄像头）。
 ## 机制与 character_controller.gd 完全一致：
 ##   1. 只用两个自由度——绕竖直轴的 yaw 与绕头部水平右轴的 pitch，竖直方向锁定为世界上，
 ##      因此永远不会 roll 到上下颠倒；
-##   2. 用目标历史队列制造 look_delay 秒的跟随延迟；
-##   3. 在角度域做帧率无关平滑，避免摄像机抖动导致头乱抖；
-##   4. 转动 MCH-ROT-neck（其子级带动 head/头发）的同时，把相同转角同步到
+##   2. yaw/pitch 是**相对身体（肩/胸）朝向**的偏角，限位也在这个相对坐标系里——
+##      动作把身体转过去时头不会硬拧 180° 从背后看回来（见 BODY_REF_BONE）；
+##   3. 用目标历史队列制造 look_delay 秒的跟随延迟；
+##   4. 角度推进默认是 look_speed 的指数平滑；若收到 request_look_fade（视线事件的
+##      "渐变时间"），则在指定时长内按 smoothstep 从当时的头姿转到目标；
+##   5. 转动 MCH-ROT-neck（其子级带动 head/头发）的同时，把相同转角同步到
 ##      ORG-spine.004 / DEF-spine.004——真正控制头颈的脊柱骨骼。
 ## 每帧调用。
 func look_at_point(world_pos: Vector3, delta := 0.016) -> void:
@@ -247,12 +310,11 @@ func look_at_point(world_pos: Vector3, delta := 0.016) -> void:
 	var head_idx := bone_idx(HEAD_BONE)
 	if head_idx < 0:
 		return
-
+	_release_active = false   # 注视重新接管：取消"交还头颈"的渐变，别两套系统抢
 	# 世界竖直方向转到模型空间（模型被缩放/旋转也能保持竖直基准）
-	var up := skeleton.global_transform.basis.inverse() * Vector3.UP
-	if up.length_squared() < 0.0001:
+	var up := _model_up()
+	if up == Vector3.ZERO:
 		return
-	up = up.normalized()
 
 	# 转头主骨关节世界坐标 → 指向目标的方向（模型空间）
 	var bone_pos := skeleton.to_global(skeleton.get_bone_global_pose(head_idx).origin)
@@ -261,25 +323,34 @@ func look_at_point(world_pos: Vector3, delta := 0.016) -> void:
 		return
 	var tgt := (skeleton.global_transform.basis.inverse() * tgt_world).normalized()
 
-	# rest 时脸朝向（模型空间），并投影到水平面
-	var fwd: Vector3 = _rest_global_rot[head_idx] * HEAD_FORWARD_AXIS
-	var fwd_h := fwd - fwd.dot(up) * up
-	if fwd_h.length_squared() < 0.0001:
+	# 身体（肩/胸）本帧相对 rest 的旋转：头颈链"跟着身体"的那部分朝向就是它。
+	# 后面所有 yaw/pitch 都相对它计算与限位。
+	var body := _body_delta()
+	var fwd := _neutral_forward(head_idx, body)
+	var fwd_h := _horizontal(fwd, up)
+	if fwd_h == Vector3.ZERO:
 		return
-	fwd_h = fwd_h.normalized()
-	var tgt_h := tgt - tgt.dot(up) * up
-	if tgt_h.length_squared() < 0.0001:
+	var tgt_h := _horizontal(tgt, up)
+	if tgt_h == Vector3.ZERO:
 		return
-	tgt_h = tgt_h.normalized()
 
-	# yaw：左右摇头角（绕竖直轴）；pitch：抬头/低头角（相对 rest 俯仰的增量，正值=抬头）
+	# yaw：相对**身体**的左右摇头角（绕竖直轴）；pitch：相对身体姿态的抬头/低头角
+	# （正值=抬头）。相对量的好处：身体转身/前倾时头自然跟随，偏角仍是"正常人"范围。
 	var yaw := atan2(up.dot(fwd_h.cross(tgt_h)), clampf(fwd_h.dot(tgt_h), -1.0, 1.0))
 	var tgt_elev := asin(clampf(tgt.dot(up), -1.0, 1.0))
 	var fwd_elev := asin(clampf(fwd.normalized().dot(up), -1.0, 1.0))
 	var pitch := tgt_elev - fwd_elev
 
-	# 限位到“正常人”范围
-	yaw = clampf(yaw, deg_to_rad(-max_yaw_deg), deg_to_rad(max_yaw_deg))
+	# 限位到“正常人”范围：yaw 是相对肩膀的偏角，所以身体背对相机时头最多偏
+	# max_yaw_deg（不会出现"背对着你、头却 180° 转过来看你"）。
+	var yaw_limit := deg_to_rad(max_yaw_deg)
+	if absf(yaw) > BEHIND_YAW_RAD:
+		# 目标几乎在正后方：脖子看不过去，且左右哪边都没意义。沿用已经转过去的
+		# 那一侧（避免 ±180° 处 atan2 变号让头来回跳）；还没转过就保持正前方。
+		yaw = signf(_cur_yaw) * yaw_limit \
+			if absf(_cur_yaw) > KEEP_SIDE_MIN_RAD else 0.0
+	else:
+		yaw = clampf(yaw, -yaw_limit, yaw_limit)
 	pitch = clampf(pitch, deg_to_rad(-max_pitch_down_deg), deg_to_rad(max_pitch_up_deg))
 
 	# 使用历史目标而不是当前目标，制造稳定的 look_delay 秒跟随延迟
@@ -293,27 +364,267 @@ func look_at_point(world_pos: Vector3, delta := 0.016) -> void:
 	yaw = float(delayed["yaw"])
 	pitch = float(delayed["pitch"])
 
-	# 在角度域做帧率无关平滑
-	var k := 1.0 - exp(-look_speed * delta)
-	_cur_yaw = lerp_angle(_cur_yaw, yaw, k)
-	_cur_pitch = lerp_angle(_cur_pitch, pitch, k)
+	# 角度推进（指数平滑 / 视线事件指定的渐变）
+	_begin_pending_transition()
+	_advance_look_angles(delta, yaw, pitch)
 
-	# 组合：rest → 绕竖直 yaw → 绕头部右轴 pitch（锁定竖直，绝不翻转）
-	var rot_yaw := Quaternion(up, _cur_yaw)
-	var right := rot_yaw * fwd_h.cross(up)
-	var rot_pitch := Quaternion(right, _cur_pitch)
-	var rot_delta := (rot_pitch * rot_yaw).normalized()
-
-	# 应用到转头主骨，并把相同转角同步到脊柱骨骼（头/发 + 颈一起转）
-	_set_bone_global_rotation(head_idx, (rot_delta * _rest_global_rot[head_idx]).normalized())
-	for bn in HEAD_SYNC_BONES:
-		var idx := bone_idx(bn)
-		if idx >= 0:
-			_set_bone_global_rotation(idx, (rot_delta * _rest_global_rot[idx]).normalized())
+	var head_rot := _compose_head_rotation(up, body, fwd_h)
+	_write_head_pose(head_idx, head_rot)
 
 	# 可选：眼球实时追踪目标（无延迟，快于头部，头跟上后眼球自动回中）
 	if move_eyes:
-		_track_eyes(world_pos, delta, rot_delta)
+		_track_eyes(world_pos, delta, head_rot)
+
+
+## 固定相对角度注视：`up` / `down` / `left` / `right` 用。
+## yaw/pitch **相对肩/胸朝向**、与相机位置无关——正好是"模型自己的四个极限转头
+## 角度"，所以手机/相机怎么动它们都不变。yaw 正 = 绕竖直轴正向（模型面朝 +Z 时
+## 脸转向 +X，也就是面朝相机画面里的左侧）；具体"左/右"对应哪个符号由调用方
+## （character_controller._fixed_look_angles）按旧版用户视角的约定决定。
+## 渐变同样走 request_look_fade（视线事件的 fade）。
+func look_at_fixed(yaw_deg: float, pitch_deg: float, delta: float) -> void:
+	if skeleton == null or not is_instance_valid(skeleton) or not look_enabled:
+		return
+	var head_idx := bone_idx(HEAD_BONE)
+	if head_idx < 0:
+		return
+	_release_active = false   # 注视重新接管：取消"交还头颈"的渐变
+	var up := _model_up()
+	if up == Vector3.ZERO:
+		return
+	var body := _body_delta()
+	var fwd_h := _horizontal(_neutral_forward(head_idx, body), up)
+	if fwd_h == Vector3.ZERO:
+		return
+	var target_yaw := clampf(deg_to_rad(yaw_deg),
+		-deg_to_rad(max_yaw_deg), deg_to_rad(max_yaw_deg))
+	var target_pitch := clampf(deg_to_rad(pitch_deg),
+		-deg_to_rad(max_pitch_down_deg), deg_to_rad(max_pitch_up_deg))
+	_begin_pending_transition()
+	_advance_look_angles(delta, target_yaw, target_pitch)
+	var head_rot := _compose_head_rotation(up, body, fwd_h)
+	_write_head_pose(head_idx, head_rot)
+	# 固定角度注视没有世界目标：眼球回正（看向头部正前方）
+	if move_eyes:
+		_center_eyes(delta, head_rot)
+
+
+## 模型空间里的"世界竖直"方向（模型/骨架被缩放旋转也保持竖直基准）。
+## 退化时返回零向量（调用方直接返回，不做半帧假动作）。
+func _model_up() -> Vector3:
+	var up := skeleton.global_transform.basis.inverse() * Vector3.UP
+	if up.length_squared() < 0.0001:
+		return Vector3.ZERO
+	return up.normalized()
+
+
+## 向量在水平面（法线 up）上的归一化投影；竖直向量退化时返回零向量。
+func _horizontal(v: Vector3, up: Vector3) -> Vector3:
+	var h := v - v.dot(up) * up
+	return h.normalized() if h.length_squared() > 0.0001 else Vector3.ZERO
+
+
+## "头随身体"的中性脸朝向（模型空间，未投影）：胸骨 delta × rest 头姿的脸朝向。
+func _neutral_forward(head_idx: int, body: Quaternion) -> Vector3:
+	return body * (_rest_global_rot[head_idx] * HEAD_FORWARD_AXIS)
+
+
+## 由当前 _cur_yaw/_cur_pitch 组合出头颈最终旋转：
+## 身体朝向 → 绕竖直 yaw → 绕头部右轴 pitch（锁定竖直，绝不翻转）。
+func _compose_head_rotation(up: Vector3, body: Quaternion, fwd_h: Vector3) -> Quaternion:
+	var rot_yaw := Quaternion(up, _cur_yaw)
+	var right := rot_yaw * fwd_h.cross(up)
+	var rot_pitch := Quaternion(right, _cur_pitch)
+	return ((rot_pitch * rot_yaw) * body).normalized()
+
+
+## 把 head_rot 写进转头主骨与同步脊柱骨（头/发 + 颈一起转）。
+func _write_head_pose(head_idx: int, head_rot: Quaternion) -> void:
+	_set_bone_global_rotation(head_idx, (head_rot * _rest_global_rot[head_idx]).normalized())
+	for bn in HEAD_SYNC_BONES:
+		var idx := bone_idx(bn)
+		if idx >= 0:
+			_set_bone_global_rotation(idx, (head_rot * _rest_global_rot[idx]).normalized())
+
+
+## 请求一次"渐变转头"：下一次写注视时，从当时的头姿在 seconds 秒内按 smoothstep
+## 转到目标角度（剧情/编辑器每条视线事件的 fade）。seconds < 0 = 不指定渐变，
+## 沿用 look_speed 的指数平滑（AI 实时视线一直是这个语义）。
+func request_look_fade(seconds: float) -> void:
+	look_fade_sec = seconds
+	_transition_pending = true
+
+
+## 把当前头姿读成注视的内部角度（重新接管头颈时调用）。不复位的话会从很久以前
+## 的 _cur_yaw 起步——切回注视的第一帧头会跳一下。
+func sync_look_pose() -> void:
+	if skeleton == null or not is_instance_valid(skeleton):
+		return
+	var head_idx := bone_idx(HEAD_BONE)
+	if head_idx < 0:
+		return
+	_release_active = false
+	var up := _model_up()
+	if up == Vector3.ZERO:
+		return
+	var body := _body_delta()
+	var neutral := _neutral_forward(head_idx, body)
+	var neutral_h := _horizontal(neutral, up)
+	if neutral_h == Vector3.ZERO:
+		return
+	var rest: Quaternion = _rest_global_rot[head_idx]
+	var head_q: Quaternion = skeleton.get_bone_global_pose(head_idx) \
+		.basis.get_rotation_quaternion()
+	var head_delta: Quaternion = (head_q * rest.inverse()).normalized()
+	var cur := head_delta * (rest * HEAD_FORWARD_AXIS)
+	var cur_h := _horizontal(cur, up)
+	if cur_h == Vector3.ZERO:
+		return
+	_cur_yaw = atan2(up.dot(neutral_h.cross(cur_h)),
+		clampf(neutral_h.dot(cur_h), -1.0, 1.0))
+	_cur_pitch = asin(clampf(cur.normalized().dot(up), -1.0, 1.0)) \
+		- asin(clampf(neutral.normalized().dot(up), -1.0, 1.0))
+	_look_history.clear()
+	_look_time = 0.0
+
+
+## 有排队的渐变请求时，以"现在的角度"为起点开一段 smoothstep 过渡；
+## fade=0（明确写了 0）表示瞬转，下一次写注视直接对齐目标。
+func _begin_pending_transition() -> void:
+	if not _transition_pending:
+		return
+	_transition_pending = false
+	_trans_from_yaw = _cur_yaw
+	_trans_from_pitch = _cur_pitch
+	_trans_t = 0.0
+	_trans_dur = maxf(look_fade_sec, 0.0)
+	_trans_active = _trans_dur > 0.0
+	_trans_snap = look_fade_sec >= 0.0 and look_fade_sec < 0.0001
+
+
+## 推进注视角度：渐变中用 smoothstep 走到目标，否则按 look_speed 指数平滑。
+func _advance_look_angles(delta: float, target_yaw: float, target_pitch: float) -> void:
+	if _trans_snap:
+		_trans_snap = false
+		_cur_yaw = target_yaw
+		_cur_pitch = target_pitch
+		return
+	if _trans_active:
+		_trans_t = minf(_trans_t + delta, _trans_dur)
+		var w := smoothstep(0.0, 1.0, _trans_t / maxf(_trans_dur, 0.0001))
+		_cur_yaw = lerp_angle(_trans_from_yaw, target_yaw, w)
+		_cur_pitch = lerp_angle(_trans_from_pitch, target_pitch, w)
+		if _trans_t >= _trans_dur - 0.0001:
+			_trans_active = false
+		return
+	var k := 1.0 - exp(-look_speed * delta)
+	_cur_yaw = lerp_angle(_cur_yaw, target_yaw, k)
+	_cur_pitch = lerp_angle(_cur_pitch, target_pitch, k)
+
+
+## 固定角度注视时眼球回正（看向头部正前方），按 eye_speed 平滑。
+func _center_eyes(delta: float, head_rot: Quaternion) -> void:
+	var k := 1.0 - exp(-eye_speed * delta)
+	for side in EYE_BONES:
+		var e_idx := bone_idx(EYE_BONES[side])
+		if e_idx < 0 or not _eye_cur.has(side):
+			continue
+		var target_global: Quaternion = (head_rot
+			* (_rest_global_rot[e_idx] as Quaternion)).normalized()
+		_eye_cur[side] = (_eye_cur[side] as Quaternion).slerp(target_global, k).normalized()
+		_set_bone_global_rotation(e_idx, _eye_cur[side])
+
+
+## 把头部交还给动作（剧情「npz 原始头部」）：注视从此停写头颈，fade 秒内从**当前
+## 注视头姿**淡到**动作 npz 写的头姿**（否则头会像瞬移一样一下跳到 npz 的姿势）。
+## 混合的是**局部姿势**（每个头颈骨相对父骨的旋转）：父链带着身体，所以渐变的
+## 偏移是"相对身体"的——身体在渐变中转身时偏移跟着转；同时 w=1 时精确等于动作
+## 写出的头姿，不会在收尾时抖一下。
+## 动作客户端每帧先绝对写头颈骨，所以混合放在它之后（process_release）。
+## fade < 0 或 0 = 立刻交还（旧语义：眼球直接回正）。
+func release_look(fade: float) -> void:
+	if skeleton == null or not is_instance_valid(skeleton):
+		return
+	_cancel_look_transition()
+	_release_from_head.clear()
+	_release_from_eye.clear()
+	var head_idx := bone_idx(HEAD_BONE)
+	if head_idx >= 0:
+		_release_from_head[head_idx] = skeleton.get_bone_pose_rotation(head_idx)
+	for bn in HEAD_SYNC_BONES:
+		var idx := bone_idx(bn)
+		if idx >= 0:
+			_release_from_head[idx] = skeleton.get_bone_pose_rotation(idx)
+	for side in EYE_BONES:
+		var e_idx := bone_idx(EYE_BONES[side])
+		if e_idx >= 0:
+			_release_from_eye[e_idx] = skeleton.get_bone_pose_rotation(e_idx)
+	_release_t = 0.0
+	_release_dur = maxf(fade, 0.0)
+	_release_active = _release_dur > 0.0001
+	if not _release_active:
+		_release_from_head.clear()
+		_release_from_eye.clear()
+		reset_eyes()   # 瞬切：眼球直接回正（npz 不驱动眼球）
+
+
+## 交还渐变的每帧推进。**必须在动作客户端写完头颈之后调用**：此时头颈骨里是
+## 动作 npz 本帧的局部姿势，这里按 smoothstep 从"注视旧姿势"混过去。
+func process_release(delta: float) -> void:
+	if not _release_active:
+		return
+	_release_t = minf(_release_t + delta, _release_dur)
+	var w := smoothstep(0.0, 1.0, _release_t / maxf(_release_dur, 0.0001))
+	for key in _release_from_head:
+		var idx := int(key)
+		var from: Quaternion = _release_from_head[key]
+		var to: Quaternion = skeleton.get_bone_pose_rotation(idx)   # 动作本帧写的局部
+		skeleton.set_bone_pose_rotation(idx, from.slerp(to, w).normalized())
+	# 眼球：从注视朝向淡回 rest（跟随头部正前方），收尾时再 reset_eyes 清状态
+	for key in _release_from_eye:
+		var e_idx := int(key)
+		var from_local: Quaternion = _release_from_eye[key]
+		var rest_local: Quaternion = _rest_local[e_idx]
+		skeleton.set_bone_pose_rotation(e_idx,
+			from_local.slerp(rest_local, w).normalized())
+	if _release_t >= _release_dur - 0.0001:
+		_release_active = false
+		_release_from_head.clear()
+		_release_from_eye.clear()
+		reset_eyes()
+
+
+## 是否正在做"交还头颈"的渐变（调试/测试用）。
+func is_releasing_look() -> bool:
+	return _release_active
+
+
+## 取消排队的注视渐变（交还头颈时用，避免以后重新接管时补一次过期渐变）。
+func _cancel_look_transition() -> void:
+	_transition_pending = false
+	_trans_active = false
+	_trans_snap = false
+
+
+## 身体（肩/胸）当前朝向相对 rest 的旋转（模型空间）。注视的 yaw 限位以它为基准。
+## 取胸骨 DEF-spine.002：look 接管头颈时动作层会把 .003（Neck1）复位回 rest，
+## 头颈链继承下来的就是胸骨的旋转，所以"头随身体"的中性朝向在有/无动作时一致。
+## 模型没有该骨（旧模型）时返回单位阵 = 退化为旧的"绝对朝向"语义。
+func _body_delta() -> Quaternion:
+	if _body_ref_idx == -2:
+		_body_ref_idx = bone_idx(BODY_REF_BONE)
+		if _body_ref_idx < 0:
+			for bn in BODY_REF_FALLBACK:
+				_body_ref_idx = bone_idx(bn)
+				if _body_ref_idx >= 0:
+					break
+		if _body_ref_idx >= 0:
+			_body_ref_rest = _rest_global_rot.get(_body_ref_idx, Quaternion.IDENTITY)
+	if _body_ref_idx < 0:
+		return Quaternion.IDENTITY
+	var cur: Quaternion = skeleton.get_bone_global_pose(_body_ref_idx) \
+		.basis.get_rotation_quaternion()
+	return (cur * _body_ref_rest.inverse()).normalized()
 
 
 ## 眼球实时追踪（每帧调用，由 look_at_point 内部触发）。

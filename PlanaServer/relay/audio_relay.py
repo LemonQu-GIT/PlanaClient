@@ -34,6 +34,9 @@ from relay.log_util import log
 _config = load_config()
 AUDIO_SAMPLE_RATE = int(_config["audio"]["sample_rate"])
 AUDIO_PHONES = set()                                  # 在线的 iPhone 音频连接
+# 上行转写开关：剧情模式（story_player.py）没有 LLM 消费语音，关掉后不启动
+# ASR 线程（也就不用等 asr_api 进程），下行语音/音频播放完全不受影响。
+ASR_ENABLED = True
 # websocket -> 当前整段音频确认 Future
 AUDIO_ACKS = {}
 AUDIO_ASR_MUTED = set()                               # 下行播放期间屏蔽回声上行
@@ -377,7 +380,8 @@ async def _handle_audio_phone(websocket) -> None:
     """
     log("phone audio connected", "INFO", save=False)
     AUDIO_PHONES.add(websocket)
-    _ensure_asr_thread()
+    if ASR_ENABLED:
+        _ensure_asr_thread()
     try:
         async for message in websocket:
             if isinstance(message, bytes) and message:
@@ -419,6 +423,8 @@ async def _handle_audio_phone(websocket) -> None:
                             "WARNING", save=False)
                         events.notify_speech_settled()
                         continue
+                    if not ASR_ENABLED:
+                        continue   # 剧情模式：只收不发，整句直接丢弃
                     _enqueue_utterance(bytes(state["buf"][:state["expect"]]))
     except ConnectionClosed as error:
         log(f"phone audio closed: code={error.code}", "INFO", save=False)

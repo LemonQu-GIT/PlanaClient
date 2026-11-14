@@ -223,6 +223,16 @@ func _apply_env_lights_to(mat: ShaderMaterial) -> void:
 	mat.set_shader_parameter("env_light_range", ranges)
 
 
+## 遮挡总开关：共享 depth_tex 在停止喂深度后仍留着最后一帧录制深度（例如回放
+## 预览退回工作室），模型会被旧深度整片 discard。关掉此开关后着色器直接跳过
+## 遮挡判定（OCCLUSION_SHADER_SRC 的 occlusion_enabled 分支），恢复无遮挡外观。
+func set_occlusion_enabled(on: bool) -> void:
+	for m in occlusion_materials:
+		var sm := m as ShaderMaterial
+		if sm != null:
+			sm.set_shader_parameter("occlusion_enabled", on)
+
+
 func update_depth_texture() -> void:
 	if not _depth.has_data or _depth.width <= 0 or _depth.height <= 0:
 		return
