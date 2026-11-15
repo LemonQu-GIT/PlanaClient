@@ -506,6 +506,45 @@ func _grid_fill(verts: PackedVector3Array, sample_list: PackedInt32Array) -> voi
 		_setup_grid[key] = cell
 
 
+# 质点 i 的当前蒙皮回位目标（C++ 路径 _rest_target 镜像不更新，这里直接按
+# _update_rest_targets 的 GDScript 分支同式现算；无蒙皮数据 = 静态 rest）。
+func _lbs_target_of(i: int) -> Vector3:
+	if _rest_bones.is_empty():
+		return _rest[i]
+	var t := Vector3.ZERO
+	var wsum := 0.0
+	var base := i * 4
+	for k in 4:
+		var w := _rest_skin_weights[base + k]
+		if w <= 0.0:
+			continue
+		t += (skeleton.get_bone_global_pose(_rest_bones[_rest_skin_bones[base + k]])
+			* _rest_bone_bind[_rest_skin_bones[base + k]]) * _rest[i] * w
+		wsum += w
+	return t / wsum if wsum > 0.001 else _rest[i]
+
+
+## 把自由质点瞬移到当前姿势的蒙皮回位目标（"按当前姿势重新垂坠"），并清掉
+## Verlet 速度。新动作会话起播时调用：布料状态是上一个姿势的残留（rest 是
+## 站立垂形），坐姿等大姿态变化下起步时腿会把前摆面板扫到身后，之后 rest
+## 弹簧（远弱于重力）拉不回来——外套挂在大腿后，腿整段露在外面。钉扎/抓取
+## 质点不动。必须在动作姿势已落到骨架上之后调用（否则 LBS 目标还是旧姿势）。
+func reseat_to_rest_targets() -> void:
+	if _n == 0 or skeleton == null:
+		return
+	_update_pins()          # 钉扎目标先对齐当前姿态
+	_update_rest_targets()  # C++ 路径喂 LBS 增量；GDScript 路径刷新 _rest_target
+	for i in _n:
+		if _inv_mass[i] <= 0.0:
+			continue
+		var target := _rest_target[i] if _solver == null else _lbs_target_of(i)
+		force_set_point(i, target)
+	_dirty = true
+	_upload_mesh()
+	_update_followers()
+	_dirty = false
+
+
 # 环形扩展搜索最近质点；要求带邻接三角形时跳过孤岛质点。
 # 返回 -1 表示网格邻域完全找不到（兜底走全量扫描）。
 func _nearest_sample(p: Vector3, need_tris: bool) -> int:

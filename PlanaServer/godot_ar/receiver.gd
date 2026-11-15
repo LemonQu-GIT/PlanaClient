@@ -82,7 +82,11 @@ const CLOTH_TASKS := [
 	#{"mesh": "Hair", "damping": 0.7, "constraint_iterations": 5, "structural_stiffness": 1.0, "bending_stiffness": 0.1, "gravity": 0.0, "pin_edge": "top", "pin_y_margin": 0.2, "rest_position_strength": 1.0, "rest_position_damping": 0.35, "simulation_interval": 0.033, "rest_normal_blend": 0.5},
 	# ↑ 长发（Hair）已退回弹簧骨模拟：布料版抽稀后乱糟糟且 CPU 开销大；
 	# 不穿模由 spring_bones.gd 的脊柱碰撞球负责（後ろ髪 11 链 × 8 骨）。
-	{"mesh": "Jacket", "damping": 0.86, "constraint_iterations": 5, "structural_stiffness": 0.8, "bending_stiffness": 0.7, "gravity": 3.0, "pin_edge": "top", "pin_y_margin": 0.4, "rest_position_strength": 0.8, "rest_position_damping": 0.35, "simulation_interval": 0.033},
+	# Jacket：rest_position_strength 2.4（旧 0.8）。回位目标是蒙皮 LBS，弹簧要能
+	# 压住重力把外套保持在"披在腿上"的蒙皮形态附近——坐姿（腿前伸）下弱弹簧会让
+	# 前摆面板被腿扫到身后、垂在大腿后侧，腿整段露出来（真机/导出实测）。
+	# 配合 play_npz/stop_npz 的 reseat_to_rest_targets（起播按新姿势重垂）。
+	{"mesh": "Jacket", "damping": 0.86, "constraint_iterations": 5, "structural_stiffness": 0.8, "bending_stiffness": 0.7, "gravity": 3.0, "pin_edge": "top", "pin_y_margin": 0.4, "rest_position_strength": 2.4, "rest_position_damping": 0.35, "simulation_interval": 0.033},
 	{"mesh": "acc hair", "damping": 0.9, "constraint_iterations": 5, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "pin_region": {"min": Vector3(-0.13, 1.25, -0.10), "max": Vector3(-0.025, 1.38, 0.10)}, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033},
 	{"mesh": "acc shirt", "surface": 1, "damping": 0.9, "constraint_iterations": 5, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "nonstretch_iterations": 12, "pin_edge": "top", "pin_y_margin": 0.10, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033, "body_collide_enabled": false},
 ]
@@ -158,6 +162,11 @@ var view_initialized := false
 # 地面贴合状态
 var ground_y := 0.0
 var ground_y_ready := false
+# 剧情位置事件的 y（相对地面的高度偏移，如坐在床/椅上）：贴地写入模型 y 时必须
+# 叠回这个偏移，否则"回放轨道在场、首帧贴地锁先于位置事件"的时序会把 y 整个
+# 吞掉——编辑器回放预览每帧按 ground_y + 事件 y 合成模型高度，最终渲染却只剩
+# ground_y，表现为"预览摆好的位置，导出/正式播放整体偏高一个事件 y"。
+var _story_y_offset := 0.0
 
 # 环境色温估计状态
 var _ambient_tint := Color(1.0, 1.0, 1.0)
@@ -738,7 +747,7 @@ func _apply_depth_grounding() -> void:
 			ground_y_ready = true
 			model_stage.set_model_position(Vector3(
 				model_stage.model_position.x,
-				ground_y + ModelStageScript.MODEL_GROUND_OFFSET,
+				ground_y + ModelStageScript.MODEL_GROUND_OFFSET + _story_y_offset,
 				model_stage.model_position.z))
 			return
 	var probe := Vector3(
@@ -776,7 +785,7 @@ func _apply_depth_grounding() -> void:
 		ground_y += delta * GROUND_SMOOTH
 	model_stage.set_model_position(Vector3(
 		model_stage.model_position.x,
-		ground_y + ModelStageScript.MODEL_GROUND_OFFSET,
+		ground_y + ModelStageScript.MODEL_GROUND_OFFSET + _story_y_offset,
 		model_stage.model_position.z))
 
 
@@ -979,11 +988,21 @@ func _on_control_command(message: Dictionary) -> void:
 			# 回放成功后动作完全接管头颈（挂起注视，与 pose_editor 回放同语义）
 			if motion_client != null \
 					and motion_client.load_npz_loop(str(message.get("path", ""))):
+				# 先把 npz 第 0 帧落到骨架（与 story_editor 同款），再把布料按新
+				# 姿势重新垂坠：布料残留上一姿势的形态，坐姿等大姿态变化下起步
+				# 会被腿扫到身后且 rest 弹簧拉不回（外套挂大腿后、腿整段外露）
+				motion_client.process_motion(0.0)
+				for cloth in cloth_simulators:
+					cloth.reseat_to_rest_targets()
 				_start_npz_visual_gate()
 		"stop_npz":
 			# 退出 npz 回放，恢复实时流（含回放前的注视状态）
 			if motion_client != null:
 				motion_client.exit_npz_loop()
+				# 骨架已回 rest：布料同样回到站立垂形（残留坐姿垂形会被弱弹簧
+				# 拉好几秒才恢复）
+				for cloth in cloth_simulators:
+					cloth.reseat_to_rest_targets()
 				_end_npz_visual_gate()
 		"set_head_look":
 			# 暂停/恢复头部实时看向相机（眼睛/眨眼/表情不受影响）。
@@ -1047,6 +1066,7 @@ func _on_control_command(message: Dictionary) -> void:
 			# x/z 是世界坐标（AR 会话原点 = 手机开始串流时的位置），yaw 是朝向角（度），
 			# y 是相对地面的高度偏移。手机接入后 model_position.y 由深度贴地维护，
 			# 这里优先用 ground_y，保证剧情里 y=0 就是站在真实地面上。
+			# 记下偏移量：贴地（首帧锁/拖动）重写模型 y 时叠回，见 _story_y_offset。
 			if model_stage != null:
 				var px := float(message.get("x", model_stage.model_position.x))
 				var pz := float(message.get("z", model_stage.model_position.z))
@@ -1054,6 +1074,7 @@ func _on_control_command(message: Dictionary) -> void:
 				if ground_y_ready:
 					py = ground_y + ModelStageScript.MODEL_GROUND_OFFSET
 				py += float(message.get("y", 0.0))
+				_story_y_offset = float(message.get("y", 0.0))
 				var yaw := float(message.get("yaw", 0.0))
 				model_stage.set_model_position(Vector3(px, py, pz))
 				model_stage.set_model_rotation(Vector3(0.0, deg_to_rad(yaw), 0.0))
@@ -1068,6 +1089,7 @@ func _on_control_command(message: Dictionary) -> void:
 			# 剧情重播前的清场：停 npz 回放、关台词气泡、清全部表情、视线回 gaze。
 			# 故意不动模型位置：由剧情自己的位置事件决定，没有位置事件就保留
 			# 老师手动摆放的地方（"家"）。
+			_story_y_offset = 0.0   # 高度偏移属于位置事件，随剧情清场归零
 			if motion_client != null and motion_client.npz_playing():
 				motion_client.exit_npz_loop()
 				_end_npz_visual_gate()
