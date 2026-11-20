@@ -17,6 +17,11 @@ const ARShadersLib := preload("res://ar_shaders.gd")
 var imported_scene: Node3D
 var skeleton: Skeleton3D
 var model_scale := 0.4
+# auto_fit_height 算出的"1.0 倍"比例；剧情全局尺寸（size_factor）叠加在它之上
+var base_scale := 0.4
+# 剧情属性「模型尺寸」的倍数（1.0 = 默认身高 ≈1.38m）。放进 model_scale 而不是
+# 单独一套变换，动作根位移换算/贴地阴影/投影阴影半径等既有链路自动跟随。
+var size_factor := 1.0
 var model_position := Vector3.ZERO
 var model_rotation := Vector3.ZERO
 var model_footprint := Vector2(0.6, 0.6)  # 模型原始包围盒在 XZ 平面的尺寸（米）
@@ -139,6 +144,14 @@ func set_model_scale(value: float) -> void:
 	apply_transform()
 
 
+## 全局尺寸倍数（剧情属性「模型尺寸」）：叠加在自动拟合比例上，1.0 = 默认身高，
+## 2.0 = 两倍大。改完立刻重算变换与脚下软阴影。
+func set_size_factor(value: float) -> void:
+	size_factor = clampf(value, 0.05, 10.0)
+	model_scale = base_scale * size_factor
+	apply_transform()
+
+
 func apply_transform() -> void:
 	if imported_scene == null:
 		return
@@ -196,7 +209,8 @@ func auto_fit_height() -> void:
 	var natural_height := aabb.size.y
 	if natural_height <= 0.0001:
 		return
-	model_scale = TARGET_MODEL_HEIGHT / natural_height
+	base_scale = TARGET_MODEL_HEIGHT / natural_height
+	model_scale = base_scale * size_factor
 	model_footprint = Vector2(aabb.size.x, aabb.size.z)
 
 

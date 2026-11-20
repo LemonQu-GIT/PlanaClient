@@ -37,6 +37,7 @@ const AmbientLightEstimatorScript := preload("res://ambient_light_estimator.gd")
 const KeyLightDetectorScript := preload("res://key_light_detector.gd")
 const CastShadowControllerScript := preload("res://cast_shadow_controller.gd")
 const HaloGlowScript := preload("res://halo_glow.gd")
+const StoryDataScript := preload("res://story_data.gd")
 
 const DEFAULT_FOV_DEGREES := 60.0
 # 旧版 iPhone 应用不发原始分辨率时的回退（现役 LiDAR 机型 capturedImage 均为 1920x1440）
@@ -115,6 +116,10 @@ var last_error := ""
 var camera_texture: ImageTexture
 var latest_image := Image.new()
 var virtual_camera := Camera3D.new()
+# 回放地平线：剧情回放事件带 up（录制里哪根轴朝上）时，相机挂到这个反向旋转的
+# 父节点下——录制位姿与深度反投影一起转到"+Y 就是录制的上"的世界，模型重新站直。
+var horizon_frame := Node3D.new()
+var replay_horizon := StoryDataScript.HORIZON_DEFAULT
 var world_root := Node3D.new()
 var preview_viewport := SubViewport.new()
 var model_view := TextureRect.new()
@@ -341,7 +346,9 @@ func _build_preview() -> void:
 	add_child(preview_viewport)
 	preview_viewport.add_child(world_root)
 	model_view.texture = preview_viewport.get_texture()
-	world_root.add_child(virtual_camera)
+	horizon_frame.name = "ReplayHorizon"
+	world_root.add_child(horizon_frame)
+	horizon_frame.add_child(virtual_camera)
 	virtual_camera.current = true
 	virtual_camera.fov = DEFAULT_FOV_DEGREES
 	virtual_camera.near = 0.01
@@ -561,7 +568,9 @@ func _process(delta: float) -> void:
 		# 机位"为参考系基准（initial_camera_position），编辑器回放预览正是从
 		# 原点播种的——若让编辑器轨道机位（editor_target+3m）当基准，整条录制
 		# 轨迹会整体偏移一个机位，导出画面里模型比预览小一半、位置偏后。
-		if not export_mode:
+		# 地平线非默认时也不能摆轨道机位：look_at 会在相机父节点旋转之后写入
+		# 本地位姿，把地平线旋转烘进参考系，等于把录制世界又转回去。
+		if not export_mode and replay_horizon == StoryDataScript.HORIZON_DEFAULT:
 			_update_editor_camera()
 	elif pan_dragging or not ground_y_ready:
 		# 只在拖拽移动模型、或首次尚未贴地时，才根据深度更新模型高度；
@@ -787,6 +796,44 @@ func _apply_depth_grounding() -> void:
 		model_stage.model_position.x,
 		ground_y + ModelStageScript.MODEL_GROUND_OFFSET + _story_y_offset,
 		model_stage.model_position.z))
+
+
+## 导出/实时播放的位姿参考系播种（剧情回放）：以录制**首帧**为参考，与编辑器
+## 回放预览一致。导出从事件的 rec_t 帧起播（跳过了前面那段），若拿 rec_t 帧当参考，
+## 整条录制的世界朝向会跟预览差一个"首帧→rec_t 帧"的旋转（模型方向/位置对不上）。
+func seed_replay_pose(meta: Dictionary) -> void:
+	pose_tracker.reset()
+	_on_sensor_frame(meta, PackedByteArray(), PackedByteArray())
+
+
+## 全局模型尺寸（剧情属性「模型尺寸」的倍数）：1.0 = 自动拟合的默认身高，
+## 导出/实时播放与编辑器预览吃同一个值。见 ModelStage.set_size_factor。
+func set_model_size_factor(factor: float) -> void:
+	if model_stage != null:
+		model_stage.set_size_factor(factor)
+		print("receiver: model size x%.2f" % model_stage.size_factor)
+
+
+## 回放地平线方向（剧情回放事件的 up，story_player / run_video_export 下发）：
+## 把相机挂到反向旋转的父节点下，让录制里"朝上的那根轴"变成 +Y。模型与贴地仍以
+## +Y 为上——录制世界没对准重力（刚开录 Tracking 还没 Normal / 陀螺仪漂移）导致
+## 模型躺倒/歪斜时，靠它人工摆正。默认 +Y = 不旋转（旧行为完全不变）。
+func set_replay_horizon(up: String) -> void:
+	var mode := StoryDataScript.horizon_up(up)
+	if mode == replay_horizon:
+		return
+	replay_horizon = mode
+	horizon_frame.transform = Transform3D(
+		StoryDataScript.horizon_basis(mode).inverse(), Vector3.ZERO)
+	# 参考系还没建立（首帧位姿未到）：机位复位，否则首帧那一刻的编辑器机位会被
+	# 当成参考系基准、把地平线旋转烘进去（等于又转回去，模型照样躺倒）。
+	if not pose_tracker.has_pose_reference:
+		virtual_camera.position = Vector3.ZERO
+		virtual_camera.quaternion = Quaternion.IDENTITY
+	# 换了"上"轴 = 地面参照整套换了：贴地复位，下一帧按新轴重新锁一次
+	ground_y = 0.0
+	ground_y_ready = false
+	print("receiver: replay horizon -> %s" % mode)
 
 
 # ---------- iPhone 触摸拖动：把手机屏幕拖动转成与鼠标一致的平移/旋转/缩放 ----------
@@ -1085,11 +1132,20 @@ func _on_control_command(message: Dictionary) -> void:
 				"type": "set_model_position_result",
 				"ok": model_stage != null,
 			})
+		"set_replay_horizon":
+			# 剧情回放：录制里哪根世界轴朝上（+x/-x/+y/-y/+z/-z），见 set_replay_horizon
+			set_replay_horizon(str(message.get("up", StoryDataScript.HORIZON_DEFAULT)))
+		"set_model_scale":
+			# 剧情全局模型尺寸（倍数）：导出/实时播放与编辑器预览一致
+			set_model_size_factor(float(message.get("scale", 1.0)))
 		"story_reset":
 			# 剧情重播前的清场：停 npz 回放、关台词气泡、清全部表情、视线回 gaze。
 			# 故意不动模型位置：由剧情自己的位置事件决定，没有位置事件就保留
 			# 老师手动摆放的地方（"家"）。
 			_story_y_offset = 0.0   # 高度偏移属于位置事件，随剧情清场归零
+			# 地平线是回放轨道专属状态：清场回到默认 +Y（上次播放中断时不残留旋转）
+			set_replay_horizon(StoryDataScript.HORIZON_DEFAULT)
+			set_model_size_factor(StoryDataScript.MODEL_SCALE_DEFAULT)
 			if motion_client != null and motion_client.npz_playing():
 				motion_client.exit_npz_loop()
 				_end_npz_visual_gate()
