@@ -34,6 +34,18 @@ const BLINK_SHAPE := "まばたき"
 # 摸头时渐变的表情键（expression_catalog.gd 中“笑”真键：眼睛眯起+嘴张开）
 const PET_SHAPE := "笑い"
 
+# 多模型（2026-11-21）：形态键与摸头锚点骨改为实例变量（缺省=普拉娜 const），
+# 由 profile 注入。阿罗娜无任何形态键 → blink_shape/pet_shape 为空：
+# 眨眼走眼睑骨摆动 fallback，摸头反馈改为眼睑"眯眼"（无笑脸键可驱动）。
+var blink_shape := BLINK_SHAPE
+var pet_shape := PET_SHAPE
+var pet_eye_l_bone := "MCH-eye.L"
+var pet_eye_r_bone := "MCH-eye.R"
+var pet_head_bone_name := "head"
+var pet_neck_bone_name := "DEF-spine.003"
+# 无表情键模型的摸头"眯眼"幅度（set_blink 的 amount 上限）
+var pet_squint_amount := 0.55
+
 var api: MMDBoneAPIScript = MMDBoneAPIScript.new()
 
 var skeleton: Skeleton3D
@@ -167,10 +179,11 @@ signal head_pat_started
 signal poke_started
 
 
-func setup(sk: Skeleton3D, cam: Camera3D) -> void:
+func setup(sk: Skeleton3D, cam: Camera3D, profile: Dictionary = {}) -> void:
 	skeleton = sk
 	camera = cam
-	api.setup(skeleton)
+	apply_profile(profile)
+	api.setup(skeleton, profile)
 	# 转发调参
 	api.look_enabled = look_enabled
 	api.look_speed = look_speed
@@ -189,12 +202,34 @@ func setup(sk: Skeleton3D, cam: Camera3D) -> void:
 	api.breathe_rise_m = breathe_rise_m
 	_collect_blink_meshes()
 	# 摸头判定用的头部锚点骨骼
-	_pet_eye_l = api.bone_idx("MCH-eye.L")
-	_pet_eye_r = api.bone_idx("MCH-eye.R")
-	_pet_head = api.bone_idx("head")
-	_pet_neck = api.bone_idx("DEF-spine.003")
-	if _expression_targets(PET_SHAPE).is_empty():
-		push_warning("character_controller: 模型没有 %s 形态键，摸头表情无效" % PET_SHAPE)
+	_pet_eye_l = api.bone_idx(pet_eye_l_bone)
+	_pet_eye_r = api.bone_idx(pet_eye_r_bone)
+	_pet_head = api.bone_idx(pet_head_bone_name)
+	_pet_neck = api.bone_idx(pet_neck_bone_name)
+	if _expression_targets(pet_shape).is_empty():
+		if pet_shape == "":
+			print("character_controller: 模型无表情键，摸头反馈走眼睑眯眼")
+		else:
+			push_warning("character_controller: 模型没有 %s 形态键，摸头表情无效" % pet_shape)
+
+
+## 注入模型 profile（形态键名 / 摸头锚点骨）。缺键保持当前值（= 普拉娜）。
+func apply_profile(p: Dictionary) -> void:
+	if p.is_empty():
+		return
+	blink_shape = str(p.get("blink_shape", blink_shape))
+	pet_shape = str(p.get("pet_shape", pet_shape))
+	var eyes: Dictionary = p.get("pet_eye_bones", pet_eye_bones())
+	if eyes.has("L"):
+		pet_eye_l_bone = str(eyes["L"])
+	if eyes.has("R"):
+		pet_eye_r_bone = str(eyes["R"])
+	pet_head_bone_name = str(p.get("pet_head_bone", pet_head_bone_name))
+	pet_neck_bone_name = str(p.get("pet_neck_bone", pet_neck_bone_name))
+
+
+func pet_eye_bones() -> Dictionary:
+	return {"L": pet_eye_l_bone, "R": pet_eye_r_bone}
 
 
 # 每帧入口：呼吸起伏 + 头部延迟转头 + 眼球实时追踪 + 随机眨眼 + 表情渐变
@@ -383,17 +418,22 @@ func _process_petting(delta: float) -> void:
 	var fading := touching or _pet_strength > 0.0
 	if touching:
 		_pet_strength = minf(_pet_strength + step, 1.0)
-		if _transitions.has(PET_SHAPE):
-			_transitions.erase(PET_SHAPE)  # 摸头占用期间停掉远程渐变，避免双写
+		if _transitions.has(pet_shape):
+			_transitions.erase(pet_shape)  # 摸头占用期间停掉远程渐变，避免双写
 	else:
 		_pet_strength = maxf(_pet_strength - step, 0.0)
+	if pet_shape == "":
+		# 无形态键模型（阿罗娜）：摸头反馈 = 眼睑"眯眼"（骨摆，无笑脸键可用）
+		if fading:
+			api.set_blink(_pet_strength * pet_squint_amount)
+		return
 	if fading:
-		_apply_expression(PET_SHAPE, _pet_strength)
-	if not touching and _pet_strength <= 0.0 and not _transitions.has(PET_SHAPE):
-		var remote_value: float = float(_remote_expressions.get(PET_SHAPE, 0.0))
-		var current := _current_expression_value(PET_SHAPE, _expression_targets(PET_SHAPE))
+		_apply_expression(pet_shape, _pet_strength)
+	if not touching and _pet_strength <= 0.0 and not _transitions.has(pet_shape):
+		var remote_value: float = float(_remote_expressions.get(pet_shape, 0.0))
+		var current := _current_expression_value(pet_shape, _expression_targets(pet_shape))
 		if remote_value > 0.0 and absf(current - remote_value) > 0.001:
-			_transitions[PET_SHAPE] = {
+			_transitions[pet_shape] = {
 				"from": current,
 				"to": remote_value,
 				"t": 0.0,
@@ -550,7 +590,9 @@ func _bone_world_pos(idx: int) -> Vector3:
 func _process_blink(delta: float) -> void:
 	if not blink_enabled:
 		return
-	if _pet_strength > pet_blink_block_strength or not blink_expression_enabled:
+	# 无形态键模型：摸头眯眼期间完全停眨（眯眼走的是同一条骨摆 fallback，别打架）
+	var block_threshold := 0.0 if pet_shape == "" else pet_blink_block_strength
+	if _pet_strength > block_threshold or not blink_expression_enabled:
 		if _blink_phase >= 0.0:
 			_blink_phase = -1.0
 			_blink_t = 0.0
@@ -581,9 +623,9 @@ func _process_blink(delta: float) -> void:
 
 # 收集含 まばたき 形态键的网格（从骨架 owner 找到 glb 场景根再整树遍历）
 func _collect_blink_meshes() -> void:
-	_blink_targets = _expression_targets(BLINK_SHAPE)
+	_blink_targets = _expression_targets(blink_shape) if blink_shape != "" else []
 	if _blink_targets.is_empty():
-		push_warning("character_controller: 模型没有 %s 形态键，眨眼回退骨骼摆动" % BLINK_SHAPE)
+		push_warning("character_controller: 模型没有眨眼形态键，眨眼回退骨骼摆动")
 	else:
 		print("character_controller: 眨眼走形态键，命中 %d 个网格" % _blink_targets.size())
 

@@ -87,17 +87,17 @@ func _ready() -> void:
 	set_process(false)
 
 
-func setup(skeleton: Skeleton3D, camera: Camera3D) -> void:
+func setup(skeleton: Skeleton3D, camera: Camera3D, head_bones: Array = HEAD_BONES) -> void:
 	_skeleton = skeleton
 	_camera = camera
 	_head_bone = -1
 	if skeleton != null:
-		for bone_name in HEAD_BONES:
+		for bone_name in head_bones:
 			_head_bone = skeleton.find_bone(bone_name)
 			if _head_bone >= 0:
 				break
 	if _head_bone < 0:
-		push_warning("dialog_bubble: 未找到头部骨骼 %s，气泡不可用" % str(HEAD_BONES))
+		push_warning("dialog_bubble: 未找到头部骨骼 %s，气泡不可用" % str(head_bones))
 		return
 	if camera == null:
 		push_warning("dialog_bubble: 无相机引用，气泡不可用")

@@ -101,6 +101,20 @@ const SOMA_TPOSE_SEGS := [
 
 # somaskel77 标准 T-pose 总身高（米），根位移比例基准
 const SOMA_HUMAN_HEIGHT := 1.7641
+
+# ---- 多模型（2026-11-21）：映射/T-pose/腿 IK 骨名改为实例变量（缺省=普拉娜
+# const），由 profile 注入（setup 的 profile 参数）。源侧约定（SOMA_DRIVE_NAMES、
+# 身高/髋踝距/站立脚位）是 somaskel77 标准量，与目标模型无关，保持 const。
+var soma_map: Dictionary = SOMA_MAP
+var soma_tpose_segs: Array = SOMA_TPOSE_SEGS
+var leg_ik_bones := {
+	"L": {"thigh": "DEF-thigh.L", "shin": "DEF-shin.L", "foot": "DEF-foot.L"},
+	"R": {"thigh": "DEF-thigh.R", "shin": "DEF-shin.R", "foot": "DEF-foot.R"},
+}
+var rest_pelvis_bone := "ORG-spine"
+# 头部限位基准骨：胸段参考（Neck1 主目标）+ 头部探针（Head 主目标）
+var motion_chest_bone := "DEF-spine.003"
+var motion_head_probe_bone := "DEF-spine.005"
 # somaskel77 标准 T-pose 骨盆在踝上方的高度（米；与总身高同源，somaskel77
 # neutral joints：Hips.y − mean(LeftFoot.y, RightFoot.y) = 0.9379）。
 # 根位移 Y 用"直腿髋踝距"比例缩放（腿形保持），XZ 仍用总身高比例。
@@ -259,9 +273,23 @@ var _src_names: Array = SOMA_DRIVE_NAMES   # 源骨序（消息 q 的索引顺�
 var _chest_src_name := "Neck1"    # 胸口对应的源骨名（头部限位用）
 
 
-func setup(sk: Skeleton3D, model_stage) -> void:
+## 注入模型 profile（SOMA 映射 / T-pose 段 / 腿 IK 骨名）。缺键保持当前值。
+func apply_profile(p: Dictionary) -> void:
+	if p.is_empty():
+		return
+	soma_map = p.get("soma_map", soma_map)
+	soma_tpose_segs = p.get("soma_tpose_segs", soma_tpose_segs)
+	leg_ik_bones = p.get("leg_ik_bones", leg_ik_bones)
+	rest_pelvis_bone = str(p.get("rest_pelvis_bone", rest_pelvis_bone))
+	motion_chest_bone = str(p.get("motion_chest_bone", motion_chest_bone))
+	motion_head_probe_bone = str(p.get("motion_head_probe_bone", motion_head_probe_bone))
+
+
+func setup(sk: Skeleton3D, model_stage, profile: Dictionary = {}) -> void:
 	skeleton = sk
 	_model_stage = model_stage
+	if not profile.is_empty():
+		apply_profile(profile)
 	if skeleton == null or not is_instance_valid(skeleton):
 		push_error("ArdyMotionClient: Skeleton3D 为空")
 		return
@@ -281,7 +309,7 @@ func setup(sk: Skeleton3D, model_stage) -> void:
 		_rest_local_basis[i] = skeleton.get_bone_rest(i).basis
 		_parent_of[i] = skeleton.get_bone_parent(i)
 
-	var bone_map: Dictionary = SOMA_MAP
+	var bone_map: Dictionary = soma_map
 	for src_name in bone_map:
 		var tlist: Array = bone_map[src_name] if bone_map[src_name] is Array \
 			else [bone_map[src_name]]
@@ -314,9 +342,9 @@ func setup(sk: Skeleton3D, model_stage) -> void:
 		_anchor_ancestor[g_idx] = anc
 		_anchor_path[g_idx] = path
 
-	# 头部限位基准：胸段参考骨 + 探针（DEF 头骨）+ 各头颈目标骨相对胸口的 rest 旋转
-	_chest_idx = skeleton.find_bone("DEF-spine.003")
-	_head_probe_idx = skeleton.find_bone("DEF-spine.005")
+	# 头部限位基准：胸段参考骨 + 探针（profile 提供，普拉娜 = DEF-spine.003/.005）
+	_chest_idx = skeleton.find_bone(motion_chest_bone)
+	_head_probe_idx = skeleton.find_bone(motion_head_probe_bone)
 	if _chest_idx >= 0:
 		for src_name in HEAD_BONES:
 			if not bone_map.has(src_name):
@@ -336,22 +364,25 @@ func setup(sk: Skeleton3D, model_stage) -> void:
 	for src_name in bone_map:
 		var tlist: Array = bone_map[src_name] if bone_map[src_name] is Array \
 			else [bone_map[src_name]]
+		# 目标列表可为空（阿罗娜 Neck2 无对应骨）：该源骨没有主目标，增量被丢弃
+		if tlist.is_empty():
+			continue
 		var prim := skeleton.find_bone(tlist[0])
 		if prim >= 0:
 			_primary_of_src[src_idx[src_name]] = prim
 
 	# 一致 T-pose（父骨递推 + 局部最短弧）。各段方向自检 0.00°；脊柱/锁骨/手都
 	# 按 SOMA 标准段方向摆，扭转确定。段目标与 soma_frames.SOMA_SEG_CHILD 同源。
-	for seg in SOMA_TPOSE_SEGS:
+	for seg in soma_tpose_segs:
 		_add_tpose_seg(seg[0], seg[1], seg[2])
 	_build_chain_tpose()
 
 	# 腿部两骨 IK 常量（把脚踝精确踩到 ardy 轨迹上；旋转传递只保证段方向，
-	# 两副骨架骨长比例不同，脚贴地/迈步必须靠位置级 IK）
+	# 两副骨架骨长比例不同，脚贴地/迈步必须靠位置级 IK）。骨名来自 profile。
 	for side in ["L", "R"]:
-		var th := skeleton.find_bone("DEF-thigh." + side)
-		var sh := skeleton.find_bone("DEF-shin." + side)
-		var fo := skeleton.find_bone("DEF-foot." + side)
+		var th := skeleton.find_bone(leg_ik_bones[side]["thigh"])
+		var sh := skeleton.find_bone(leg_ik_bones[side]["shin"])
+		var fo := skeleton.find_bone(leg_ik_bones[side]["foot"])
 		if th < 0 or sh < 0 or fo < 0:
 			continue
 		var h: Vector3 = skeleton.get_bone_global_rest(th).origin
@@ -375,9 +406,9 @@ func setup(sk: Skeleton3D, model_stage) -> void:
 	# 站立 rest → 坐姿动作全程直腿站立渲染（上半身却是坐姿）。
 	# Y 位移按"模型髋踝距 / somaskel77 髋踝距"缩放（腿形保持：坐得同样深时
 	# 大腿方向与 soma 一致）；XZ 仍用总身高比例（步幅语义不变）。
-	var rest_pelvis := skeleton.find_bone("ORG-spine")
-	var foot_l := skeleton.find_bone("DEF-foot.L")
-	var foot_r := skeleton.find_bone("DEF-foot.R")
+	var rest_pelvis := skeleton.find_bone(rest_pelvis_bone)
+	var foot_l := skeleton.find_bone(leg_ik_bones["L"]["foot"])
+	var foot_r := skeleton.find_bone(leg_ik_bones["R"]["foot"])
 	_soma_pelvis_above_ankle = 0.0
 	if rest_pelvis >= 0 and foot_l >= 0 and _model_stage != null:
 		var ankle_y: float = skeleton.get_bone_global_rest(foot_l).origin.y
@@ -386,8 +417,8 @@ func setup(sk: Skeleton3D, model_stage) -> void:
 		var hip_above_ankle: float = skeleton.get_bone_global_rest(rest_pelvis).origin.y - ankle_y
 		# 骨架(GLB)单位 → 世界米(×model_scale) → ardy 米(×SOMA_H/TARGET)
 		_soma_pelvis_above_ankle = maxf(hip_above_ankle * _model_stage.model_scale
-			* SOMA_HUMAN_HEIGHT / _model_stage.TARGET_MODEL_HEIGHT, 0.0)
-		_leg_yfactor = _soma_pelvis_above_ankle * (_model_stage.TARGET_MODEL_HEIGHT
+			* SOMA_HUMAN_HEIGHT / _model_stage.target_height, 0.0)
+		_leg_yfactor = _soma_pelvis_above_ankle * (_model_stage.target_height
 			/ SOMA_HUMAN_HEIGHT) / SOMA_STAND_PELVIS_ABV_ANKLE
 
 	print("ArdyMotionClient: 就绪，映射 %d 骨，一致 T-pose 链 %d 骨，腿 IK %d 条，根高基准 %.3fm（Y 比例 %.3f）"
@@ -417,7 +448,7 @@ func _anchor_session_origin(f: Dictionary) -> void:
 func _feet_pose_ratio() -> float:
 	if _model_stage == null or _leg_yfactor <= 0.0:
 		return 1.0
-	return _leg_yfactor / (_model_stage.TARGET_MODEL_HEIGHT / SOMA_HUMAN_HEIGHT)
+	return _leg_yfactor / (_model_stage.target_height / SOMA_HUMAN_HEIGHT)
 
 
 ## SOMA 一致 T-pose 的段目标（bone→child 在 T-pose 里指向 target_dir）。
@@ -928,7 +959,7 @@ func process_motion(delta: float) -> void:
 
 	# 根位移：整体作用于模型节点级 MotionAnchor（世界米 = ARDY 米 × 身高比例）。
 	# anchor 在缩放过的 imported_scene 之外，不能用骨骼局部的 scale 换算。
-	var world_factor: float = _model_stage.TARGET_MODEL_HEIGHT / SOMA_HUMAN_HEIGHT \
+	var world_factor: float = _model_stage.target_height / SOMA_HUMAN_HEIGHT \
 		if _model_stage != null else 1.0
 	var root_delta: Vector3 = (root_pos - _root_origin) * world_factor
 	# Y 改按腿长比例：髋踝垂直压缩等比 → 坐/蹲深度与 soma 腿形一致（总身高比例
@@ -1018,7 +1049,7 @@ func process_motion(delta: float) -> void:
 	if not _leg_ik.is_empty() and f0["feet"] != null \
 			and (_frames.size() < 2 or f1["feet"] != null):
 		var model_scale: float = _model_stage.model_scale if _model_stage != null else 1.0
-		var wfactor: float = _model_stage.TARGET_MODEL_HEIGHT / SOMA_HUMAN_HEIGHT \
+		var wfactor: float = _model_stage.target_height / SOMA_HUMAN_HEIGHT \
 			if _model_stage != null else 1.0
 		var k := wfactor / model_scale   # ardy 米 -> 骨架（GLB）单位
 		for side in ["L", "R"]:

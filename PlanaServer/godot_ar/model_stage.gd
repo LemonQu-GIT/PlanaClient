@@ -12,6 +12,14 @@ const SHADOW_SCALE := 0.8          # 阴影贴片相对模型足底范围的缩�
 const HALO_FLOAT_AMPLITUDE := 0.01
 const HALO_FLOAT_SPEED := 2.0
 
+# 多模型：实例参数（缺省 = 普拉娜），由 profile 注入（apply_profile）。
+# 上面的 const 保留给诊断脚本/pose_editor 等旧引用。
+var scene_path := SCENE_PATH
+var target_height := TARGET_MODEL_HEIGHT
+var ground_offset := MODEL_GROUND_OFFSET
+# halo 网格名（浮空动画用；profile 提供，缺省普拉娜的 "Halo"）
+var halo_mesh_name := "Halo"
+
 const ARShadersLib := preload("res://ar_shaders.gd")
 
 var imported_scene: Node3D
@@ -46,13 +54,21 @@ func setup(world_root: Node3D) -> void:
 	_world_root = world_root
 
 
+## 注入模型 profile（必须在 load_scene 之前调用；空 profile = 普拉娜默认值）
+func apply_profile(profile: Dictionary) -> void:
+	scene_path = str(profile.get("scene_path", scene_path))
+	target_height = float(profile.get("target_height", target_height))
+	ground_offset = float(profile.get("ground_offset", ground_offset))
+	halo_mesh_name = str(profile.get("halo_mesh_name", halo_mesh_name))
+
+
 # 加载模型 → 贴地阴影 → 等比缩放 → 应用变换 → 记录骨骼与 Halo。
 # 失败时 last_error 给出原因，imported_scene 保持 null。
 func load_scene() -> Node3D:
-	if not ResourceLoader.exists(SCENE_PATH):
-		last_error = "missing %s; export purana-new.blend as scene.glb" % SCENE_PATH
+	if not ResourceLoader.exists(scene_path):
+		last_error = "missing %s; export the character glb into the godot_ar project" % scene_path
 		return null
-	var packed_scene := load(SCENE_PATH) as PackedScene
+	var packed_scene := load(scene_path) as PackedScene
 	if packed_scene == null:
 		last_error = "failed to load %s" % SCENE_PATH
 		return null
@@ -170,7 +186,7 @@ func update_halo(delta: float) -> void:
 
 
 func _setup_halo() -> void:
-	_halo_object = find_mesh_instance(imported_scene, "Halo")
+	_halo_object = find_mesh_instance(imported_scene, halo_mesh_name)
 	if _halo_object == null:
 		_halo_object = find_mesh_instance(imported_scene, "HALO")
 	if _halo_object != null:
@@ -196,7 +212,7 @@ func _gather_mesh_aabb(node: Node, out: Dictionary) -> void:
 		_gather_mesh_aabb(c, out)
 
 
-# 按原始尺寸计算模型高度，反推缩放系数使模型等高为 TARGET_MODEL_HEIGHT（138cm）
+# 按原始尺寸计算模型高度，反推缩放系数使模型等高为 target_height（默认 138cm）
 func auto_fit_height() -> void:
 	if imported_scene == null:
 		return
@@ -209,7 +225,7 @@ func auto_fit_height() -> void:
 	var natural_height := aabb.size.y
 	if natural_height <= 0.0001:
 		return
-	base_scale = TARGET_MODEL_HEIGHT / natural_height
+	base_scale = target_height / natural_height
 	model_scale = base_scale * size_factor
 	model_footprint = Vector2(aabb.size.x, aabb.size.z)
 
@@ -248,7 +264,7 @@ func _update_ground_shadow() -> void:
 		plane.size = Vector2(w, d)
 	_ground_shadow.position = Vector3(
 		model_position.x,
-		model_position.y - MODEL_GROUND_OFFSET + SHADOW_Y_OFFSET,
+		model_position.y - ground_offset + SHADOW_Y_OFFSET,
 		model_position.z)
 
 

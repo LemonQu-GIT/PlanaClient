@@ -152,9 +152,16 @@ const KEYS := [
 ]
 
 
-## 按名字取键信息（无则返回空字典）
-static func get_info(shape_name: String) -> Dictionary:
-	for k in KEYS:
+## 按模型 id 取形态键目录（阿罗娜无任何形态键 → 空目录；未知 id 回退普拉娜）。
+static func keys_for(model_id: String) -> Array:
+	if model_id == ModelProfiles.ARONA_ID:
+		return []
+	return KEYS
+
+
+## 按名字取键信息（无则返回空字典）。model_id 限定目录（空键目录直接未命中）。
+static func get_info(shape_name: String, model_id: String = ModelProfiles.PLANAR_ID) -> Dictionary:
+	for k in keys_for(model_id):
 		if k["name"] == shape_name:
 			return k
 	return {}

@@ -38,7 +38,8 @@ func _run() -> void:
 
 	var recv := load("res://receiver.gd")
 	var bench: Array = []
-	for task in recv.CLOTH_TASKS:
+	# 布料任务已迁入 model_profiles.gd（2026-11-21 多模型），此处读普拉娜 profile
+	for task in load("res://model_profiles.gd").get_profile("plana")["cloth_tasks"]:
 		if task["mesh"] in ["skirt", "acc hair"]:
 			bench.append(task.duplicate())
 	bench.append({

@@ -8,17 +8,34 @@ const OCCLUSION_BIAS := 0.05           # 遮挡判定深度容差（米），模
 const OCCLUSION_FEATHER := 0.01        # 遮挡羽化带宽度（米），0 为硬边；>0 边界用 ALPHA 真透明度平滑过渡
 const DEPTH_SMOOTH_RADIUS := 1         # 遮挡深度平滑半径（0=关闭；1=3x3；2=5x5），在 GPU 着色器内做邻域均值，无 CPU 开销
 const MODEL_BRIGHTNESS := 0.9          # 模型亮度系数（<1 变暗，1 为原始亮度）
-# 三渲二总开关（启动默认值）：true = 手工三渲二（包裹漫反射 + MMD toon ramp + 轮廓光）；
-# false = 纯 unshaded 平光（2026-09-26 定档的旧观感）。运行时可经 /control 的
-# set_render_style 命令即时切换（receiver.gd 分发 / send_render_style.py 手动脚本）。
-const TOON_SHADING := false
+# 三渲二总开关（启动默认值）：true = 手工三渲二（MMD 式窄明暗带 + toon ramp 染色 +
+# 轮廓线 + 自阴影，2026-11-21 起默认）；false = 纯 unshaded 平光（2026-09-26 定档的
+# 旧观感）。运行时可经 /control 的 set_render_style 命令即时切换（receiver.gd 分发 /
+# send_render_style.py 手动脚本）。
+const TOON_SHADING := true
 # 三渲二主光由着色器直接计算，不依赖 Godot/PBR 灯光；方向为世界空间中的「指向光源」。
 const TOON_LIGHT_DIRECTION := Vector3(-0.45, 0.72, 0.52)
-const TOON_SHADOW_LEVEL := 0.72        # 背光环境亮度，给阴影保留柔和细节
-const TOON_WRAP := 0.40                # 包裹光比例，拓宽明暗过渡并减弱硬分界
-const TOON_RAMP_STRENGTH := 0.70       # MMD toon 贴图对阴影颜色的影响比例
+# —— MMD 风格明暗（窄过渡 + ramp 全量染色，2026-11-21 重做）——
+const TOON_SHADOW_LEVEL := 0.72        # 无 ramp 材质（金属等）的阴影亮度
+const TOON_TERMINATOR := 0.05          # 明暗分界位置（N·L）：0 = MMD 默认的球面正切线
+const TOON_BAND_SOFTNESS := 0.10       # 明暗过渡半宽；0.5 接近旧版全程软渐变
+const TOON_RAMP_STRENGTH := 1.0        # ramp 染色比例（MMD 语义：阴影色相全由 toon 贴图定）
 const TOON_RIM_STRENGTH := 0.10        # 轮廓提亮强度；设为 0 可关闭
 const TOON_RIM_POWER := 3.0
+# —— 背面扩张轮廓线（MMD 边线，ar_shaders.OUTLINE_SHADER_SRC）——
+const OUTLINE_ENABLED := true
+const OUTLINE_WIDTH := 0.0022          # 世界宽度基准（米）
+const OUTLINE_REF_DIST := 2.0          # ≤该视距屏幕恒宽；远处世界宽度固定 → 屏幕上变细（MMD 行为）
+const OUTLINE_DARKENING := 0.50        # 轮廓色 = 该材质 albedo × 此系数（材质色深色版）
+const OUTLINE_FACE_SCALE := 0.3        # 脸/眼/眉宽度比例（脸贴图自带线稿，全宽会脏）
+# —— MMD 自己影（light-view 深度图，self_shadow_controller.gd 驱动）——
+const SELF_SHADOW_ENABLED := true
+const SELF_SHADOW_MAP_SIZE := 1024
+const SELF_SHADOW_NEAR := 1.0
+const SELF_SHADOW_FAR := 6.0
+const SELF_SHADOW_BIAS := 0.0015       # 归一化深度偏移，防自遮蔽误判（≈7mm）
+const SELF_SHADOW_SOFTNESS := 0.003    # 半影半宽（归一化深度）
+const SELF_SHADOW_STRENGTH := 1.0
 
 const TOON_RAMP_HAIR: Texture2D = preload("res://textures/Toon_Hair.bmp")
 const TOON_RAMP_SCARF: Texture2D = preload("res://textures/Toon_Ribbon_Scarf.bmp")
@@ -46,10 +63,20 @@ var key_lights: Array = []   # 每项 {"pos": Vector3, "color": Color, "energy":
 
 var _shader_back: Shader
 var _shader_double: Shader
+var _shader_outline: Shader
+var _outline_materials: Array = []   # 各主材质的 next_pass 轮廓材质（深度换新/开关要同步广播）
 var _white_texture: ImageTexture
 var _depth: DepthDataScript
 var _uv_rotation := 0
 var _uv_scale := Vector2.ONE
+
+# 自阴影状态缓存：self_shadow_controller.gd 每帧 broadcast 覆盖，
+# make_material 取缓存值让后建材质（布料/Halo 幽灵副本）直接跟上
+var _self_shadow_active := false
+var _self_shadow_tex: Texture2D = null
+var _self_shadow_cam_pos := Vector3.ZERO
+var _self_shadow_basis := Basis.IDENTITY
+var _self_shadow_ortho := 1.7
 
 
 func setup(depth: DepthDataScript, uv_rotation: int, uv_scale: Vector2) -> void:
@@ -74,6 +101,9 @@ func prepare(scene_root: Node) -> void:
 	_shader_double.code = ARShadersLib.OCCLUSION_SHADER_SRC.replace(
 		"render_mode unshaded, blend_mix, depth_draw_always;",
 		"render_mode unshaded, blend_mix, depth_draw_always, cull_disabled;")
+	# 背面扩张轮廓线（MMD 边线），作为主材质的 next_pass
+	_shader_outline = Shader.new()
+	_shader_outline.code = ARShadersLib.OUTLINE_SHADER_SRC
 	patch_materials(scene_root)
 	materials_patched = true
 
@@ -102,8 +132,8 @@ func make_material(src: StandardMaterial3D, force_double_sided := false, materia
 	# 表情叠层（腮红/怒纹/泪等）的贴图带透明背景、源材质声明了透明度
 	#（glTF alphaMode），要让贴图 alpha 进 ALPHA；不透明材质关掉，避免 UV 岛
 	# 边缘线性滤波采到透明 padding 出现细缝
-	mat.set_shader_parameter("use_texture_alpha",
-		src.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED)
+	var use_texture_alpha := src.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED
+	mat.set_shader_parameter("use_texture_alpha", use_texture_alpha)
 	mat.set_shader_parameter("use_emission", src.emission_enabled)
 	mat.set_shader_parameter("emission_color", src.emission)
 	mat.set_shader_parameter("emission_energy", src.emission_energy_multiplier)
@@ -111,13 +141,28 @@ func make_material(src: StandardMaterial3D, force_double_sided := false, materia
 	mat.set_shader_parameter("toon_enabled", toon_shading)
 	mat.set_shader_parameter("toon_light_direction", TOON_LIGHT_DIRECTION)
 	mat.set_shader_parameter("toon_shadow_level", TOON_SHADOW_LEVEL)
-	mat.set_shader_parameter("toon_wrap", TOON_WRAP)
+	mat.set_shader_parameter("toon_terminator", TOON_TERMINATOR)
+	mat.set_shader_parameter("toon_band_softness", TOON_BAND_SOFTNESS)
 	var toon_ramp := _toon_ramp_for_material(src, material_hint)
 	mat.set_shader_parameter("toon_ramp", toon_ramp if toon_ramp != null else _white_texture)
 	mat.set_shader_parameter("has_toon_ramp", toon_ramp != null)
 	mat.set_shader_parameter("toon_ramp_strength", TOON_RAMP_STRENGTH)
 	mat.set_shader_parameter("toon_rim_strength", TOON_RIM_STRENGTH)
 	mat.set_shader_parameter("toon_rim_power", TOON_RIM_POWER)
+	# 自阴影（self_shadow_controller.build/update 广播覆盖纹理与相机基；缓存值
+	# 让后建材质直接跟上）
+	mat.set_shader_parameter("self_shadow_enabled", _self_shadow_active)
+	mat.set_shader_parameter("self_shadow_tex", _self_shadow_tex if _self_shadow_tex != null else _white_texture)
+	mat.set_shader_parameter("self_shadow_cam_pos", _self_shadow_cam_pos)
+	mat.set_shader_parameter("self_shadow_cam_right", _self_shadow_basis.x)
+	mat.set_shader_parameter("self_shadow_cam_up", _self_shadow_basis.y)
+	mat.set_shader_parameter("self_shadow_cam_forward", -_self_shadow_basis.z)
+	mat.set_shader_parameter("self_shadow_ortho", _self_shadow_ortho)
+	mat.set_shader_parameter("self_shadow_near", SELF_SHADOW_NEAR)
+	mat.set_shader_parameter("self_shadow_far", SELF_SHADOW_FAR)
+	mat.set_shader_parameter("self_shadow_bias", SELF_SHADOW_BIAS)
+	mat.set_shader_parameter("self_shadow_softness", SELF_SHADOW_SOFTNESS)
+	mat.set_shader_parameter("self_shadow_strength", SELF_SHADOW_STRENGTH)
 	mat.set_shader_parameter("depth_tex", depth_texture)
 	mat.set_shader_parameter("depth_uv_rotation", _uv_rotation & 3)
 	mat.set_shader_parameter("depth_uv_scale", _uv_scale)
@@ -130,8 +175,48 @@ func make_material(src: StandardMaterial3D, force_double_sided := false, materia
 		1.0 / _depth.height if _depth.height > 0 else 0.0))
 	_apply_ambient(mat)
 	_apply_env_lights_to(mat)
+	# 背面扩张轮廓线（MMD 边线）：透明叠层/口内/Halo/无名幽灵副本不加
+	if OUTLINE_ENABLED and not use_texture_alpha:
+		mat.next_pass = _make_outline_material(src, str(src.resource_name) + " " + material_hint)
 	occlusion_materials.append(mat)
 	return mat
+
+
+## 轮廓线 next_pass 材质：颜色 = 源材质 albedo 压暗（OUTLINE_DARKENING），
+## 宽度按部位区分（脸/眼/眉用窄宽），遮挡参数与主材质一致
+## （update_depth_texture / set_occlusion_enabled 会同步广播到 _outline_materials）。
+## 返回 null = 该部位不描边。
+func _make_outline_material(src: StandardMaterial3D, name_combined: String) -> ShaderMaterial:
+	var key := name_combined.to_lower()
+	if key.strip_edges() == "":
+		return null # 无名材质（Halo 幽灵副本等）不描边
+	if "halo" in key:
+		return null
+	if "tooth" in key or "歯" in key or "tongue" in key or "舌" in key or "mouth" in key or "口" in key:
+		return null
+	var om := ShaderMaterial.new()
+	om.shader = _shader_outline
+	var width := OUTLINE_WIDTH
+	if "face" in key or "eye" in key or "brow" in key or "目" in key or "眉" in key or "顔" in key:
+		width *= OUTLINE_FACE_SCALE
+	om.set_shader_parameter("outline_width", width)
+	om.set_shader_parameter("outline_ref_dist", OUTLINE_REF_DIST)
+	om.set_shader_parameter("albedo_tex", src.albedo_texture if src.albedo_texture != null else _white_texture)
+	om.set_shader_parameter("albedo_color", src.albedo_color)
+	om.set_shader_parameter("outline_darkening", OUTLINE_DARKENING)
+	om.set_shader_parameter("outline_enabled", toon_shading)
+	om.set_shader_parameter("depth_tex", depth_texture)
+	om.set_shader_parameter("depth_uv_rotation", _uv_rotation & 3)
+	om.set_shader_parameter("depth_uv_scale", _uv_scale)
+	om.set_shader_parameter("occlusion_enabled", true)
+	om.set_shader_parameter("occlusion_bias", OCCLUSION_BIAS)
+	om.set_shader_parameter("occlusion_feather", OCCLUSION_FEATHER)
+	om.set_shader_parameter("depth_smooth_radius", DEPTH_SMOOTH_RADIUS)
+	om.set_shader_parameter("depth_texel", Vector2(
+		1.0 / _depth.width if _depth.width > 0 else 0.0,
+		1.0 / _depth.height if _depth.height > 0 else 0.0))
+	_outline_materials.append(om)
+	return om
 
 
 func _toon_ramp_for_material(src: StandardMaterial3D, material_hint: String) -> Texture2D:
@@ -187,11 +272,38 @@ func set_key_lights(lights: Array) -> void:
 
 
 # 渲染风格切换（toon=true 三渲二 / false 纯 unshaded）：改写所有已建遮挡材质的
-# toon_enabled，之后经 make_material 新建的材质（布料跟随面/Halo 幽灵副本）取新值。
+# toon_enabled 与轮廓材质的 outline_enabled，之后经 make_material 新建的材质
+# （布料跟随面/Halo 幽灵副本）取新值。
 func set_toon_shading(enabled: bool) -> void:
 	toon_shading = enabled
 	for m in occlusion_materials:
 		(m as ShaderMaterial).set_shader_parameter("toon_enabled", enabled)
+	for m in _outline_materials:
+		(m as ShaderMaterial).set_shader_parameter("outline_enabled", enabled)
+
+
+# 自阴影控制器每帧写入：light-view 深度纹理 + 光相机基（active=false 时深度采样
+# 在着色器里短路，等效关闭）。缓存进成员变量供 make_material 后建材质取值。
+func broadcast_self_shadow(tex: Texture2D, cam_pos: Vector3, cam_basis: Basis, ortho: float, active: bool) -> void:
+	_self_shadow_tex = tex
+	_self_shadow_cam_pos = cam_pos
+	_self_shadow_basis = cam_basis
+	_self_shadow_ortho = ortho
+	_self_shadow_active = active
+	for m in occlusion_materials:
+		_apply_self_shadow(m as ShaderMaterial, tex, cam_pos, cam_basis, ortho, active)
+
+
+func _apply_self_shadow(mat: ShaderMaterial, tex: Texture2D, cam_pos: Vector3, cam_basis: Basis, ortho: float, active: bool) -> void:
+	if mat == null:
+		return
+	mat.set_shader_parameter("self_shadow_enabled", active)
+	mat.set_shader_parameter("self_shadow_tex", tex if tex != null else _white_texture)
+	mat.set_shader_parameter("self_shadow_cam_pos", cam_pos)
+	mat.set_shader_parameter("self_shadow_cam_right", cam_basis.x)
+	mat.set_shader_parameter("self_shadow_cam_up", cam_basis.y)
+	mat.set_shader_parameter("self_shadow_cam_forward", -cam_basis.z)
+	mat.set_shader_parameter("self_shadow_ortho", ortho)
 
 
 func _apply_ambient(mat: ShaderMaterial) -> void:
@@ -231,6 +343,10 @@ func set_occlusion_enabled(on: bool) -> void:
 		var sm := m as ShaderMaterial
 		if sm != null:
 			sm.set_shader_parameter("occlusion_enabled", on)
+	for m in _outline_materials:
+		var om := m as ShaderMaterial
+		if om != null:
+			om.set_shader_parameter("occlusion_enabled", on)
 
 
 func update_depth_texture() -> void:
@@ -244,5 +360,10 @@ func update_depth_texture() -> void:
 			if sm != null:
 				sm.set_shader_parameter("depth_tex", depth_texture)
 				sm.set_shader_parameter("depth_texel", Vector2(1.0 / _depth.width, 1.0 / _depth.height))
+		for m in _outline_materials:
+			var om := m as ShaderMaterial
+			if om != null:
+				om.set_shader_parameter("depth_tex", depth_texture)
+				om.set_shader_parameter("depth_texel", Vector2(1.0 / _depth.width, 1.0 / _depth.height))
 	else:
 		depth_texture.update(img)

@@ -226,6 +226,9 @@ func configure(params: Dictionary) -> void:
 	grab_rest_strength_scale = clampf(float(params.get("grab_rest_strength_scale", grab_rest_strength_scale)), 0.0, 1.0)
 	body_collide_enabled = bool(params.get("body_collide_enabled", body_collide_enabled))
 	body_push_strength = clampf(float(params.get("body_push_strength", body_push_strength)), 0.0, 1.0)
+	# 躯干碰撞骨/半径 per-model（缺省 = 普拉娜 "hips"/0.16；阿罗娜 "Hips"/0.10）
+	body_collider_bone = str(params.get("body_collider_bone", body_collider_bone))
+	body_collider_radius = maxf(0.01, float(params.get("body_collider_radius", body_collider_radius)))
 	sample_cell = maxf(0.0, float(params.get("sample_cell", sample_cell)))
 	simulation_interval = maxf(0.0, float(params.get("simulation_interval", simulation_interval)))
 	capsule_margin = maxf(0.02, float(params.get("capsule_margin", capsule_margin)))

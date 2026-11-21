@@ -37,7 +37,9 @@ const AmbientLightEstimatorScript := preload("res://ambient_light_estimator.gd")
 const KeyLightDetectorScript := preload("res://key_light_detector.gd")
 const CastShadowControllerScript := preload("res://cast_shadow_controller.gd")
 const HaloGlowScript := preload("res://halo_glow.gd")
+const SelfShadowScript := preload("res://self_shadow_controller.gd")
 const StoryDataScript := preload("res://story_data.gd")
+const ModelProfilesLib := preload("res://model_profiles.gd")
 
 const DEFAULT_FOV_DEGREES := 60.0
 # 旧版 iPhone 应用不发原始分辨率时的回退（现役 LiDAR 机型 capturedImage 均为 1920x1440）
@@ -45,12 +47,6 @@ const FALLBACK_RAW_IMAGE_WIDTH := 1920.0
 
 # 是否在摄像头画面上绘制手部关键点蓝线（hand_overlay）；运行时也可调 hand_overlay.set_draw_enabled()
 const SHOW_HAND_OVERLAY := false
-
-# 雨伞道具默认隐藏：它的蒙皮 100% 绑在一个 MMD 残留骨（GLB 里叫 "3"，挂在骨架
-# 根的残留链 3→2→1→? 上），不在任何 DEF-*/ORG-* 运动链里，任何动作都不会带动
-# 它——不隐藏就是一把浮在空中的黑伞（motionbrick/ardy/npz 全都一样）。
-# AI 真要展示时仍可经 set_mesh_visible 打开（"Plana's Umbrella_mesh"）。
-const HIDE_JUNK_UMBRELLA := true
 
 # 环境色温自动估计：定期把摄像头帧缩成小图取平均色，经亮度归一后作为模型全局染色，
 # 指数平滑避免画面内容突变导致颜色跳变。关掉后可回退到手动指定的 AMBIENT_TINT_FALLBACK。
@@ -69,28 +65,12 @@ const GROUND_JUMP_REJECT := 0.3      # 单帧高度跳变超过此值视为遮�
 const DRAG_FORWARD_SPEED := 0.003    # 前后方向（主要）
 const DRAG_LATERAL_SPEED := 0.0025   # 左右方向（辅助）
 
-# 每个目标网格都是一个独立的布料任务，可单独调整物理参数。
-# surface（默认 0）：被模拟的表面索引，其余表面全部变跟随面。acc shirt 必须为 1——
-# 其 surf0 是 18 顶点的制服结下衬补丁，领结+飘带整体在 surf1（2026-10-05 重导出后如此）。
-# sample_cell（米）：>0 = 抽稀模拟——只模拟按空间网格采样的质点子集，渲染网格保留
-# 全部原始顶点（UV/顶点色/索引原样，材质不会错），每个顶点绑到最近粗三角形跟随变形。
-# 大网格（头发/外套）必开，否则 CPU 逐顶点模拟会卡；0 = 全量模拟。
-# simulation_interval（秒）：>0 = 固定模拟步长；0 = 自动（质点多 33ms / 少 16ms）。
-# rest_normal_blend（0~1）：抽稀网格的着色法线向原始平滑法线混合的比例，
-# 缓解 toon 明暗分界随粗三角形呈锯齿（头发建议 0.5 左右）；0 = 完全跟随模拟法线。
-const CLOTH_TASKS := [
-	{"mesh": "skirt", "damping": 0.8, "constraint_iterations": 5, "structural_stiffness": 0.9, "bending_stiffness": 0.7, "gravity": 9.8, "rest_position_strength": 0.08, "rest_position_damping": 0.35},
-	#{"mesh": "Hair", "damping": 0.7, "constraint_iterations": 5, "structural_stiffness": 1.0, "bending_stiffness": 0.1, "gravity": 0.0, "pin_edge": "top", "pin_y_margin": 0.2, "rest_position_strength": 1.0, "rest_position_damping": 0.35, "simulation_interval": 0.033, "rest_normal_blend": 0.5},
-	# ↑ 长发（Hair）已退回弹簧骨模拟：布料版抽稀后乱糟糟且 CPU 开销大；
-	# 不穿模由 spring_bones.gd 的脊柱碰撞球负责（後ろ髪 11 链 × 8 骨）。
-	# Jacket：rest_position_strength 2.4（旧 0.8）。回位目标是蒙皮 LBS，弹簧要能
-	# 压住重力把外套保持在"披在腿上"的蒙皮形态附近——坐姿（腿前伸）下弱弹簧会让
-	# 前摆面板被腿扫到身后、垂在大腿后侧，腿整段露出来（真机/导出实测）。
-	# 配合 play_npz/stop_npz 的 reseat_to_rest_targets（起播按新姿势重垂）。
-	{"mesh": "Jacket", "damping": 0.86, "constraint_iterations": 5, "structural_stiffness": 0.8, "bending_stiffness": 0.7, "gravity": 3.0, "pin_edge": "top", "pin_y_margin": 0.4, "rest_position_strength": 2.4, "rest_position_damping": 0.35, "simulation_interval": 0.033},
-	{"mesh": "acc hair", "damping": 0.9, "constraint_iterations": 5, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "pin_region": {"min": Vector3(-0.13, 1.25, -0.10), "max": Vector3(-0.025, 1.38, 0.10)}, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033},
-	{"mesh": "acc shirt", "surface": 1, "damping": 0.9, "constraint_iterations": 5, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "nonstretch_iterations": 12, "pin_edge": "top", "pin_y_margin": 0.10, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033, "body_collide_enabled": false},
-]
+# 每个目标网格都是一个独立的布料任务（已迁入 model_profiles.gd 的 per-model
+# cloth_tasks：普拉娜 skirt/Jacket/acc hair/acc shirt，阿罗娜 Arona Hair/Skirt）。
+# surface（默认 0）：被模拟的表面索引，其余表面全部变跟随面。普拉娜 acc shirt
+# 必须为 1——其 surf0 是 18 顶点的制服结下衬补丁，领结+飘带整体在 surf1。
+# sample_cell（米）：>0 = 抽稀模拟（大网格头发/外套必开）；simulation_interval
+# （秒）>0 = 固定步长；rest_normal_blend 缓解抽稀后 toon 明暗锯齿（头发 0.5 左右）。
 
 # 模块实例
 var sensor_client := SensorClientScript.new()
@@ -105,6 +85,7 @@ var ambient_estimator  # 环境溢色估计（ambient_light_estimator.gd）
 var key_light_detector  # 三渲二关键光源检测（key_light_detector.gd）
 var cast_shadow  # 模型投影阴影（cast_shadow_controller.gd）
 var halo_glow  # Halo 辉光（halo_glow.gd）
+var self_shadow  # MMD 自己影（self_shadow_controller.gd，light-view 深度图）
 var dof: DofControllerScript
 
 # UI 与渲染节点
@@ -183,6 +164,18 @@ var _model_pos_timer := 0.0
 var _voice_bone_idx := -1
 var _voice_bone_resolved := false
 
+# ---- 多模型实例表（2026-11-21，见 model_profiles.gd）----
+# characters[id] -> bundle 字典：
+#   id / profile / model_stage / character_controller / motion_client /
+#   cloth_simulators / spring_simulator / ground_y / ground_y_ready /
+#   story_y_offset / voice_bone_idx / voice_bone_resolved
+# 主模型（primary，命令缺省目标）的字段与上面同名成员变量指向同一批对象——
+# 旧的单模型代码路径（拖拽/贴地/剧情/导出/投影阴影/辉光）原样工作；
+# 其余模型按 bundle 循环驱动，命令经 "model" 字段路由。
+var characters := {}
+var primary_id := ModelProfilesLib.PLANAR_ID
+var _drag_id := ""   # 拖拽/滚轮当前作用的目标模型（按下时按屏幕投影最近选取）
+
 
 func _ready() -> void:
 	started_at = Time.get_ticks_msec() / 1000.0
@@ -210,13 +203,15 @@ func _ready() -> void:
 	hand_client.setup(hand_overlay, depth_data, virtual_camera, preview_viewport)
 	if export_request == "":
 		hand_client.connect_socket()
-	# 摸头互动：把手部关键点世界坐标的获取方式注入角色控制器
-	if character_controller != null:
-		character_controller.hand_points_provider = hand_client.get_world_points
-		# 视线看手（set_eyesight hand/Lhand/Rhand）：掌心锚点获取方式
-		character_controller.hand_look_provider = hand_client.get_hand_anchors
-		# 戳一戳检测：食指尖位置/伸直判定获取方式
-		character_controller.hand_index_provider = hand_client.get_index_tips
+	# 摸头互动：把手部关键点世界坐标的获取方式注入角色控制器（每个模型一份）
+	for id in characters:
+		var cc = characters[id]["character_controller"]
+		if cc != null:
+			cc.hand_points_provider = hand_client.get_world_points
+			# 视线看手（set_eyesight hand/Lhand/Rhand）：掌心锚点获取方式
+			cc.hand_look_provider = hand_client.get_hand_anchors
+			# 戳一戳检测：食指尖位置/伸直判定获取方式
+			cc.hand_index_provider = hand_client.get_index_tips
 	if export_request != "":
 		# 离线视频导出模式（run_video_export.py）：不连任何线上服务，场景树
 		# 由 export_controller 暂停并逐帧驱动（传感器帧/手部/剧情指令都由它注入）
@@ -355,14 +350,22 @@ func _build_preview() -> void:
 	virtual_camera.far = 50.0
 	# 模型材质用自定义着色器计算柔和卡通明暗，不走 Godot/PBR 灯光；
 	# 摄像头亮斑检测的关键光仍只用于背景投影阴影（见 cast_shadow_controller.gd）。
-	model_stage.setup(world_root)
-	model_stage.load_scene()
+	# 多模型：按 --models（run_godot.py 依 config.json 的 ar.models 传 user args）
+	# 各建一套模型实例；成员变量指向主模型，旧的单模型代码路径原样工作。
+	var ids := _active_model_ids()
+	primary_id = ids[0]
+	for id in ids:
+		characters[id] = _build_model_bundle(id)
+	model_stage = characters[primary_id]["model_stage"]
 	if model_stage.last_error != "":
 		last_error = model_stage.last_error
-	_hide_junk_props()
 	occlusion = OcclusionManagerScript.new()
 	occlusion.setup(depth_data, depth_data.uv_rotation, depth_data.uv_scale)
 	occlusion.prepare(model_stage.imported_scene)
+	for id in characters:
+		if id != primary_id:
+			# prepare 的 materials_patched 门只对首个场景生效，其余场景直接补材质
+			occlusion.patch_materials(characters[id]["model_stage"].imported_scene)
 
 	# 环境色温和局部溢色给卡通明暗叠加柔和补光，不驱动实时投影；
 	# 全局色温：默认从摄像头画面自动估计（见 _update_ambient_tint）；
@@ -396,12 +399,157 @@ func _build_preview() -> void:
 	halo_glow = HaloGlowScript.new()
 	halo_glow.build(stream_viewport, camera_view, model_stage, occlusion, virtual_camera)
 	halo_glow.process(_canvas_size())
-	_setup_character_controller()
-	_setup_motion_client()
-	_setup_cloth()
-	_setup_spring_bones()
+	# 每个模型一套子系统（角色控制器/动作客户端/布料/弹簧骨）
+	for id in characters:
+		_setup_bundle_systems(characters[id])
+	# MMD 自己影：轮廓线材质已随 occlusion.make_material 挂上（next_pass）；深度
+	# 视口/孪生体在布料创建之后建（扫描要吃到 SkirtCloth 等布料网格，共享同一
+	# ArrayMesh 资源自动跟随）。toon 关闭时控制器自动停渲并向材质广播关闭。
+	if occlusion != null:
+		self_shadow = SelfShadowScript.new()
+		self_shadow.build(self, occlusion, characters.values(), virtual_camera)
+	# 主模型的实例赋回成员变量（旧的单模型路径全部吃主模型）
+	character_controller = characters[primary_id]["character_controller"]
+	motion_client = characters[primary_id]["motion_client"]
+	cloth_simulators = characters[primary_id]["cloth_simulators"]
+	spring_simulator = characters[primary_id]["spring_simulator"]
+	_drag_id = primary_id
+	# 重定向调试开关：非空则启动即循环播放该 npz（走与实时流相同的重定向路径，
+	# 便于对照 viser 排查映射；调试完置空即恢复实时流）。主模型专用。
+	if DEBUG_ARDY_NPZ != "" and motion_client != null and FileAccess.file_exists(DEBUG_ARDY_NPZ):
+		if motion_client.load_npz_loop(DEBUG_ARDY_NPZ):
+			_start_npz_visual_gate()
+	_apply_default_homes()
 	if not export_mode:
 		_update_editor_camera()
+
+
+## 解析启动参数的激活模型列表：--models=plana,arona（缺省 = 仅普拉娜）。
+## --primary=<id> 缺省取列表第一个。--homes 由 _apply_default_homes 单独解析。
+static func _active_model_ids() -> PackedStringArray:
+	var models_raw := ""
+	var primary := ""
+	for arg in OS.get_cmdline_user_args():
+		if arg.begins_with("--models="):
+			models_raw = arg.substr("--models=".length())
+		elif arg.begins_with("--primary="):
+			primary = arg.substr("--primary=".length())
+	var ids := ModelProfilesLib.parse_model_list(models_raw)
+	if primary != "" and ids.has(primary):
+		var ordered := PackedStringArray([primary])
+		for id in ids:
+			if id != primary:
+				ordered.append(id)
+		ids = ordered
+	return ids
+
+
+## 应用 --homes=id:x,z,yaw;... 的默认摆放（config.json ar.positions 经 run_godot
+## 传入）。y 不在此设置（深度贴地首锁后接管）；主模型偏移也照常生效。
+func _apply_default_homes() -> void:
+	for arg in OS.get_cmdline_user_args():
+		if not arg.begins_with("--homes="):
+			continue
+		for entry in arg.substr("--homes=".length()).split(";", false):
+			var parts := entry.split(":")
+			if parts.size() != 2 or not characters.has(parts[0]):
+				continue
+			var xyz := parts[1].split(",")
+			if xyz.size() < 3:
+				continue
+			var stage = characters[parts[0]]["model_stage"]
+			if stage == null or stage.imported_scene == null:
+				continue
+			var px := float(xyz[0])
+			var pz := float(xyz[1])
+			var yaw := float(xyz[2])
+			stage.set_model_position(Vector3(px, stage.model_position.y, pz))
+			stage.set_model_rotation(Vector3(0.0, deg_to_rad(yaw), 0.0))
+			stage.mark_home()
+			print("receiver: default home %s (%.2f, %.2f) yaw=%.1f" % [parts[0], px, pz, yaw])
+
+
+## 构建一个模型的实例束：加载 glb、隐藏废件网格、预置运行时状态。
+func _build_model_bundle(id: String) -> Dictionary:
+	var profile := ModelProfilesLib.get_profile(id)
+	var stage = ModelStageScript.new()
+	stage.setup(world_root)
+	stage.apply_profile(profile)
+	stage.load_scene()
+	for mesh_name in profile.get("junk_meshes", []):
+		if stage.imported_scene == null:
+			break
+		var junk := ModelStageScript.find_mesh_instance(stage.imported_scene, str(mesh_name))
+		if junk != null:
+			junk.visible = false
+	return {
+		"id": id,
+		"profile": profile,
+		"model_stage": stage,
+		"character_controller": null,
+		"motion_client": null,
+		"cloth_simulators": [],
+		"spring_simulator": null,
+		"ground_y": 0.0,
+		"ground_y_ready": false,
+		"story_y_offset": 0.0,
+		"voice_bone_idx": -1,
+		"voice_bone_resolved": false,
+	}
+
+
+## 给一个实例束装配子系统：角色控制器（注视/眨眼/摸头）、动作客户端（npz/SOMA）、
+## 布料任务、弹簧骨（profile 未配 = 禁用）。摸头/戳戳事件带 model 上报。
+func _setup_bundle_systems(b: Dictionary) -> void:
+	var stage = b["model_stage"]
+	var profile: Dictionary = b["profile"]
+	if stage.skeleton == null:
+		return
+	var cc = CHARACTER_CONTROLLER_SCRIPT.new()
+	cc.name = "CharacterController_%s" % b["id"]
+	world_root.add_child(cc)
+	cc.setup(stage.skeleton, virtual_camera, profile)
+	cc.head_pat_started.connect(_on_head_pat_started.bind(b["id"]))
+	cc.poke_started.connect(_on_poke_started.bind(b["id"]))
+	b["character_controller"] = cc
+	# ARDY 实时动作：Python 端（relay/ardy_motion.py）经 /control 推帧，本端
+	# 缓冲/插值/重定向后驱动目标骨；无帧或停流时自动交回头部给 look_at。
+	var mc = ArdyMotionClientScript.new()
+	mc.setup(stage.skeleton, stage, profile)
+	# 注入给 character_controller（呼吸系统读 motion_client.active 判断让位）
+	cc.motion_client = mc
+	# 注视归属必须和角色真实的注视状态同步（look_enabled 默认 true）：
+	# motion client 自己默认 false（动作接管头颈），两者不一致时接入 ardy
+	# 后动作和 look 双写头颈。起手就让 look 全权拥有头颈。
+	mc.set_head_look(cc.look_enabled)
+	b["motion_client"] = mc
+	# 布料任务（profile.cloth_tasks；已由布料模拟覆盖的网格不再走弹簧骨）
+	for task in profile.get("cloth_tasks", []):
+		var mesh_name: String = task["mesh"]
+		var mesh_instance := ModelStageScript.find_mesh_instance(stage.imported_scene, mesh_name)
+		if mesh_instance == null:
+			push_warning("receiver: 未找到 %s 网格（%s），跳过布料模拟" % [mesh_name, b["id"]])
+			continue
+		var cloth = SKIRT_CLOTH_SCRIPT.new()
+		cloth.name = "%s_%sCloth" % [b["id"], mesh_name.replace(" ", "_")]
+		world_root.add_child(cloth)
+		cloth.configure(task)
+		if not cloth.setup(stage.skeleton, mesh_instance):
+			cloth.queue_free()
+			continue
+		var base_mat := mesh_instance.mesh.surface_get_material(maxi(0, int(task.get("surface", 0))))
+		if base_mat is StandardMaterial3D:
+			cloth.set_material(occlusion.make_material(base_mat as StandardMaterial3D, false, mesh_name))
+		b["cloth_simulators"].append(cloth)
+	# 弹簧骨（阿罗娜无日文名头发链 → profile 不配 = 禁用）
+	var spring_cfg: Dictionary = profile.get("spring_config", {})
+	if not spring_cfg.is_empty():
+		var spring = SPRING_BONES_SCRIPT.new()
+		spring.name = "SpringBones_%s" % b["id"]
+		world_root.add_child(spring)
+		spring.configure(spring_cfg)
+		spring.setup(stage.skeleton)
+		b["spring_simulator"] = spring
 
 
 func _build_hand_overlay() -> void:
@@ -426,113 +574,27 @@ func _build_dialog_bubble() -> void:
 	# 在 t+dur 调度 hide_dialog，不依赖气泡自己的 _duration 倒计时（那是墙钟）。
 	dialog_bubble.process_mode = Node.PROCESS_MODE_ALWAYS
 	stream_viewport.add_child(dialog_bubble)
-	dialog_bubble.setup(model_stage.skeleton, virtual_camera)
+	var primary_bones: Array = ModelProfilesLib.get_profile(primary_id) \
+		.get("dialog_head_bones", ["DEF-head", "head", "ヘッド"])
+	dialog_bubble.setup(model_stage.skeleton, virtual_camera, primary_bones)
 	# 串流画布比设计画布大时像素指标等比放大，保持画面内相对大小
 	dialog_bubble.set_ui_scale(_stream_ui_scale())
 
 
-func _setup_character_controller() -> void:
-	if model_stage.skeleton == null:
-		return
-	character_controller = CHARACTER_CONTROLLER_SCRIPT.new()
-	character_controller.name = "CharacterController"
-	world_root.add_child(character_controller)
-	character_controller.setup(model_stage.skeleton, virtual_camera)
-	# 摸头/戳一戳开始 -> /control 上报给 Python（server.py 投给 AI 主循环，触发说话）
-	character_controller.head_pat_started.connect(_on_head_pat_started)
-	character_controller.poke_started.connect(_on_poke_started)
+## 摸头确认开始：上报一次 head_pat 事件（AI 端每轮循环只消费一次；带 model）。
+func _on_head_pat_started(model_id: String) -> void:
+	var msg := {"type": "head_pat", "model": model_id}
+	if model_id == primary_id:
+		msg.erase("model")   # 主模型保持旧协议（无 model 字段）
+	control_client.send_message(msg)
 
 
-## 摸头确认开始：上报一次 head_pat 事件（AI 端每轮循环只消费一次）
-func _on_head_pat_started() -> void:
-	control_client.send_message({"type": "head_pat"})
-
-
-## 戳一戳确认开始：上报一次 poke 事件（AI 端每轮循环只消费一次）
-func _on_poke_started() -> void:
-	control_client.send_message({"type": "poke"})
-
-
-func _setup_motion_client() -> void:
-	# ARDY 实时动作：Python 端（relay/ardy_motion.py）经 /control 推帧，本端
-	# 缓冲/插值/重定向后驱动 DEF 骨；无帧或停流时自动交回头部给 look_at。
-	if model_stage.skeleton == null:
-		return
-	motion_client = ArdyMotionClientScript.new()
-	motion_client.setup(model_stage.skeleton, model_stage)
-	# 注入给 character_controller（呼吸系统读 motion_client.active 判断让位；
-	# 本函数在 _setup_character_controller 之后调用，此时引用才有效）
-	if character_controller != null:
-		character_controller.motion_client = motion_client
-		# 注视归属必须和角色真实的注视状态同步（look_enabled 默认 true）：
-		# motion client 自己默认 false（动作接管头颈），两者不一致时接入 ardy
-		# 后动作和 look 双写头颈（Neck1 残留生成的前倾脖子 → 抬头时头插进
-		# 身体）。起手就让 look 全权拥有头颈 = 不接动作时同一套骨；npz /
-		# eyesight idle 再经 set_head_look(false) 交还动作。
-		motion_client.set_head_look(character_controller.look_enabled)
-	# 重定向调试开关：非空则启动即循环播放该 npz（走与实时流相同的重定向路径，
-	# 便于对照 viser 排查映射；调试完置空即恢复实时流）。
-	if DEBUG_ARDY_NPZ != "" and FileAccess.file_exists(DEBUG_ARDY_NPZ):
-		if motion_client.load_npz_loop(DEBUG_ARDY_NPZ):
-			_start_npz_visual_gate()
-
-
-## 隐藏绑在残留骨上的道具（雨伞）：它不在任何运动链里，动作时只会浮在原地。
-func _hide_junk_props() -> void:
-	if not HIDE_JUNK_UMBRELLA or model_stage == null or model_stage.imported_scene == null:
-		return
-	var umbrella := ModelStageScript.find_mesh_instance(
-		model_stage.imported_scene, "Plana's Umbrella_mesh")
-	if umbrella != null:
-		umbrella.visible = false
-
-
-func _setup_cloth() -> void:
-	if model_stage.imported_scene == null:
-		return
-	cloth_simulators.clear()
-	for task in CLOTH_TASKS:
-		var mesh_name: String = task["mesh"]
-		var mesh_instance := ModelStageScript.find_mesh_instance(model_stage.imported_scene, mesh_name)
-		if mesh_instance == null:
-			push_warning("receiver: 未找到 %s 网格，跳过布料模拟" % mesh_name)
-			continue
-		var cloth = SKIRT_CLOTH_SCRIPT.new()
-		cloth.name = "%sCloth" % mesh_name.replace(" ", "_")
-		world_root.add_child(cloth)
-		cloth.configure(task)
-		if not cloth.setup(model_stage.skeleton, mesh_instance):
-			cloth.queue_free()
-			continue
-		var base_mat := mesh_instance.mesh.surface_get_material(maxi(0, int(task.get("surface", 0))))
-		if base_mat is StandardMaterial3D:
-			cloth.set_material(occlusion.make_material(base_mat as StandardMaterial3D, false, mesh_name))
-		cloth_simulators.append(cloth)
-
-
-func _setup_spring_bones() -> void:
-	if model_stage.imported_scene == null:
-		return
-	spring_simulator = SPRING_BONES_SCRIPT.new()
-	spring_simulator.name = "SpringBones"
-	world_root.add_child(spring_simulator)
-	# 已改为布料模拟的网格（skirt/Jacket）不再由弹簧骨驱动，避免双重运动；
-	# 长后髪（後ろ髪）走弹簧骨：布料版抽稀后乱且卡，穿模由脊柱碰撞球防住；
-	# 刘海/横发/发饰等也走弹簧系统（其顶点不在布料网格上）。
-	# スカーフ 必须排除：模型没有围巾网格，acc shirt（蝴蝶结布料）蒙皮全挂在
-	# スカーフ 骨上，弹簧空摆这些骨没有视觉对象跟随，只会每帧拽布料钉扎点，
-	# 是布料持续抖动的激励源（布料自身钉在骨架上由 _update_pins 跟随）。
-	spring_simulator.configure({
-		"stiffness": 0.3,
-		"damping": 0.78,
-		"gravity": 1.0,
-		"wind_enabled": true,
-		"wind_strength": 0.2,
-		"wind_gust": 0.7,
-		"wind_speed": 0.2,
-		"excluded_chain_bases": ["スカート", "ロングコート", "スカーフ"]
-	})
-	spring_simulator.setup(model_stage.skeleton)
+## 戳一戳确认开始：上报一次 poke 事件（AI 端每轮循环只消费一次；带 model）。
+func _on_poke_started(model_id: String) -> void:
+	var msg := {"type": "poke", "model": model_id}
+	if model_id == primary_id:
+		msg.erase("model")
+	control_client.send_message(msg)
 
 
 func _process(delta: float) -> void:
@@ -543,7 +605,8 @@ func _process(delta: float) -> void:
 		preview_viewport.size = canvas
 		# 渲染目标随尺寸重建，旧纹理会失效成白图，必须重抓（同 halo_glow 的掩码视口）
 		model_view.texture = preview_viewport.get_texture()
-	model_stage.update_halo(delta)
+	for id in characters:
+		characters[id]["model_stage"].update_halo(delta)
 	if halo_glow != null:
 		halo_glow.process(canvas)
 	if AMBIENT_AUTO_ENABLED:
@@ -558,6 +621,8 @@ func _process(delta: float) -> void:
 		cast_shadow.update(delta, occlusion.key_lights)
 		# 真实投影阴影激活时调暗地面假阴影贴片，避免双重阴影
 		model_stage.set_ground_shadow_opacity(0.18 * (1.0 - 0.8 * cast_shadow.strength))
+	if self_shadow != null:
+		self_shadow.update(delta, characters.values(), occlusion.toon_shading)
 	if not export_mode:
 		# 导出模式：socket 全部未连接，轮询只会做无谓的重连尝试（还可能与
 		# 注入的手部数据竞争），全部跳过；其余视觉更新照常
@@ -572,10 +637,11 @@ func _process(delta: float) -> void:
 		# 本地位姿，把地平线旋转烘进参考系，等于把录制世界又转回去。
 		if not export_mode and replay_horizon == StoryDataScript.HORIZON_DEFAULT:
 			_update_editor_camera()
-	elif pan_dragging or not ground_y_ready:
+	elif pan_dragging or not ground_y_ready or _companion_grounded_pending():
 		# 只在拖拽移动模型、或首次尚未贴地时，才根据深度更新模型高度；
 		# 平时深度变化（如手挡在镜头前）不改变模型位置。
 		_apply_depth_grounding()
+		_apply_depth_grounding_companions()
 	if not export_mode:
 		hand_client.poll(delta)
 		frame_publisher.poll(delta)
@@ -589,17 +655,22 @@ func _process(delta: float) -> void:
 
 
 func _physics_process(delta: float) -> void:
-	hand_client.sync_colliders(cloth_simulators, spring_simulator)
-	# ARDY 动作流：先写身体骨骼。头颈骨不在映射表里（HEAD_BONES），look_at
-	# 相机注视常开、与动作互不冲突；眼球/眨眼/表情系统同样不受影响
-	if motion_client != null:
-		motion_client.process_motion(delta)
-	if character_controller != null:
-		character_controller.process_character(delta)
-	if spring_simulator != null:
-		spring_simulator.process_spring(delta)
-	for cloth in cloth_simulators:
-		cloth.process_cloth(delta)
+	# 手部碰撞球喂给所有模型的布料/弹簧（捏布仲裁跨布料统一处理）
+	var all_cloths: Array = []
+	for id in characters:
+		all_cloths.append_array(characters[id]["cloth_simulators"])
+	hand_client.sync_colliders(all_cloths, spring_simulator)
+	# 每模型一套：动作流先写身体骨骼 → 角色控制器（注视/眨眼/呼吸）→ 弹簧骨 → 布料
+	for id in characters:
+		var b: Dictionary = characters[id]
+		if b["motion_client"] != null:
+			b["motion_client"].process_motion(delta)
+		if b["character_controller"] != null:
+			b["character_controller"].process_character(delta)
+		if b["spring_simulator"] != null:
+			b["spring_simulator"].process_spring(delta)
+		for cloth in b["cloth_simulators"]:
+			cloth.process_cloth(delta)
 
 
 # 传感器帧：解码图像与深度，更新位姿
@@ -798,6 +869,106 @@ func _apply_depth_grounding() -> void:
 		model_stage.model_position.z))
 
 
+## 主模型以外的模型各自的贴地（同一套逻辑，状态存 bundle；story_y_offset 恒 0）。
+func _apply_depth_grounding_companions() -> void:
+	for id in characters:
+		if id == primary_id:
+			continue
+		_apply_depth_grounding_for(characters[id])
+
+
+## 某个 bundle 的深度贴地（主模型走 _apply_depth_grounding，用全局状态）。
+func _apply_depth_grounding_for(b: Dictionary) -> void:
+	var stage = b["model_stage"]
+	if not depth_data.has_data or stage.imported_scene == null:
+		return
+	if not b["ground_y_ready"]:
+		var est := DepthDataScript.estimate_floor_y(
+			depth_data, virtual_camera, Vector2(preview_viewport.size))
+		if is_finite(est):
+			b["ground_y"] = est
+			b["ground_y_ready"] = true
+			stage.set_model_position(Vector3(
+				stage.model_position.x,
+				est + ModelStageScript.MODEL_GROUND_OFFSET + float(b["story_y_offset"]),
+				stage.model_position.z))
+			return
+	var probe := Vector3(
+		stage.model_position.x,
+		float(b["ground_y"]) if bool(b["ground_y_ready"]) else stage.model_position.y,
+		stage.model_position.z)
+	if virtual_camera.is_position_behind(probe):
+		return
+	var screen_px: Vector2 = virtual_camera.unproject_position(probe)
+	var vs := Vector2(preview_viewport.size)
+	var clamped_px := Vector2(
+		clampf(screen_px.x, 0.0, vs.x - 1.0),
+		clampf(screen_px.y, 0.0, vs.y - 1.0))
+	var uv := clamped_px / vs
+	var d: float = depth_data.sample(uv, DepthDataScript.DEPTH_SAMPLE_RADIUS, DepthDataScript.DEPTH_GROUND_PERCENTILE)
+	if not is_finite(d):
+		return
+	var world := virtual_camera.project_position(clamped_px, d)
+	var target_y := world.y
+	if not is_finite(target_y):
+		return
+	if target_y > virtual_camera.global_position.y - 0.25:
+		return
+	if not b["ground_y_ready"]:
+		b["ground_y"] = target_y
+		b["ground_y_ready"] = true
+	else:
+		var delta := target_y - float(b["ground_y"])
+		if absf(delta) > GROUND_JUMP_REJECT:
+			delta = clampf(delta, -GROUND_MAX_STEP, GROUND_MAX_STEP)
+		b["ground_y"] = float(b["ground_y"]) + delta * GROUND_SMOOTH
+	stage.set_model_position(Vector3(
+		stage.model_position.x,
+		float(b["ground_y"]) + ModelStageScript.MODEL_GROUND_OFFSET + float(b["story_y_offset"]),
+		stage.model_position.z))
+
+
+## 还有未完成首锁贴地的非主模型（驱动 _process 的贴地条件）。
+func _companion_grounded_pending() -> bool:
+	for id in characters:
+		if id != primary_id and not bool(characters[id]["ground_y_ready"]):
+			return true
+	return false
+
+
+## 按"模型半身高的屏幕投影离指针最近"选取拖拽目标模型 id。
+func _pick_model_id(screen_pos: Vector2) -> String:
+	var best := primary_id
+	var best_d := INF
+	for id in characters:
+		var stage = characters[id]["model_stage"]
+		if stage.imported_scene == null:
+			continue
+		var probe: Vector3 = stage.imported_scene.global_position \
+			+ Vector3.UP * (stage.target_height * 0.5)
+		if virtual_camera.is_position_behind(probe):
+			continue
+		var d := virtual_camera.unproject_position(probe).distance_to(screen_pos)
+		if d < best_d:
+			best_d = d
+			best = id
+	return best
+
+
+## 当前拖拽/滚轮目标模型的 ModelStage（_drag_id 失效时回主模型）。
+func _drag_stage() -> ModelStage:
+	if characters.has(_drag_id):
+		return characters[_drag_id]["model_stage"]
+	return characters[primary_id]["model_stage"]
+
+
+## 按 bundle 取贴地基准 [ground_y_ready, ground_y]（主模型用全局状态）。
+func _ground_state_for(b: Dictionary) -> Array:
+	if str(b["id"]) == primary_id:
+		return [ground_y_ready, ground_y]
+	return [bool(b["ground_y_ready"]), float(b["ground_y"])]
+
+
 ## 导出/实时播放的位姿参考系播种（剧情回放）：以录制**首帧**为参考，与编辑器
 ## 回放预览一致。导出从事件的 rec_t 帧起播（跳过了前面那段），若拿 rec_t 帧当参考，
 ## 整条录制的世界朝向会跟预览差一个"首帧→rec_t 帧"的旋转（模型方向/位置对不上）。
@@ -833,6 +1004,9 @@ func set_replay_horizon(up: String) -> void:
 	# 换了"上"轴 = 地面参照整套换了：贴地复位，下一帧按新轴重新锁一次
 	ground_y = 0.0
 	ground_y_ready = false
+	for id in characters:
+		characters[id]["ground_y"] = 0.0
+		characters[id]["ground_y_ready"] = false
 	print("receiver: replay horizon -> %s" % mode)
 
 
@@ -846,6 +1020,8 @@ func _on_touch_message(message: Dictionary) -> void:
 		"down":
 			touch_active = true
 			touch_last = _touch_viewport_pos(message)
+			# 按下时按屏幕投影选最近的模型作为拖拽/缩放目标（多模型）
+			_drag_id = _pick_model_id(touch_last)
 			if int(message.get("button", 0)) == 1:
 				orbit_dragging = true
 			else:
@@ -863,7 +1039,8 @@ func _on_touch_message(message: Dictionary) -> void:
 			pan_dragging = false
 		"zoom":
 			var factor := clampf(float(message.get("scale", 1.0)), 0.1, 10.0)
-			model_stage.set_model_scale(clampf(model_stage.model_scale * factor, 0.01, 100.0))
+			var stage := _drag_stage()
+			stage.set_model_scale(clampf(stage.model_scale * factor, 0.01, 100.0))
 
 
 func _touch_viewport_pos(message: Dictionary) -> Vector2:
@@ -875,24 +1052,26 @@ func _touch_viewport_pos(message: Dictionary) -> Vector2:
 func _apply_drag_motion(relative: Vector2) -> void:
 	# 手机横屏时串流画面转置显示，相机也随之 roll ≈±90°（basis.x.y ≈ ±1），
 	# 画面轴与屏幕轴互换：拖动轴按 roll 交换并翻转符号，拖动方向才与屏幕直觉
-	# 一致；竖屏（roll≈0）保持原语义
+	# 一致；竖屏（roll≈0）保持原语义。目标 = 按下时选中的模型。
+	var stage := _drag_stage()
 	var roll: float = virtual_camera.global_transform.basis.x.y
 	if orbit_dragging:
 		if absf(roll) > 0.7:
-			model_stage.set_model_rotation(Vector3(
-				model_stage.model_rotation.x - relative.x * roll * 0.01,
-				model_stage.model_rotation.y + relative.y * roll * 0.01,
-				model_stage.model_rotation.z))
+			stage.set_model_rotation(Vector3(
+				stage.model_rotation.x - relative.x * roll * 0.01,
+				stage.model_rotation.y + relative.y * roll * 0.01,
+				stage.model_rotation.z))
 		else:
-			model_stage.set_model_rotation(Vector3(
-				model_stage.model_rotation.x + relative.y * 0.01,
-				model_stage.model_rotation.y + relative.x * 0.01,
-				model_stage.model_rotation.z))
+			stage.set_model_rotation(Vector3(
+				stage.model_rotation.x + relative.y * 0.01,
+				stage.model_rotation.y + relative.x * 0.01,
+				stage.model_rotation.z))
 	elif pan_dragging:
 		_apply_pan_motion(relative)
 
 
 func _apply_pan_motion(relative: Vector2) -> void:
+	var stage := _drag_stage()
 	var basis := virtual_camera.global_transform.basis
 	var fwd := -basis.z
 	fwd.y = 0.0
@@ -915,8 +1094,8 @@ func _apply_pan_motion(relative: Vector2) -> void:
 		right = right.normalized() if right.length() > 0.0001 else Vector3.RIGHT
 		# 垂直拖拽控制前后（主要），水平拖拽控制左右（辅助）
 		offset = fwd * (-relative.y) * DRAG_FORWARD_SPEED + right * relative.x * DRAG_LATERAL_SPEED
-	model_stage.set_model_position(model_stage.model_position + offset)
-	model_stage.mark_home()   # 用户最后手动摆的位置 = "家"（recenter_model 回这里）
+	stage.set_model_position(stage.model_position + offset)
+	stage.mark_home()   # 用户最后手动摆的位置 = "家"（recenter_model 回这里）
 
 
 # ---------- iPhone 下发串流设置：只消费 return 部分（回传流），见 frame_publisher.gd ----------
@@ -931,35 +1110,44 @@ func _on_stream_settings(message: Dictionary) -> void:
 
 ## 把模型发声点换算到 ARKit 世界坐标后低频上报；手机端用它 + ARKit 相机位姿
 ## 计算"声音相对头部"的方向。无 ARKit 位姿（编辑器模式）时跳过，手机端沿用
-## 上一次位置/默认正前方。
+## 上一次位置/默认正前方。主模型保持旧协议；其余模型带 model 字段（空间音频
+## 仍只吃主模型，Python 侧仅记录）。
 func _send_model_pos() -> void:
-	if model_stage.imported_scene == null:
-		return
-	var map: Variant = pose_tracker.godot_to_arkit_map(virtual_camera)
-	if map == null:
-		return
-	var p: Vector3 = map * _voice_origin_godot()
-	control_client.send_message({
-		"type": "model_pos",
-		"p": [p.x, p.y, p.z],
-	})
+	for id in characters:
+		var b: Dictionary = characters[id]
+		var stage = b["model_stage"]
+		if stage.imported_scene == null:
+			continue
+		var map: Variant = pose_tracker.godot_to_arkit_map(virtual_camera)
+		if map == null:
+			return
+		var p: Vector3 = map * _voice_origin_for(b)
+		var msg := {
+			"type": "model_pos",
+			"p": [p.x, p.y, p.z],
+		}
+		if id != primary_id:
+			msg["model"] = id
+		control_client.send_message(msg)
 
 
 ## 发声点世界坐标（Godot 世界）：优先头部骨骼（跟随动作/蹲起姿态），
 ## 骨骼缺失时退回模型原点（脚底）沿模型朝向上移 90% 身高。
-func _voice_origin_godot() -> Vector3:
-	if model_stage.skeleton != null:
-		if not _voice_bone_resolved:
-			_voice_bone_resolved = true
-			for bone_name in ["DEF-head", "head", "ヘッド"]:
-				_voice_bone_idx = model_stage.skeleton.find_bone(bone_name)
-				if _voice_bone_idx >= 0:
+func _voice_origin_for(b: Dictionary) -> Vector3:
+	var stage = b["model_stage"]
+	if stage.skeleton != null:
+		if not bool(b["voice_bone_resolved"]):
+			b["voice_bone_resolved"] = true
+			var head_bones: Array = b["profile"].get("dialog_head_bones", ["DEF-head", "head", "ヘッド"])
+			for bone_name in head_bones:
+				b["voice_bone_idx"] = stage.skeleton.find_bone(str(bone_name))
+				if int(b["voice_bone_idx"]) >= 0:
 					break
-		if _voice_bone_idx >= 0:
-			return model_stage.skeleton.to_global(
-				model_stage.skeleton.get_bone_global_pose(_voice_bone_idx).origin)
-	return model_stage.imported_scene.global_transform * Vector3(
-		0.0, ModelStageScript.TARGET_MODEL_HEIGHT * 0.9, 0.0)
+		if int(b["voice_bone_idx"]) >= 0:
+			return stage.skeleton.to_global(
+				stage.skeleton.get_bone_global_pose(int(b["voice_bone_idx"])).origin)
+	return stage.imported_scene.global_transform * Vector3(
+		0.0, stage.target_height * 0.9, 0.0)
 
 
 # ---------- 模型位姿上报：/control -> Python（waypoint 记录 / go_to 导航） ----------
@@ -993,30 +1181,37 @@ func _send_model_pose() -> void:
 func _on_control_command(message: Dictionary) -> void:
 	match str(message.get("type", "")):
 		"set_expression":
-			if character_controller == null:
+			var b := _resolve_bundle(message)
+			if b["character_controller"] == null:
 				return
 			var shape := str(message.get("shape", ""))
 			# duration > 0 时 Godot 端按秒数渐变；返回命中网格数供 Python 端排查键名
-			var targets: int = character_controller.set_expression(
+			var targets: int = b["character_controller"].set_expression(
 				shape, float(message.get("value", 0.0)), float(message.get("duration", 0.0)))
-			control_client.send_message({
+			var result := {
 				"type": "set_expression_result",
 				"shape": shape,
 				"targets": targets,
-			})
+			}
+			if str(b["id"]) != primary_id:
+				result["model"] = str(b["id"])
+			control_client.send_message(result)
 		"set_soma_frames":
 			# SOMA 直发帧（23 驱动骨"T-pose→当前"世界增量）：ardy_api_server.py
 			# 与 motionbrick_api_server.py 同协议，经 /control 转发
-			if motion_client != null:
-				motion_client.on_frames(message)
+			var b := _resolve_bundle(message)
+			if b["motion_client"] != null:
+				b["motion_client"].on_frames(message)
 		"motion_stop":
-			if motion_client != null:
-				motion_client.on_stop()
+			var b := _resolve_bundle(message)
+			if b["motion_client"] != null:
+				b["motion_client"].on_stop()
 		"recenter_model":
 			# 把 ARDY 累积根位移清零并回到用户最后一次摆放的位置（"走丢了回家"）。
 			# go_to 失败/走太远时的兜底；纯客户端操作，不需要重启动作会话。
-			if motion_client != null:
-				motion_client.recenter_motion()
+			var b := _resolve_bundle(message)
+			if b["motion_client"] != null:
+				b["motion_client"].recenter_motion()
 		"set_npz_look_capture":
 			# 剧情模式（story_player.py）：npz 回放期间头颈是否交给注视系统。
 			# false（默认）= 主程序语义：npz 完全接管头颈（pose_editor 回放同语义）；
@@ -1032,7 +1227,17 @@ func _on_control_command(message: Dictionary) -> void:
 			print("receiver: npz_look_capture=%s" % str(npz_look_capture))
 		"play_npz":
 			# 播放离线动作 npz（循环）；播放期间实时流被忽略（ai_main.play_motion_npz）。
-			# 回放成功后动作完全接管头颈（挂起注视，与 pose_editor 回放同语义）
+			# 回放成功后动作完全接管头颈（挂起注视，与 pose_editor 回放同语义）。
+			# 主模型带剧情/编辑器的注视挂起门控；其余模型用简化语义（动作接管头颈）。
+			var b := _resolve_bundle(message)
+			if str(b["id"]) != primary_id:
+				var mc = b["motion_client"]
+				if mc != null and mc.load_npz_loop(str(message.get("path", ""))):
+					mc.process_motion(0.0)
+					for cloth in b["cloth_simulators"]:
+						cloth.reseat_to_rest_targets()
+					mc.set_head_look(false)
+				return
 			if motion_client != null \
 					and motion_client.load_npz_loop(str(message.get("path", ""))):
 				# 先把 npz 第 0 帧落到骨架（与 story_editor 同款），再把布料按新
@@ -1044,6 +1249,15 @@ func _on_control_command(message: Dictionary) -> void:
 				_start_npz_visual_gate()
 		"stop_npz":
 			# 退出 npz 回放，恢复实时流（含回放前的注视状态）
+			var b := _resolve_bundle(message)
+			if str(b["id"]) != primary_id:
+				var mc = b["motion_client"]
+				if mc != null:
+					mc.exit_npz_loop()
+					for cloth in b["cloth_simulators"]:
+						cloth.reseat_to_rest_targets()
+					mc.set_head_look(true)
+				return
 			if motion_client != null:
 				motion_client.exit_npz_loop()
 				# 骨架已回 rest：布料同样回到站立垂形（残留坐姿垂形会被弱弹簧
@@ -1057,7 +1271,11 @@ func _on_control_command(message: Dictionary) -> void:
 			# 恢复：注视平滑重新接管（每帧覆盖动作写入）。
 			# 主程序 npz 回放期间只记录请求，退出回放后恢复（回放中动作始终接管头颈）；
 			# 剧情模式（npz_look_capture）直接生效——"npz 原始头部"就靠这个开关。
-			if motion_client != null and motion_client.npz_playing() \
+			# 非主模型无剧情门控，直接生效。
+			var b := _resolve_bundle(message)
+			if str(b["id"]) != primary_id:
+				_handle_set_head_look_for(b, bool(message.get("enabled", true)))
+			elif motion_client != null and motion_client.npz_playing() \
 					and not npz_look_capture:
 				_npz_look_saved["look"] = bool(message.get("enabled", true))
 			else:
@@ -1072,8 +1290,16 @@ func _on_control_command(message: Dictionary) -> void:
 			# idle 时头颈骨也要冻结在原地：动作同步跳过头颈写入（复用 set_head_look
 			# 的归属标志），恢复其他模式时动作恢复写头颈、注视接管。
 			# 主程序 npz 回放期间只记录请求，退出回放后恢复；剧情模式直接生效。
+			# 非主模型无剧情/npz 门控，直接落到该模型的注视系统。
 			var look_fade := float(message.get("fade", -1.0))
-			if motion_client != null and motion_client.npz_playing() \
+			var b := _resolve_bundle(message)
+			if str(b["id"]) != primary_id:
+				var cc = b["character_controller"]
+				if cc != null:
+					cc.set_eyesight(str(message.get("mode", "gaze")), look_fade)
+				if b["motion_client"] != null:
+					b["motion_client"].set_head_look(str(message.get("mode", "gaze")) != "idle")
+			elif motion_client != null and motion_client.npz_playing() \
 					and not npz_look_capture:
 				_npz_look_saved["eyesight"] = str(message.get("mode", "gaze"))
 				_npz_look_saved["eyesight_fade"] = look_fade
@@ -1092,46 +1318,63 @@ func _on_control_command(message: Dictionary) -> void:
 			# AI 表情级眨眼开关（ai_main.apply_expression，按 expression_dict 的
 			# blink 字段下发）：闭眼类表情（笑い/> <眼/墨镜等）暂停随机眨眼，
 			# default 等恢复。与摸头的眨眼屏蔽共用复位逻辑（眨到一半立即睁眼）。
-			if character_controller != null:
-				character_controller.blink_expression_enabled = bool(message.get("enabled", true))
+			var b := _resolve_bundle(message)
+			if b["character_controller"] != null:
+				b["character_controller"].blink_expression_enabled = bool(message.get("enabled", true))
 		"set_mesh_visible":
 			# Python 侧控制模型内网格显隐（control_channel.set_mesh_visible），
 			# 如雨伞 "Plana's Umbrella_mesh"。按名字精确查找 MeshInstance3D 后
 			# 设 visible；found=false 回报给 Python 排查名字写错的情况。
-			if model_stage != null and model_stage.imported_scene != null:
+			var b := _resolve_bundle(message)
+			var stage = b["model_stage"]
+			if stage != null and stage.imported_scene != null:
 				var mesh_name := str(message.get("node", ""))
-				var mesh := ModelStageScript.find_mesh_instance(model_stage.imported_scene, mesh_name)
+				var mesh := ModelStageScript.find_mesh_instance(stage.imported_scene, mesh_name)
 				if mesh != null:
 					mesh.visible = bool(message.get("visible", true))
-				control_client.send_message({
+				var result := {
 					"type": "set_mesh_visible_result",
 					"node": mesh_name,
 					"found": mesh != null,
-				})
+				}
+				if str(b["id"]) != primary_id:
+					result["model"] = str(b["id"])
+				control_client.send_message(result)
 		"set_model_position":
 			# 剧情模式（story_player.py）：把角色摆到剧情坐标。
 			# x/z 是世界坐标（AR 会话原点 = 手机开始串流时的位置），yaw 是朝向角（度），
 			# y 是相对地面的高度偏移。手机接入后 model_position.y 由深度贴地维护，
 			# 这里优先用 ground_y，保证剧情里 y=0 就是站在真实地面上。
-			# 记下偏移量：贴地（首帧锁/拖动）重写模型 y 时叠回，见 _story_y_offset。
-			if model_stage != null:
-				var px := float(message.get("x", model_stage.model_position.x))
-				var pz := float(message.get("z", model_stage.model_position.z))
-				var py: float = model_stage.model_position.y
-				if ground_y_ready:
-					py = ground_y + ModelStageScript.MODEL_GROUND_OFFSET
-				py += float(message.get("y", 0.0))
-				_story_y_offset = float(message.get("y", 0.0))
+			# 记下偏移量：贴地（首帧锁/拖动）重写模型 y 时叠回（主模型在全局
+			# _story_y_offset，其余模型在 bundle.story_y_offset）。
+			var b := _resolve_bundle(message)
+			var stage = b["model_stage"]
+			if stage != null:
+				var gs := _ground_state_for(b)
+				var px := float(message.get("x", stage.model_position.x))
+				var pz := float(message.get("z", stage.model_position.z))
+				var py: float = stage.model_position.y
+				if bool(gs[0]):
+					py = float(gs[1]) + ModelStageScript.MODEL_GROUND_OFFSET
+				var y_off := float(message.get("y", 0.0))
+				py += y_off
+				if str(b["id"]) == primary_id:
+					_story_y_offset = y_off
+				else:
+					b["story_y_offset"] = y_off
 				var yaw := float(message.get("yaw", 0.0))
-				model_stage.set_model_position(Vector3(px, py, pz))
-				model_stage.set_model_rotation(Vector3(0.0, deg_to_rad(yaw), 0.0))
-				model_stage.mark_home()
-				print("receiver: set_model_position (%.2f, %.2f, %.2f) yaw=%.1f"
-					% [px, py, pz, yaw])
-			control_client.send_message({
+				stage.set_model_position(Vector3(px, py, pz))
+				stage.set_model_rotation(Vector3(0.0, deg_to_rad(yaw), 0.0))
+				stage.mark_home()
+				print("receiver: set_model_position (%s) (%.2f, %.2f, %.2f) yaw=%.1f"
+					% [str(b["id"]), px, py, pz, yaw])
+			var result := {
 				"type": "set_model_position_result",
-				"ok": model_stage != null,
-			})
+				"ok": stage != null,
+			}
+			if str(b["id"]) != primary_id:
+				result["model"] = str(b["id"])
+			control_client.send_message(result)
 		"set_replay_horizon":
 			# 剧情回放：录制里哪根世界轴朝上（+x/-x/+y/-y/+z/-z），见 set_replay_horizon
 			set_replay_horizon(str(message.get("up", StoryDataScript.HORIZON_DEFAULT)))
@@ -1152,15 +1395,21 @@ func _on_control_command(message: Dictionary) -> void:
 			if dialog_bubble != null:
 				dialog_bubble.hide_dialog()
 			if character_controller != null:
-				for entry in ExpressionCatalog.KEYS:
+				for entry in ExpressionCatalog.keys_for(ModelProfilesLib.PLANAR_ID):
 					character_controller.set_expression(str(entry.get("name", "")), 0.0, 0.0)
 				character_controller.blink_expression_enabled = true
 				_handle_set_eyesight("gaze")
-			print("receiver: story_reset")
+				print("receiver: story_reset")
 		"show_dialog":
 			# AI 说话冒泡（ai_main._speak_text）：模型头顶显示台词气泡。
-			# duration<=0 常驻；>0 显示指定秒数后自动淡出（协议见 dialog_bubble.gd 头）
+			# duration<=0 常驻；>0 显示指定秒数后自动淡出（协议见 dialog_bubble.gd 头）。
+			# model 字段切换锚定骨架（气泡只有一个，谁说话锚谁）。
 			if dialog_bubble != null:
+				var b := _resolve_bundle(message)
+				var stage = b["model_stage"]
+				if stage != null and stage.skeleton != null:
+					var head_bones: Array = b["profile"].get("dialog_head_bones", ["DEF-head", "head", "ヘッド"])
+					dialog_bubble.setup(stage.skeleton, virtual_camera, head_bones)
 				dialog_bubble.show_dialog(
 					str(message.get("text", "")), float(message.get("duration", 0.0)))
 		"hide_dialog":
@@ -1168,17 +1417,21 @@ func _on_control_command(message: Dictionary) -> void:
 				dialog_bubble.hide_dialog()
 		"list_shapes":
 			# 调试（send_expression.py --list）：收集模型实际加载的形态键
-			#（跨网格去重 + 命中网格数），附 expression_catalog.gd 的目录信息
-			#（max_delta/note，目录没有的键标记 -1），经 /control 回给请求方打印。
-			# 用于核对哪些表情键是空壳（原材质系表情，glb 里无效果）。
-			if model_stage != null and model_stage.skeleton != null:
-				var shape_root: Node = model_stage.skeleton.owner
+			#（跨网格去重 + 命中网格数），附表情目录的键信息（max_delta/note，
+			# 目录没有的键标记 -1），经 /control 回给请求方打印。
+			var b := _resolve_bundle(message)
+			var stage = b["model_stage"]
+			if stage != null and stage.skeleton != null:
+				var shape_root: Node = stage.skeleton.owner
 				if shape_root == null:
-					shape_root = model_stage.skeleton
-				control_client.send_message({
+					shape_root = stage.skeleton
+				var result := {
 					"type": "shapes_list",
 					"shapes": _collect_shape_info(shape_root),
-				})
+				}
+				if str(b["id"]) != primary_id:
+					result["model"] = str(b["id"])
+				control_client.send_message(result)
 		"screenshot":
 			# 调试（send_expression.py --snap 路径）：当前串流合成画面存 PNG（存 Godot 本机）。
 			# 与手机端看到的 AR 合成画面同源（同一串流合成视口）。
@@ -1200,6 +1453,17 @@ func _on_control_command(message: Dictionary) -> void:
 			pass   # 中继广播的 /control 在线数量（ardy 动作服务用来判断 Godot 是否在线），无需处理
 		_:
 			print("receiver: 未知控制命令 type=%s" % str(message.get("type", "")))
+
+
+## 控制命令的目标实例束：message 可带 "model" 字段；缺省/未知 = 主模型
+## （旧协议完全兼容——不带 model 的命令一律打主模型）。
+func _resolve_bundle(message: Dictionary) -> Dictionary:
+	var id := str(message.get("model", ""))
+	if id != "" and characters.has(id):
+		return characters[id]
+	if id != "" and not characters.has(id):
+		push_warning("receiver: 命令 model='%s' 不在激活列表，回落主模型" % id)
+	return characters[primary_id]
 
 
 ## 收集 root 树内全部形态键（跨网格去重）：[{name, hits, max_delta, note}]。
@@ -1291,20 +1555,30 @@ func _end_npz_visual_gate() -> void:
 		_handle_set_eyesight(eyesight, look_fade)
 
 
-## set_head_look 命令的处理体（npz 回放挂起时由 _end_npz_visual_gate 复用）
+## set_head_look 命令的处理体（npz 回放挂起时由 _end_npz_visual_gate 复用）。
+## 头颈复位链取自主模型 profile（head_bone + head_sync_bones，普拉娜 =
+## MCH-ROT-neck + ORG/DEF-spine.004/.005 + MCH-ROT-head，与旧硬编码一致）。
 func _handle_set_head_look(enabled: bool) -> void:
-	if character_controller == null:
+	_handle_set_head_look_for(characters[primary_id], enabled)
+
+
+## set_head_look 的按实例处理体（主/非主模型共用）。
+func _handle_set_head_look_for(b: Dictionary, enabled: bool) -> void:
+	var cc = b["character_controller"]
+	if cc == null:
 		return
-	character_controller.look_enabled = enabled
-	if character_controller.look_enabled and character_controller.eyesight_mode == "idle":
-		character_controller.set_eyesight("gaze")   # 恢复注视时退出视线冻结
-	if not character_controller.look_enabled and character_controller.api != null:
-		# 复位整条头颈链（含 MCH-ROT-head：脸跟它，见 mmd_bone_api.HEAD_SYNC_BONES）
-		for bn in ["MCH-ROT-neck", "ORG-spine.004", "DEF-spine.004",
-				"ORG-spine.005", "DEF-spine.005", "MCH-ROT-head"]:
-			character_controller.api.reset_bone(bn)
-	if motion_client != null:
-		motion_client.set_head_look(enabled)
+	cc.look_enabled = enabled
+	if cc.look_enabled and cc.eyesight_mode == "idle":
+		cc.set_eyesight("gaze")   # 恢复注视时退出视线冻结
+	if not cc.look_enabled and cc.api != null:
+		# 复位整条头颈链（主骨 + 同步骨；普拉娜含 MCH-ROT-head：脸跟它）
+		var reset_chain: Array = [str(b["profile"].get("head_bone", ""))]
+		reset_chain.append_array(b["profile"].get("head_sync_bones", []))
+		for bn in reset_chain:
+			if bn != "":
+				cc.api.reset_bone(bn)
+	if b["motion_client"] != null:
+		b["motion_client"].set_head_look(enabled)
 
 
 ## set_eyesight 命令的处理体（npz 回放挂起时由 _end_npz_visual_gate 复用）。
@@ -1388,24 +1662,35 @@ func _input(event: InputEvent) -> void:
 		view_initialized = false
 		ground_y = 0.0
 		ground_y_ready = false
-		model_stage.reset_transform()
+		for id in characters:
+			var b: Dictionary = characters[id]
+			b["ground_y"] = 0.0
+			b["ground_y_ready"] = false
+			b["model_stage"].reset_transform()
 		_update_editor_camera()
 	elif event is InputEventKey and event.pressed and event.keycode == KEY_ESCAPE:
 		get_tree().quit()
 	elif event is InputEventMouseButton:
 		if event.button_index == MOUSE_BUTTON_LEFT:
+			if event.pressed:
+				_drag_id = _pick_model_id(event.position)
 			pan_dragging = event.pressed
 		elif event.button_index == MOUSE_BUTTON_RIGHT:
+			if event.pressed:
+				_drag_id = _pick_model_id(event.position)
 			orbit_dragging = event.pressed
 		elif event.pressed and event.button_index == MOUSE_BUTTON_WHEEL_UP:
-			model_stage.set_model_scale(minf(model_stage.model_scale * 1.1, 100.0))
+			var stage := _drag_stage()
+			stage.set_model_scale(minf(stage.model_scale * 1.1, 100.0))
 		elif event.pressed and event.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			model_stage.set_model_scale(maxf(model_stage.model_scale / 1.1, 0.01))
+			var stage := _drag_stage()
+			stage.set_model_scale(maxf(stage.model_scale / 1.1, 0.01))
 	elif event is InputEventMouseMotion:
 		if orbit_dragging:
-			model_stage.set_model_rotation(Vector3(
-				model_stage.model_rotation.x + event.relative.y * 0.01,
-				model_stage.model_rotation.y + event.relative.x * 0.01,
-				model_stage.model_rotation.z))
+			var stage := _drag_stage()
+			stage.set_model_rotation(Vector3(
+				stage.model_rotation.x + event.relative.y * 0.01,
+				stage.model_rotation.y + event.relative.x * 0.01,
+				stage.model_rotation.z))
 		elif pan_dragging:
 			_apply_pan_motion(event.relative)

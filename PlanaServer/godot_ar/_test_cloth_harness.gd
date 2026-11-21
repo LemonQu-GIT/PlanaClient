@@ -46,8 +46,9 @@ func _run() -> void:
 	_check(recv != null, "receiver.gd 解析")
 	var spring := load("res://spring_bones.gd")
 	_check(spring != null, "spring_bones.gd 解析")
-	var tasks: Array = recv.CLOTH_TASKS
-	_check(tasks.size() >= 1, "CLOTH_TASKS 数量 %d >= 1（当前激活 %d 个）" % [tasks.size(), tasks.size()])
+	# 布料任务已迁入 model_profiles.gd（2026-11-21 多模型），此处读普拉娜 profile
+	var tasks: Array = load("res://model_profiles.gd").get_profile("plana")["cloth_tasks"]
+	_check(tasks.size() >= 1, "布料任务数量 %d >= 1（当前激活 %d 个）" % [tasks.size(), tasks.size()])
 
 	# 2) 建布料（同 receiver._setup_cloth 路径）
 	var cloths := []

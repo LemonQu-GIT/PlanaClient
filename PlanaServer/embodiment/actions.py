@@ -242,22 +242,30 @@ async def speak(text: str, character=None) -> bool:
         return True
 
 
-async def play_motion_npz(path: str) -> None:
-    """让 Godot 循环播放离线动作 npz（如跳舞），并暂停 ardy 实时生成。"""
+async def play_motion_npz(path: str, model: str | None = None) -> None:
+    """让 Godot 循环播放离线动作 npz（如跳舞），并暂停 ardy 实时生成。
+    model = 目标模型 id（None = 主模型普拉娜，旧协议）。"""
     global _npz_playing
     _npz_playing = True
     await ardy_motion.stop()   # 暂停实时生成（服务没开也不影响 Godot 播 npz）
-    await pause_head_look()
-    sent = await control_channel.send_command({"type": "play_npz", "path": path})
-    ai_utils.log(f"embodiment: play npz {path} (delivered={sent})", "INFO")
+    command = {"type": "play_npz", "path": path}
+    if model:
+        command["model"] = str(model)
+    await pause_head_look(model)
+    sent = await control_channel.send_command(command)
+    ai_utils.log(f"embodiment: play npz {path} model={model or 'primary'} (delivered={sent})", "INFO")
 
 
-async def resume_live_motion() -> None:
-    """退出 npz 回放，恢复 ardy 实时动作流、动作编排与头部注视。"""
+async def resume_live_motion(model: str | None = None) -> None:
+    """退出 npz 回放，恢复 ardy 实时动作流、动作编排与头部注视。
+    model = 目标模型 id（None = 主模型普拉娜，旧协议）。"""
     global _npz_playing
     _npz_playing = False
-    await control_channel.send_command({"type": "stop_npz"})
-    await resume_head_look()
+    command = {"type": "stop_npz"}
+    if model:
+        command["model"] = str(model)
+    await control_channel.send_command(command)
+    await resume_head_look(model)
     ardy_motion.start()
     ai_utils.log("embodiment: resumed live motion", "INFO")
 
@@ -284,17 +292,21 @@ async def _play_npz_on_godot_connect() -> None:
         await asyncio.sleep(0.5)
 
 
-async def set_head_look(enabled: bool) -> None:
-    """暂停/恢复头部实时看向相机（眼睛/眨眼/表情不受影响）。"""
-    await control_channel.send_command({"type": "set_head_look", "enabled": enabled})
+async def set_head_look(enabled: bool, model: str | None = None) -> None:
+    """暂停/恢复头部实时看向相机（眼睛/眨眼/表情不受影响）。
+    model = 目标模型 id（None = Godot 主模型）。"""
+    command = {"type": "set_head_look", "enabled": enabled}
+    if model:
+        command["model"] = str(model)
+    await control_channel.send_command(command)
 
 
-async def pause_head_look() -> None:
-    await set_head_look(False)
+async def pause_head_look(model: str | None = None) -> None:
+    await set_head_look(False, model)
 
 
-async def resume_head_look() -> None:
-    await set_head_look(True)
+async def resume_head_look(model: str | None = None) -> None:
+    await set_head_look(True, model)
 
 
 async def apply_expression(name: str, value: float = 1.0,
@@ -323,17 +335,21 @@ async def apply_expression(name: str, value: float = 1.0,
     if name == "default":
         for item in catalog.values():
             if "shape" in item:
-                await control_channel.set_expression(item["shape"], 0.0, EXPR_FADE_SEC)
+                await control_channel.set_expression(item["shape"], 0.0, EXPR_FADE_SEC,
+                                                     model=char.id)
     else:
         shape = entry["shape"]
         for item in catalog.values():   # 旧表情先归零，避免多键残留叠加
             other = item.get("shape")
             if other and other != shape:
-                await control_channel.set_expression(other, 0.0, EXPR_FADE_SEC)
-        await control_channel.set_expression(shape, value, EXPR_FADE_SEC)
+                await control_channel.set_expression(other, 0.0, EXPR_FADE_SEC,
+                                                     model=char.id)
+        await control_channel.set_expression(shape, value, EXPR_FADE_SEC,
+                                             model=char.id)
     # 眨眼策略跟表情走（default 恢复眨眼），独立命令、不参与渐变
-    await control_channel.send_command(
-        {"type": "set_blink", "enabled": bool(entry.get("blink", True))})
+    blink_command = {"type": "set_blink", "enabled": bool(entry.get("blink", True)),
+                     "model": char.id}
+    await control_channel.send_command(blink_command)
     return True
 
 

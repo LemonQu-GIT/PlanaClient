@@ -20,20 +20,40 @@ uniform bool use_emission = false;
 uniform float brightness = 1.0;
 uniform float albedo_boost = 1.0; // 自发光增益：>1 等比提亮该材质（Halo 辉光的真身提亮），色相不变
 
-// 手工三渲二：不使用 Godot/PBR 光照模型，而是以宽范围包裹漫反射做连续柔和过渡，
-// 再采样角色原有的 MMD toon ramp 给阴影染色。NORMAL 与 VIEW 在片元阶段均为视空间。
+// 手工三渲二（MMD 风格）：不使用 Godot/PBR 光照模型，明暗 = 围绕 toon_terminator
+// 的窄过渡带（MMD 是 N·L 直接采样 ramp，交界基本是硬的），阴影色相完全来自角色
+// 原有的 MMD toon ramp（不再叠加亮度乘暗）。NORMAL 与 VIEW 在片元阶段均为视空间。
 uniform vec3 toon_light_direction = vec3(-0.45, 0.72, 0.52); // 世界空间：朝向光源
-uniform float toon_shadow_level = 0.72;
-uniform float toon_wrap = 0.40;
+uniform float toon_shadow_level = 0.72;   // 无 ramp 材质（金属等）的阴影亮度
+uniform float toon_terminator = 0.05;     // 明暗分界位置（N·L）：0 = MMD 默认的球面正切线
+uniform float toon_band_softness = 0.10;  // 明暗过渡半宽；0.5 接近旧版全程软渐变
 uniform sampler2D toon_ramp : source_color, filter_linear, repeat_disable;
 uniform bool has_toon_ramp = false;
-uniform float toon_ramp_strength = 0.70;
+uniform float toon_ramp_strength = 1.0;
 uniform float toon_rim_strength = 0.10;
 uniform float toon_rim_power = 3.0;
 uniform vec3 toon_rim_color : source_color = vec3(0.72, 0.80, 1.0);
 // 三渲二总开关：false = 回到纯 unshaded 平光（明暗只由 ambient_tint / env_light
-// 染色，无包裹漫反射 / toon ramp / 轮廓光），与 2026-09-26 定档的旧观感一致。
+// 染色，无 toon ramp / 轮廓光 / 自阴影），与 2026-09-26 定档的旧观感一致。
 uniform bool toon_enabled = true;
+
+// —— MMD 自己影：light-view 深度图 ——
+// self_shadow_controller.gd 用正交相机从主光方向渲一张 RG 16bit 线性深度图
+// （白背景 = 解码深度 1.0 = 无遮挡），每帧把纹理与光相机基广播进来。片元用
+// 世界坐标反投影采样，被挡片段把明暗带压进阴影侧 = 直接落进 ramp 的阴影色
+// （发丝投影上脸、躯干投影裙子的 MMD 自己影）。
+uniform bool self_shadow_enabled = false;
+uniform sampler2D self_shadow_tex : filter_nearest, repeat_disable;
+uniform vec3 self_shadow_cam_pos = vec3(0.0);                 // 光相机世界坐标与基
+uniform vec3 self_shadow_cam_right = vec3(1.0, 0.0, 0.0);
+uniform vec3 self_shadow_cam_up = vec3(0.0, 1.0, 0.0);
+uniform vec3 self_shadow_cam_forward = vec3(0.0, 0.0, -1.0);  // 朝向模型（-basis.z）
+uniform float self_shadow_ortho = 1.7;                        // 正交视口竖向全高（米）
+uniform float self_shadow_near = 1.0;
+uniform float self_shadow_far = 6.0;
+uniform float self_shadow_bias = 0.0015;                      // 归一化深度偏移，防自遮蔽误判
+uniform float self_shadow_softness = 0.003;                   // 半影半宽（归一化深度）
+uniform float self_shadow_strength = 1.0;                     // 0 关闭 → 1 全量压进阴影带
 
 // 无实时投影的环境影响：环境色温和局部溢色继续作为柔和补光，
 // 关键光源仍由 cast_shadow_controller 投到摄像头背景上。
@@ -137,14 +157,38 @@ void fragment() {
 		vec3 view_normal = normalize(NORMAL);
 		vec3 view_light = normalize((VIEW_MATRIX * vec4(normalize(toon_light_direction), 0.0)).xyz);
 		float ndl = dot(view_normal, view_light);
-		float wrapped_diffuse = clamp((ndl + toon_wrap) / (1.0 + toon_wrap), 0.0, 1.0);
-		float soft_diffuse = smoothstep(0.0, 1.0, wrapped_diffuse);
-		float toon_level = mix(toon_shadow_level, 1.0, soft_diffuse);
-		lit *= toon_level;
+		// MMD 自己影：世界坐标 → 光相机局部系。right/up 点积除以正交视口全高
+		// （camera.size；half = size/2 → uv = 分量/size + 0.5），纹理 v=0 是视口
+		// 顶部 → up 分量取负；深度沿 forward 线性归一化，与深度着色器的编码口径
+		// 一致。视口外/深度越界视为受光。
+		float self_occ = 0.0;
+		if (self_shadow_enabled) {
+			vec3 rel = v_world_pos - self_shadow_cam_pos;
+			vec2 suv = vec2(dot(rel, self_shadow_cam_right), -dot(rel, self_shadow_cam_up))
+					/ self_shadow_ortho + vec2(0.5);
+			float frag_n = (dot(rel, self_shadow_cam_forward) - self_shadow_near)
+					/ (self_shadow_far - self_shadow_near);
+			if (suv.x > 0.0 && suv.x < 1.0 && suv.y > 0.0 && suv.y < 1.0 && frag_n > 0.0 && frag_n < 1.0) {
+				// RG 双通道 16bit 解码（背景白 = (65280+255)/65535 = 1.0 受光）
+				vec2 enc = texture(self_shadow_tex, suv).rg;
+				float sh_n = (enc.r * 65280.0 + enc.g * 255.0) / 65535.0;
+				self_occ = smoothstep(self_shadow_bias, self_shadow_bias + self_shadow_softness,
+						frag_n - sh_n);
+			}
+		}
+		// MMD 式窄明暗带：分界位置 toon_terminator（≈0 即球面正切线），过渡宽度
+		// toon_band_softness；自阴影命中的片段把带压向阴影侧（strength=0 完全关掉）。
+		float band = smoothstep(toon_terminator - toon_band_softness,
+				toon_terminator + toon_band_softness, ndl);
+		band = mix(band, min(band, 1.0 - self_occ), self_shadow_strength);
 		if (has_toon_ramp) {
 			// 项目里的 MMD Toon_* 贴图在下方保存了各材质的柔和阴影色，上方为受光色。
-			vec3 ramp_color = texture(toon_ramp, vec2(0.5, 1.0 - soft_diffuse)).rgb;
+			// ramp 全量染色（MMD 语义）：阴影色相完全来自贴图，不再叠加亮度乘暗。
+			vec3 ramp_color = texture(toon_ramp, vec2(0.5, 1.0 - band)).rgb;
 			lit *= mix(vec3(1.0), ramp_color, toon_ramp_strength);
+		} else {
+			// 无 ramp 的材质（金属等）回退亮度混合
+			lit *= mix(toon_shadow_level, 1.0, band);
 		}
 		vec3 view_dir = normalize(VIEW);
 		float rim = pow(clamp(1.0 - dot(view_normal, view_dir), 0.0, 1.0), toon_rim_power);
@@ -159,6 +203,120 @@ void fragment() {
 	// 边缘线性滤波采到透明 padding 出现细缝。albedo_color.a 保留源材质透明度语义。
 	float tex_alpha = use_texture_alpha ? tex_color.a : 1.0;
 	ALPHA = (1.0 - occ) * tex_alpha * albedo_color.a; // occ=0 且不透明材质时恒为 1
+}
+"""
+
+# 背面扩张轮廓线（MMD 边线）：作为遮挡材质的 next_pass，cull_front 只画沿法线
+# 膨胀壳的背面，壳体被身体深度挡住、只露出轮廓外缘一圈。宽度乘视距抵消透视
+# 缩小 → 屏幕上近似恒定粗细（GGX/MMD 通行的做法）。颜色 = 该材质 albedo 压暗
+#（MMD 边线取材质深色版的等效物：白发自带灰线、藏青大衣自带近黑线），含与主
+# 材质一致的 AR 遮挡块：真实物体挡住模型时轮廓线一并消隐/羽化，outline_enabled
+# 关闭时整片 discard（跟随 toon 总开关）。
+const OUTLINE_SHADER_SRC := """
+shader_type spatial;
+render_mode unshaded, blend_mix, depth_draw_always, cull_front;
+
+uniform float outline_width = 0.0022;  // 世界宽度基准（米）
+uniform float outline_ref_dist = 2.0;  // ≤该视距屏幕恒宽；超出后世界宽度固定 → 屏幕上随距离变细
+// 轮廓色 = 该材质 albedo（贴图×色）× outline_darkening
+uniform sampler2D albedo_tex : source_color, filter_linear, repeat_disable;
+uniform vec4 albedo_color : source_color = vec4(1.0);
+uniform float outline_darkening = 0.30;
+uniform bool outline_enabled = true;
+
+uniform sampler2D depth_tex : filter_linear, repeat_disable;
+uniform int depth_uv_rotation = 0;
+uniform vec2 depth_uv_scale = vec2(1.0, 1.0);
+uniform bool occlusion_enabled = true;
+uniform float occlusion_bias = 0.05;
+uniform float occlusion_feather = 0.0;
+uniform int depth_smooth_radius = 0;
+uniform vec2 depth_texel = vec2(0.0);
+
+varying float v_view_depth;
+
+void vertex() {
+	v_view_depth = -(MODELVIEW_MATRIX * vec4(VERTEX, 1.0)).z;
+	// 沿（蒙皮后）法线向外膨胀：≤ ref 视距时偏移随视距同比增长（屏幕恒宽，近景
+	// 观感不变）；超过 ref 后偏移固定为世界宽度——屏幕上随距离自然变细（MMD 原生
+	// 边线即世界宽度）。恒宽壳在嘴缝/眼窝等凹处会穿出体表形成暗斑，远距离相对
+	// 五官越占越大糊成一团；随距离变细后穿出量同步缩小，小特征不再被盖住。
+	float dist_scale = min(max(v_view_depth, 0.0), outline_ref_dist) / outline_ref_dist;
+	VERTEX += NORMAL * outline_width * dist_scale;
+}
+
+vec2 rotate_depth_uv(vec2 uv, int rot) {
+	if (rot == 1) { return vec2(uv.y, 1.0 - uv.x); }
+	if (rot == 2) { return vec2(1.0 - uv.x, 1.0 - uv.y); }
+	if (rot == 3) { return vec2(1.0 - uv.y, uv.x); }
+	return uv;
+}
+
+// 与主遮挡材质同款：GPU 内邻域均值，平滑低分辨率深度带来的块状边界
+float sample_scene_depth(vec2 duv) {
+	if (depth_smooth_radius <= 0) {
+		return texture(depth_tex, duv).r;
+	}
+	int r = depth_smooth_radius;
+	float acc = 0.0;
+	float n = 0.0;
+	for (int dy = -2; dy <= 2; dy++) {
+		for (int dx = -2; dx <= 2; dx++) {
+			if (abs(dx) <= r && abs(dy) <= r) {
+				float d = texture(depth_tex, duv + vec2(float(dx), float(dy)) * depth_texel).r;
+				if (d > 0.01) {
+					acc += d;
+					n += 1.0;
+				}
+			}
+		}
+	}
+	if (n > 0.5) {
+		return acc / n;
+	}
+	return texture(depth_tex, duv).r;
+}
+
+void fragment() {
+	float occ = 0.0; // 遮挡系数：0 完全可见 → 1 完全被场景挡住（与主材质同口径）
+	if (occlusion_enabled) {
+		vec2 duv = rotate_depth_uv(SCREEN_UV, depth_uv_rotation);
+		duv = (duv - vec2(0.5)) * depth_uv_scale + vec2(0.5);
+		float scene_depth = sample_scene_depth(duv);
+		float diff = v_view_depth - scene_depth - occlusion_bias;
+		if (scene_depth > 0.01 && diff > 0.0) {
+			occ = (occlusion_feather > 0.0) ? smoothstep(0.0, occlusion_feather, diff) : 1.0;
+		}
+	}
+	if (!outline_enabled || occ >= 1.0) {
+		discard;
+	}
+	ALBEDO = albedo_color.rgb * texture(albedo_tex, UV).rgb * outline_darkening;
+	ALPHA = 1.0 - occ; // 羽化带内轮廓线随主材质一起淡出
+}
+"""
+
+# 自阴影深度通道：self_shadow_controller.gd 的正交相机渲染模型孪生体（layers=4），
+# 把 RG 双通道拼的 16bit 线性深度写进颜色——单通道 8bit 在 5m 跨度上台阶 ~2cm，
+# 自阴影会断层。视口背景由相机 Environment 拉成白色 = 解码深度 1.0 = 无遮挡。
+# cull_disabled：布料/蒙皮的绕向不一致也不影响深度剪影（深度测试保留最近面）。
+const SELF_SHADOW_DEPTH_SHADER_SRC := """
+shader_type spatial;
+render_mode unshaded, cull_disabled;
+
+uniform float cam_near = 1.0;
+uniform float cam_far = 6.0;
+
+varying float v_depth_n;
+
+void vertex() {
+	float vd = -(MODELVIEW_MATRIX * vec4(VERTEX, 1.0)).z;
+	v_depth_n = clamp((vd - cam_near) / (cam_far - cam_near), 0.0, 1.0);
+}
+
+void fragment() {
+	float enc = v_depth_n * 65535.0;
+	ALBEDO = vec3(floor(enc / 256.0) / 255.0, mod(enc, 256.0) / 255.0, 0.0);
 }
 """
 

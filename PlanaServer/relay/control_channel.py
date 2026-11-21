@@ -50,16 +50,20 @@ async def send_command(command: dict, exclude=None) -> int:
     return sent
 
 
-async def set_expression(shape_name: str, value: float, duration: float = 0.0) -> int:
+async def set_expression(shape_name: str, value: float, duration: float = 0.0,
+                         model: str | None = None) -> int:
     """控制角色表情：把形态键 shape_name 设到 value（值域 [0,1]，>1 会失真）。
     duration > 0 时 Godot 端在该秒数内平滑渐变（character_controller.set_expression）；
-    duration = 0 时立即生效。返回送达数量，0 表示 Godot 未接入。"""
+    duration = 0 时立即生效。model = 目标模型 id（None = Godot 主模型，旧协议）。
+    返回送达数量，0 表示 Godot 未接入。"""
     command = {
         "type": "set_expression",
         "shape": str(shape_name),
         "value": max(0.0, min(float(value), 1.0)),
         "duration": max(0.0, float(duration)),
     }
+    if model:
+        command["model"] = str(model)
     return await send_command(command)
 
 
@@ -72,17 +76,21 @@ def set_expression_threadsafe(shape_name: str, value: float, duration: float = 0
         set_expression(shape_name, value, duration), _MAIN_LOOP)
 
 
-async def set_mesh_visible(node_name: str, visible: bool) -> int:
+async def set_mesh_visible(node_name: str, visible: bool,
+                           model: str | None = None) -> int:
     """控制模型内某个网格节点的显示/隐藏，如雨伞：
     ``await set_mesh_visible("Plana's Umbrella_mesh", False)``。
     Godot 端在导入的模型场景里按名字精确查找 MeshInstance3D 后设 visible，
     并回报 set_mesh_visible_result（found=false = 没有这个名字的网格）。
+    model = 目标模型 id（None = Godot 主模型，旧协议）。
     返回送达数量，0 表示 Godot 未接入。"""
     command = {
         "type": "set_mesh_visible",
         "node": str(node_name),
         "visible": bool(visible),
     }
+    if model:
+        command["model"] = str(model)
     return await send_command(command)
 
 

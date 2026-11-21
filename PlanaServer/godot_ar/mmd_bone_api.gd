@@ -62,10 +62,22 @@ const FINGERS := ["f_index", "f_middle", "f_ring", "f_pinky", "thumb"]
 # 的固定标定残差。
 # 动作流接管头颈时这些骨归 ardy_motion_client 写（HEAD_BONES 互斥），
 # 两侧集合覆盖同一条链。
+#
+# 多模型（2026-11-21）：以下 Per-model 配置改为**实例变量**（缺省值=普拉娜），
+# 由 profile 注入（见 setup / apply_profile）。const 保留为缺省来源与旧引用。
+# 阿罗娜：head_bone="Head"（无 MCH 链）、sync=["Neck"]、forward=(0,0,1)。
 const HEAD_BONE := "MCH-ROT-neck"
 const HEAD_SYNC_BONES := ["ORG-spine.004", "DEF-spine.004",
 		"ORG-spine.005", "DEF-spine.005", "MCH-ROT-head"]
 const HEAD_FORWARD_AXIS := Vector3(0, -1, 0)  # MCH-ROT-neck 局部“脸朝向”轴
+const BODY_REF_BONE := "spine.002"
+const BODY_REF_FALLBACK := ["spine.003", "spine"]
+const EYE_BONES := {"L": "MCH-eye.L", "R": "MCH-eye.R"}
+const EYE_REST_FORWARD := Vector3(0, 0, 1)
+
+var head_bone := HEAD_BONE
+var head_sync_bones: Array = HEAD_SYNC_BONES
+var head_forward_axis := HEAD_FORWARD_AXIS
 
 # ---- 转头限位的基准：身体（肩/胸）而不是 rest 的绝对朝向 ----
 # 转头角（yaw）限位必须是"头相对肩膀的最大偏角"。用 rest 绝对朝向当基准时，
@@ -75,8 +87,8 @@ const HEAD_FORWARD_AXIS := Vector3(0, -1, 0)  # MCH-ROT-neck 局部“脸朝向�
 # 参考骨取**胸段** DEF-spine.002：look 接管头颈时动作层会把 .003（Neck1）复位到
 # rest，头颈链继承下来的正好是胸骨的旋转 ⇒ "头随身体"的中性朝向 = 胸骨 delta ×
 # rest 头姿，在有动作/无动作两种情况下都一致（不把颈部的额外前倾算进基准）。
-const BODY_REF_BONE := "spine.002"
-const BODY_REF_FALLBACK := ["spine.003", "spine"]
+var body_ref_bone := BODY_REF_BONE
+var body_ref_fallback: Array = BODY_REF_FALLBACK
 # |相对身体 yaw| 接近正后方（>160°）时限位方向本身没有意义：atan2 在 ±180° 处
 # 会变号，身体正好背对时动画噪声会让头在左右极限之间来回跳。这个带内沿用
 # "已经转过去的那一侧"（没转过就保持正前方）；带外一律按正常限幅——目标从一侧
@@ -84,18 +96,24 @@ const BODY_REF_FALLBACK := ["spine.003", "spine"]
 const BEHIND_YAW_RAD := PI * 160.0 / 180.0
 const KEEP_SIDE_MIN_RAD := PI * 5.0 / 180.0  # 已经转过去 5° 以上才沿用该侧
 
-# 眼球驱动骨（注意不是 eye.L/R：眼球网格节点刚性挂在 MCH-eye.* 之下，
-# eye.L/R 只是 Blender 里的控制骨，在 Godot 里转动不会带动任何网格）
-const EYE_BONES := {"L": "MCH-eye.L", "R": "MCH-eye.R"}
-# rest 姿势下瞳孔的朝向（模型面朝 +Z，MCH-eye.* 的 rest 全局朝向≈恒等）
-const EYE_REST_FORWARD := Vector3(0, 0, 1)
+# 眼球驱动骨（普拉娜注意不是 eye.L/R：眼球网格节点刚性挂在 MCH-eye.* 之下，
+# eye.L/R 只是 Blender 里的控制骨，在 Godot 里转动不会带动任何网格；
+# 阿罗娜眼球网格蒙皮在 Eye_L/Eye_R 上，直接转骨即可）
+var eye_bones := EYE_BONES
+# rest 姿势下瞳孔的朝向（两模型都面朝 +Z；阿罗娜 Eye_L/R 骨 local +Z→世界 +Z 实测）
+var eye_rest_forward := EYE_REST_FORWARD
 
-# 眼睑基骨（眨眼的骨骼摆动 fallback。旧 scene.glb 形态键全空时曾走这条路，
-# 刚体摆动会让眼睑外凸；新 scene.glb 已带 まばたき 真形态键，
-# character_controller 优先用 blend shape 眨眼，仅无键模型才调用 set_blink）。
-# 注意：绕骨骼自身原点（眼角）转会以眼角为铰链甩，盖不住眼球，必须绕眼心摆。
-const LID_UPPER_BONES := {"L": "DEF-lid.T.L", "R": "DEF-lid.T.R"}
-const LID_LOWER_BONES := {"L": "DEF-lid.B.L", "R": "DEF-lid.B.R"}
+# 眼睑骨（眨眼的骨骼摆动 fallback；形态键缺失的模型走这条路）。
+# 格式 {"L": [段骨名...], "R": [...]}：显式段表（绕骨骼自身原点（眼角）转会以
+# 眼角为铰链甩，盖不住眼球，必须逐段绕眼心摆）。普拉娜 DEF-lid 链被 Rigify
+# 导出拍平成兄弟骨；阿罗娜 EyeLU/LD/RU/RD 是层级链，段名逐个列出。
+var lid_upper_bones := {"L": ["DEF-lid.T.L", "DEF-lid.T.L.001", "DEF-lid.T.L.002", "DEF-lid.T.L.003"],
+		"R": ["DEF-lid.T.R", "DEF-lid.T.R.001", "DEF-lid.T.R.002", "DEF-lid.T.R.003"]}
+var lid_lower_bones := {"L": ["DEF-lid.B.L", "DEF-lid.B.L.001", "DEF-lid.B.L.002", "DEF-lid.B.L.003"],
+		"R": ["DEF-lid.B.R", "DEF-lid.B.R.001", "DEF-lid.B.R.002", "DEF-lid.B.R.003"]}
+
+# 语义名 → 蒙皮骨骼名 映射的实例版（缺省 = BONE_ALIASES 普拉娜表；阿罗娜为空）
+var bone_aliases := BONE_ALIASES
 
 var skeleton: Skeleton3D
 
@@ -147,7 +165,8 @@ var _release_from_head := {}     # bone idx -> 注视写下的**局部**四元�
 var _release_from_eye := {}      # 眼球骨 idx -> 注视写下的局部四元数
 
 
-func setup(sk: Skeleton3D) -> void:
+func setup(sk: Skeleton3D, profile: Dictionary = {}) -> void:
+	apply_profile(profile)
 	skeleton = sk
 	_rest_local.clear()
 	_rest_global_rot.clear()
@@ -160,12 +179,34 @@ func setup(sk: Skeleton3D) -> void:
 		_rest_local[i] = skeleton.get_bone_rest(i).basis.get_rotation_quaternion()
 		_rest_global_rot[i] = skeleton.get_bone_global_rest(i).basis.get_rotation_quaternion()
 	_eye_cur.clear()
-	for side in EYE_BONES:
-		var e_idx := bone_idx(EYE_BONES[side])
+	for side in eye_bones:
+		var e_idx := bone_idx(eye_bones[side])
 		if e_idx >= 0:
 			_eye_cur[side] = _rest_global_rot[e_idx]
 	_reset_look_state()
 	print("MMDBoneAPI: 已就绪，共 %d 根骨骼" % skeleton.get_bone_count())
+
+
+## 注入模型 profile（head/sync/eye/lid/body_ref 呼吸等骨骼映射）。
+## 缺键保持当前值（= 普拉娜默认），必须在 setup 的骨骼缓存构建前调用。
+func apply_profile(p: Dictionary) -> void:
+	if p.is_empty():
+		return
+	if p.has("bone_aliases"):
+		bone_aliases = p["bone_aliases"]
+	head_bone = str(p.get("head_bone", head_bone))
+	head_sync_bones = p.get("head_sync_bones", head_sync_bones)
+	head_forward_axis = p.get("head_forward_axis", head_forward_axis)
+	body_ref_bone = str(p.get("body_ref_bone", body_ref_bone))
+	body_ref_fallback = p.get("body_ref_fallback", body_ref_fallback)
+	eye_bones = p.get("eye_bones", eye_bones)
+	eye_rest_forward = p.get("eye_rest_forward", eye_rest_forward)
+	lid_upper_bones = p.get("lid_upper_bones", lid_upper_bones)
+	lid_lower_bones = p.get("lid_lower_bones", lid_lower_bones)
+	breathe_spine_bones = p.get("breathe_spine_bones", breathe_spine_bones)
+	breathe_fk_spine_bones = p.get("breathe_fk_spine_bones", breathe_fk_spine_bones)
+	breathe_rise_bones = p.get("breathe_rise_bones", breathe_rise_bones)
+	breathe_shoulder_bones = p.get("breathe_shoulder_bones", breathe_shoulder_bones)
 
 
 # ---------------------------------------------------------------- 查找 ----
@@ -177,8 +218,8 @@ func bone_idx(bone_name: String) -> int:
 	if _alias_cache.has(bone_name):
 		return _alias_cache[bone_name]
 	var idx := -1
-	if BONE_ALIASES.has(bone_name):
-		idx = skeleton.find_bone(BONE_ALIASES[bone_name])
+	if bone_aliases.has(bone_name):
+		idx = skeleton.find_bone(bone_aliases[bone_name])
 	if idx < 0:
 		idx = skeleton.find_bone("DEF-" + bone_name)
 	if idx < 0:
@@ -256,8 +297,8 @@ func reset_bone(bone_name: String) -> void:
 ## 动作 npz 转开时看起来像斜视。同时清掉追踪平滑状态（_eye_cur），之后重新接管
 ## 注视时不会从旧朝向跳一下。
 func reset_eyes() -> void:
-	for side in EYE_BONES:
-		var idx := bone_idx(EYE_BONES[side])
+	for side in eye_bones:
+		var idx := bone_idx(eye_bones[side])
 		if idx < 0:
 			continue
 		skeleton.set_bone_pose_rotation(idx, _rest_local[idx])
@@ -307,7 +348,7 @@ func _reset_look_state() -> void:
 func look_at_point(world_pos: Vector3, delta := 0.016) -> void:
 	if skeleton == null or not is_instance_valid(skeleton) or not look_enabled:
 		return
-	var head_idx := bone_idx(HEAD_BONE)
+	var head_idx := bone_idx(head_bone)
 	if head_idx < 0:
 		return
 	_release_active = false   # 注视重新接管：取消"交还头颈"的渐变，别两套系统抢
@@ -385,7 +426,7 @@ func look_at_point(world_pos: Vector3, delta := 0.016) -> void:
 func look_at_fixed(yaw_deg: float, pitch_deg: float, delta: float) -> void:
 	if skeleton == null or not is_instance_valid(skeleton) or not look_enabled:
 		return
-	var head_idx := bone_idx(HEAD_BONE)
+	var head_idx := bone_idx(head_bone)
 	if head_idx < 0:
 		return
 	_release_active = false   # 注视重新接管：取消"交还头颈"的渐变
@@ -426,7 +467,7 @@ func _horizontal(v: Vector3, up: Vector3) -> Vector3:
 
 ## "头随身体"的中性脸朝向（模型空间，未投影）：胸骨 delta × rest 头姿的脸朝向。
 func _neutral_forward(head_idx: int, body: Quaternion) -> Vector3:
-	return body * (_rest_global_rot[head_idx] * HEAD_FORWARD_AXIS)
+	return body * (_rest_global_rot[head_idx] * head_forward_axis)
 
 
 ## 由当前 _cur_yaw/_cur_pitch 组合出头颈最终旋转：
@@ -441,7 +482,7 @@ func _compose_head_rotation(up: Vector3, body: Quaternion, fwd_h: Vector3) -> Qu
 ## 把 head_rot 写进转头主骨与同步脊柱骨（头/发 + 颈一起转）。
 func _write_head_pose(head_idx: int, head_rot: Quaternion) -> void:
 	_set_bone_global_rotation(head_idx, (head_rot * _rest_global_rot[head_idx]).normalized())
-	for bn in HEAD_SYNC_BONES:
+	for bn in head_sync_bones:
 		var idx := bone_idx(bn)
 		if idx >= 0:
 			_set_bone_global_rotation(idx, (head_rot * _rest_global_rot[idx]).normalized())
@@ -460,7 +501,7 @@ func request_look_fade(seconds: float) -> void:
 func sync_look_pose() -> void:
 	if skeleton == null or not is_instance_valid(skeleton):
 		return
-	var head_idx := bone_idx(HEAD_BONE)
+	var head_idx := bone_idx(head_bone)
 	if head_idx < 0:
 		return
 	_release_active = false
@@ -525,8 +566,8 @@ func _advance_look_angles(delta: float, target_yaw: float, target_pitch: float) 
 ## 固定角度注视时眼球回正（看向头部正前方），按 eye_speed 平滑。
 func _center_eyes(delta: float, head_rot: Quaternion) -> void:
 	var k := 1.0 - exp(-eye_speed * delta)
-	for side in EYE_BONES:
-		var e_idx := bone_idx(EYE_BONES[side])
+	for side in eye_bones:
+		var e_idx := bone_idx(eye_bones[side])
 		if e_idx < 0 or not _eye_cur.has(side):
 			continue
 		var target_global: Quaternion = (head_rot
@@ -548,15 +589,15 @@ func release_look(fade: float) -> void:
 	_cancel_look_transition()
 	_release_from_head.clear()
 	_release_from_eye.clear()
-	var head_idx := bone_idx(HEAD_BONE)
+	var head_idx := bone_idx(head_bone)
 	if head_idx >= 0:
 		_release_from_head[head_idx] = skeleton.get_bone_pose_rotation(head_idx)
-	for bn in HEAD_SYNC_BONES:
+	for bn in head_sync_bones:
 		var idx := bone_idx(bn)
 		if idx >= 0:
 			_release_from_head[idx] = skeleton.get_bone_pose_rotation(idx)
-	for side in EYE_BONES:
-		var e_idx := bone_idx(EYE_BONES[side])
+	for side in eye_bones:
+		var e_idx := bone_idx(eye_bones[side])
 		if e_idx >= 0:
 			_release_from_eye[e_idx] = skeleton.get_bone_pose_rotation(e_idx)
 	_release_t = 0.0
@@ -612,9 +653,9 @@ func _cancel_look_transition() -> void:
 ## 模型没有该骨（旧模型）时返回单位阵 = 退化为旧的"绝对朝向"语义。
 func _body_delta() -> Quaternion:
 	if _body_ref_idx == -2:
-		_body_ref_idx = bone_idx(BODY_REF_BONE)
+		_body_ref_idx = bone_idx(body_ref_bone)
 		if _body_ref_idx < 0:
-			for bn in BODY_REF_FALLBACK:
+			for bn in body_ref_fallback:
 				_body_ref_idx = bone_idx(bn)
 				if _body_ref_idx >= 0:
 					break
@@ -634,9 +675,9 @@ func _body_delta() -> Quaternion:
 func _track_eyes(world_pos: Vector3, delta: float, head_rot: Quaternion) -> void:
 	var max_eye := deg_to_rad(max_eye_angle_deg)
 	var k := 1.0 - exp(-eye_speed * delta)
-	var fwd := (head_rot * EYE_REST_FORWARD).normalized()
-	for side in EYE_BONES:
-		var e_idx := bone_idx(EYE_BONES[side])
+	var fwd := (head_rot * eye_rest_forward).normalized()
+	for side in eye_bones:
+		var e_idx := bone_idx(eye_bones[side])
 		if e_idx < 0 or not _eye_cur.has(side):
 			continue
 		# 用眼球自身关节位置计算目标方向（近距离时比头骨位置更准）
@@ -657,37 +698,44 @@ func _track_eyes(world_pos: Vector3, delta: float, head_rot: Quaternion) -> void
 
 
 ## 设置眨眼程度（0=完全睁开，1=完全闭合）。相对 rest 的绝对设置，可每帧驱动。
-## 闭眼 = 整条眼睑弧链绕眼球中心（MCH-eye.* 的 rest 位置）的模型空间 X 轴刚体旋转：
+## 闭眼 = 整条眼睑弧链绕眼球中心（eye 骨 rest 位置）的模型空间 X 轴刚体旋转：
 ## 上睑下压、下睑微抬，眼睑缘沿眼球表面下滑合拢。
 ## 注意：Rigify 导出把 DEF-lid 链拍平成兄弟骨（.001/.002/.003 不再是 .T.L 的子骨），
 ## 必须对每一段单独施加同一个刚体变换，转基骨只会带动眼角一小块。
+## 段表来自 profile 的 lid_upper_bones/lid_lower_bones（{"L": [...], "R": [...]}）；
+## 旧格式（值为单个基骨名字符串）按 base+.001… 后缀展开兼容。
 func set_blink(amount: float) -> void:
 	if skeleton == null or not is_instance_valid(skeleton):
 		return
 	amount = clampf(amount, 0.0, 1.0)
-	for side in EYE_BONES:
-		var e_idx := bone_idx(EYE_BONES[side])
+	for side in eye_bones:
+		var e_idx := bone_idx(eye_bones[side])
 		if e_idx < 0:
 			continue
 		var pivot := skeleton.get_bone_global_rest(e_idx).origin
 		var rot_u := deg_to_rad(blink_upper_deg * amount)
 		var rot_l := deg_to_rad(blink_lower_deg * amount)
-		for bn in _lid_segment_names(LID_UPPER_BONES[side]):
+		for bn in _lid_segments(side, lid_upper_bones):
 			_swing_lid(bn, pivot, rot_u)
-		for bn in _lid_segment_names(LID_LOWER_BONES[side]):
+		for bn in _lid_segments(side, lid_lower_bones):
 			_swing_lid(bn, pivot, rot_l)
 
 
-## 某条眼睑弧链的全部段骨名（base, base.001, ...）。结果缓存。
-func _lid_segment_names(base: String) -> Array:
-	if _lid_seg_cache.has(base):
-		return _lid_seg_cache[base]
-	var out: Array = []
-	for suffix in ["", ".001", ".002", ".003", ".004", ".005"]:
-		if skeleton.find_bone(base + suffix) >= 0:
-			out.append(base + suffix)
-	_lid_seg_cache[base] = out
-	return out
+## 某侧眼睑链的全部段骨名。profile 显式数组直接用；字符串基骨按 .001… 展开。
+func _lid_segments(side: String, table: Dictionary) -> Array:
+	var entry: Variant = table.get(side, null)
+	if entry is Array:
+		return entry
+	if entry is String and entry != "":
+		if _lid_seg_cache.has(entry):
+			return _lid_seg_cache[entry]
+		var out: Array = []
+		for suffix in ["", ".001", ".002", ".003", ".004", ".005"]:
+			if skeleton.find_bone(entry + suffix) >= 0:
+				out.append(entry + suffix)
+		_lid_seg_cache[entry] = out
+		return out
+	return []
 
 
 ## 把某根眼睑骨绕 pivot 点的模型空间 X 轴旋转 angle 弧度（刚体摆动）。
@@ -716,6 +764,12 @@ const BREATHE_FK_SPINE_BONES := ["spine_fk.002", "spine_fk.003"]       # FK 胸�
 const BREATHE_RISE_BONES := ["spine.002", "spine_fk.002"]              # 胸口上浮平移（双链胸基）
 const BREATHE_SHOULDER_BONES := ["ORG-shoulder.L", "ORG-shoulder.R"]   # 耸肩
 
+# 呼吸骨实例版（缺省 = 普拉娜双链；阿罗娜单条 Spine/Chest/Upper Chest 链，fk 为空）
+var breathe_spine_bones: Array = BREATHE_SPINE_BONES
+var breathe_fk_spine_bones: Array = BREATHE_FK_SPINE_BONES
+var breathe_rise_bones: Array = BREATHE_RISE_BONES
+var breathe_shoulder_bones: Array = BREATHE_SHOULDER_BONES
+
 var breathe_spine_deg := 0.6     # amount=1 时 DEF 链每根胸段骨的后仰角（度，三根合计 1.8°）
 var breathe_fk_spine_deg := 0.9  # amount=1 时 FK 链每根胸段骨的后仰角（度，两根合计同为 1.8°，颈水平两链对齐）
 var breathe_shoulder_deg := 2.0  # amount=1 时肩骨上耸角（度）
@@ -737,33 +791,33 @@ func set_breath(amount: float, weight := 1.0) -> void:
 	amount = clampf(amount, 0.0, 1.0)
 	var w := clampf(weight, 0.0, 1.0)
 	# 1) 胸口上浮：前视角最直观的呼吸起伏
-	for bn in BREATHE_RISE_BONES:
+	for bn in breathe_rise_bones:
 		_set_bone_rest_offset(bn, _model_up_local(bn) * (breathe_rise_m * amount), w)
 	# 2) 胸段后仰（挺胸）：绕模型 X 轴负角 = 后仰，正角 = 前俯
-	for bn in BREATHE_SPINE_BONES:
+	for bn in breathe_spine_bones:
 		set_bone_rotation(bn, _model_axis_delta(bn,
 			Vector3(1, 0, 0), -breathe_spine_deg * amount), w)
-	for bn in BREATHE_FK_SPINE_BONES:
+	for bn in breathe_fk_spine_bones:
 		set_bone_rotation(bn, _model_axis_delta(bn,
 			Vector3(1, 0, 0), -breathe_fk_spine_deg * amount), w)
 	# 3) 双肩微耸
-	for bn in BREATHE_SHOULDER_BONES:
+	for bn in breathe_shoulder_bones:
 		set_bone_rotation(bn, _model_axis_delta(bn,
 			Vector3(0, 0, 1), breathe_shoulder_deg * amount * _shrug_sign(bn)), w)
 
 ## 把呼吸骨全部复位到 rest（character_controller 本地停用呼吸且无动作时用）。
 func reset_breath() -> void:
-	for bn in BREATHE_SPINE_BONES + BREATHE_FK_SPINE_BONES \
-			+ BREATHE_SHOULDER_BONES + BREATHE_RISE_BONES:
+	for bn in breathe_spine_bones + breathe_fk_spine_bones \
+			+ breathe_shoulder_bones + breathe_rise_bones:
 		reset_bone(bn)
 
 ## 动作流接管瞬间复位"呼吸独占骨"：FK 胸段/ORG 肩 motion 不写（残留会让动作
 ## 期间身体微歪），旋转位移都归 rest；双链胸基只复位平移——motion 不写骨位移，
 ## 但 DEF-spine.002 的旋转 motion 本帧刚写过，reset_bone 会连旋转一起抹掉。
 func reset_breath_exclusive() -> void:
-	for bn in BREATHE_FK_SPINE_BONES + BREATHE_SHOULDER_BONES:
+	for bn in breathe_fk_spine_bones + breathe_shoulder_bones:
 		reset_bone(bn)
-	for bn in BREATHE_RISE_BONES:
+	for bn in breathe_rise_bones:
 		var idx := bone_idx(bn)
 		if idx >= 0:
 			skeleton.set_bone_pose_position(idx, skeleton.get_bone_rest(idx).origin)
@@ -805,13 +859,13 @@ func _model_axis_delta(bone_name: String, axis: Vector3, angle_deg: float) -> Qu
 ## 用双肩 rest 位置现场推断，与 .L/.R 命名约定、导出镜像解耦（耸反方向很显眼）。
 func _shrug_sign(bone_name: String) -> float:
 	if _shrug_sign_cache.is_empty():
-		var x0_idx := bone_idx(BREATHE_SHOULDER_BONES[0])
-		var x1_idx := bone_idx(BREATHE_SHOULDER_BONES[1])
+		var x0_idx := bone_idx(breathe_shoulder_bones[0])
+		var x1_idx := bone_idx(breathe_shoulder_bones[1])
 		var x0 := skeleton.get_bone_global_rest(x0_idx).origin.x if x0_idx >= 0 else -1.0
 		var x1 := skeleton.get_bone_global_rest(x1_idx).origin.x if x1_idx >= 0 else 1.0
 		var s0 := 1.0 if x0 >= x1 else -1.0
-		_shrug_sign_cache[BREATHE_SHOULDER_BONES[0]] = s0
-		_shrug_sign_cache[BREATHE_SHOULDER_BONES[1]] = -s0
+		_shrug_sign_cache[breathe_shoulder_bones[0]] = s0
+		_shrug_sign_cache[breathe_shoulder_bones[1]] = -s0
 	return _shrug_sign_cache.get(bone_name, 1.0)
 
 

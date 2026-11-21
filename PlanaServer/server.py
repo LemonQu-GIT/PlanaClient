@@ -68,8 +68,16 @@ def _forward_model_position(payload: dict):
     """
     if payload.get("type") == "model_pos":
         position = payload.get("p")
-        if isinstance(position, list) and len(position) == 3:
-            return broadcast_model_position(position)
+        if not (isinstance(position, list) and len(position) == 3):
+            return
+        # 多模型（2026-11-21）：非主模型的 model_pos 只记录不进空间音频——
+        # 手机端的声源仍是主模型（阿罗娜 voice=False，无发声需求）
+        model = payload.get("model")
+        if model:
+            from relay.log_util import log
+            log(f"server: model_pos({model}) {position}", "UB", show=False, save=False)
+            return
+        return broadcast_model_position(position)
     elif payload.get("type") == "model_pose":
         p, fwd, user = payload.get("p"), payload.get("fwd"), payload.get("user")
         if all(isinstance(v, list) and len(v) == 3 for v in (p, fwd, user)):
@@ -78,9 +86,31 @@ def _forward_model_position(payload: dict):
             if world is not None:
                 world.on_model_pose(p, fwd, user)
     elif payload.get("type") == "head_pat":
+        if not _ar_event_for_perceiver(payload):
+            return
         events.push_head_pat()
     elif payload.get("type") == "poke":
+        if not _ar_event_for_perceiver(payload):
+            return
         events.push_poke()
+
+
+def _ar_event_for_perceiver(payload: dict) -> bool:
+    """摸头/戳一戳事件的归属过滤（多模型）：主模型（无 model 字段）照旧投给
+    AI 主循环；其余模型只有 perceives.ar=True 的角色才触发决策（阿罗娜当前
+    perceives_ar=False → 摸她只在画面里眯眼，不会触发她说话，AR 身体接入后
+    放开即可）。未知 model 直接丢弃。"""
+    model = payload.get("model")
+    if not model:
+        return True
+    try:
+        import characters as _characters
+        char = _characters.load().maybe(str(model))
+        if char is None:
+            return False
+        return bool(char.perceives_ar)
+    except Exception:
+        return False
 
 
 control_channel.on_message(_forward_model_position)

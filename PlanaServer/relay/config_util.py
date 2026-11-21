@@ -226,6 +226,15 @@ DEFAULTS = {
     # 缺省为空 = 自动折算成"只有普拉娜"：人设/表情/TTS/邮箱/GitHub 身份全部
     # 沿用上面的旧段，老配置不需要改动就能跑。
     "characters": {},
+    # AR 场景模型（2026-11-21 多模型，见 godot_ar/model_profiles.gd）：
+    # models = 在 AR 里显示哪些模型（id 列表，对应 model_profiles.PROFILES）；
+    # primary = 主模型（不带 model 字段的控制命令/拖拽/空间音频的目标）；
+    # positions = 各模型默认摆放（世界 XZ + yaw；主模型可留空 = 原点）。
+    "ar": {
+        "models": ["plana"],
+        "primary": "plana",
+        "positions": {},
+    },
 }
 
 _cache: dict | None = None
