@@ -60,6 +60,15 @@ const AMBIENT_SATURATION := 0.5                       # 染色饱和度折减，
 const GROUND_SMOOTH := 0.3           # 地面高度平滑系数（每帧趋近比例）
 const GROUND_MAX_STEP := 0.05        # 每帧允许的最大高度变化（米），防止遮挡时瞬移
 const GROUND_JUMP_REJECT := 0.3      # 单帧高度跳变超过此值视为遮挡，仅按最大步进逼近
+# 贴地参数运行时可覆盖（run_video_export 导出时放缓连续贴地，见 set_ground_tracking；
+# 空载荷 / story_reset 恢复常量默认）。实时串流与编辑器预览不受影响。
+var _ground_smooth := GROUND_SMOOTH
+var _ground_max_step := GROUND_MAX_STEP
+var _ground_jump_reject := GROUND_JUMP_REJECT
+
+# 环境光照（色温自动染色 + 溢色补光）运行时可关（run_video_export 导出时关闭，
+# 见 set_ambient_light；空载荷 / story_reset 恢复默认开）。不影响关键光/投影阴影。
+var _ambient_light_enabled := true
 
 # 鼠标拖拽移动速度（米/像素）
 const DRAG_FORWARD_SPEED := 0.003    # 前后方向（主要）
@@ -83,6 +92,7 @@ var model_stage := ModelStageScript.new()
 var occlusion: OcclusionManagerScript
 var ambient_estimator  # 环境溢色估计（ambient_light_estimator.gd）
 var key_light_detector  # 三渲二关键光源检测（key_light_detector.gd）
+var story_light := {}  # 剧情自定义光源（set_story_light 下发；空 = 自动检测）
 var cast_shadow  # 模型投影阴影（cast_shadow_controller.gd）
 var halo_glow  # Halo 辉光（halo_glow.gd）
 var self_shadow  # MMD 自己影（self_shadow_controller.gd，light-view 深度图）
@@ -148,6 +158,7 @@ var view_initialized := false
 # 地面贴合状态
 var ground_y := 0.0
 var ground_y_ready := false
+var _story_track_needs_ground := false   # 剧情位置轨道移动了模型（x/z 变了）→ 触发重新贴地
 # 剧情位置事件的 y（相对地面的高度偏移，如坐在床/椅上）：贴地写入模型 y 时必须
 # 叠回这个偏移，否则"回放轨道在场、首帧贴地锁先于位置事件"的时序会把 y 整个
 # 吞掉——编辑器回放预览每帧按 ground_y + 事件 y 合成模型高度，最终渲染却只剩
@@ -275,10 +286,13 @@ func _build_interface() -> void:
 	# 串流分辨率；窗口里只放一个预览显示面 + HUD
 	stream_viewport = SubViewport.new()
 	stream_viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+	stream_viewport.transparent_bg = true   # 双通道导出：FG 通道抓模型层需要透明底
+	                                        # （合成时 camera_view 全覆盖，常态不可见）
 	add_child(stream_viewport)
 	_resize_stream_viewport()
 
 	var background := ColorRect.new()
+	background.name = "Backdrop"   # 双通道导出（export_controller）按名字切可见性
 	background.color = Color("#080b10")
 	background.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	background.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -609,14 +623,19 @@ func _process(delta: float) -> void:
 		characters[id]["model_stage"].update_halo(delta)
 	if halo_glow != null:
 		halo_glow.process(canvas)
-	if AMBIENT_AUTO_ENABLED:
+	if _ambient_light_enabled and AMBIENT_AUTO_ENABLED:
 		_update_ambient_tint(delta)
-	if ambient_estimator != null:
+	if ambient_estimator != null and _ambient_light_enabled:
 		ambient_estimator.source_image = latest_image
 		ambient_estimator.update(delta)
 	if key_light_detector != null:
-		key_light_detector.source_image = latest_image
-		key_light_detector.update(delta)
+		if story_light.is_empty():
+			# 自动检测：从摄像头画面亮斑 + 深度反投影找投影光源
+			key_light_detector.source_image = latest_image
+			key_light_detector.update(delta)
+		else:
+			# 剧情自定义光源：固定位置覆盖式刷新（防止其他路径清掉灯光）
+			occlusion.set_key_lights([story_light])
 	if cast_shadow != null:
 		cast_shadow.update(delta, occlusion.key_lights)
 		# 真实投影阴影激活时调暗地面假阴影贴片，避免双重阴影
@@ -637,11 +656,13 @@ func _process(delta: float) -> void:
 		# 本地位姿，把地平线旋转烘进参考系，等于把录制世界又转回去。
 		if not export_mode and replay_horizon == StoryDataScript.HORIZON_DEFAULT:
 			_update_editor_camera()
-	elif pan_dragging or not ground_y_ready or _companion_grounded_pending():
-		# 只在拖拽移动模型、或首次尚未贴地时，才根据深度更新模型高度；
-		# 平时深度变化（如手挡在镜头前）不改变模型位置。
+	elif pan_dragging or not ground_y_ready or _story_track_needs_ground 			or _companion_grounded_pending():
+		# 只在拖拽移动模型、首次尚未贴地、或剧情位置轨道搬动了模型时，才根据
+		# 深度更新模型高度（连续贴地：模型高度跟随新位置脚下的真实地面，平滑/
+		# 跳变拒绝沿用现有参数不会瞬跳）；平时深度变化（如手挡在镜头前）不改。
 		_apply_depth_grounding()
 		_apply_depth_grounding_companions()
+		_story_track_needs_ground = false
 	if not export_mode:
 		hand_client.poll(delta)
 		frame_publisher.poll(delta)
@@ -860,9 +881,9 @@ func _apply_depth_grounding() -> void:
 		ground_y_ready = true
 	else:
 		var delta := target_y - ground_y
-		if absf(delta) > GROUND_JUMP_REJECT:
-			delta = clampf(delta, -GROUND_MAX_STEP, GROUND_MAX_STEP)
-		ground_y += delta * GROUND_SMOOTH
+		if absf(delta) > _ground_jump_reject:
+			delta = clampf(delta, -_ground_max_step, _ground_max_step)
+		ground_y += delta * _ground_smooth
 	model_stage.set_model_position(Vector3(
 		model_stage.model_position.x,
 		ground_y + ModelStageScript.MODEL_GROUND_OFFSET + _story_y_offset,
@@ -919,9 +940,9 @@ func _apply_depth_grounding_for(b: Dictionary) -> void:
 		b["ground_y_ready"] = true
 	else:
 		var delta := target_y - float(b["ground_y"])
-		if absf(delta) > GROUND_JUMP_REJECT:
-			delta = clampf(delta, -GROUND_MAX_STEP, GROUND_MAX_STEP)
-		b["ground_y"] = float(b["ground_y"]) + delta * GROUND_SMOOTH
+		if absf(delta) > _ground_jump_reject:
+			delta = clampf(delta, -_ground_max_step, _ground_max_step)
+		b["ground_y"] = float(b["ground_y"]) + delta * _ground_smooth
 	stage.set_model_position(Vector3(
 		stage.model_position.x,
 		float(b["ground_y"]) + ModelStageScript.MODEL_GROUND_OFFSET + float(b["story_y_offset"]),
@@ -1347,12 +1368,19 @@ func _on_control_command(message: Dictionary) -> void:
 			# 这里优先用 ground_y，保证剧情里 y=0 就是站在真实地面上。
 			# 记下偏移量：贴地（首帧锁/拖动）重写模型 y 时叠回（主模型在全局
 			# _story_y_offset，其余模型在 bundle.story_y_offset）。
+			# quiet=true：位置轨道插值的逐帧更新（60Hz），不打印不发回执。
 			var b := _resolve_bundle(message)
 			var stage = b["model_stage"]
+			var quiet := bool(message.get("quiet", false))
 			if stage != null:
 				var gs := _ground_state_for(b)
 				var px := float(message.get("x", stage.model_position.x))
 				var pz := float(message.get("z", stage.model_position.z))
+				# 剧情轨道把模型搬到了新的 x/z（关键帧插值/单点跳位）：地面高度
+				# 随位置变化，一次性锁定的贴地不再适用 → 触发连续贴地，模型高度
+				# 跟随新位置脚下的深度反投影地面（与拖拽摆位同一路径）
+				if absf(px - stage.model_position.x) > 0.0005 						or absf(pz - stage.model_position.z) > 0.0005:
+					_story_track_needs_ground = true
 				var py: float = stage.model_position.y
 				if bool(gs[0]):
 					py = float(gs[1]) + ModelStageScript.MODEL_GROUND_OFFSET
@@ -1366,26 +1394,88 @@ func _on_control_command(message: Dictionary) -> void:
 				stage.set_model_position(Vector3(px, py, pz))
 				stage.set_model_rotation(Vector3(0.0, deg_to_rad(yaw), 0.0))
 				stage.mark_home()
-				print("receiver: set_model_position (%s) (%.2f, %.2f, %.2f) yaw=%.1f"
-					% [str(b["id"]), px, py, pz, yaw])
-			var result := {
-				"type": "set_model_position_result",
-				"ok": stage != null,
-			}
-			if str(b["id"]) != primary_id:
-				result["model"] = str(b["id"])
-			control_client.send_message(result)
+				if not quiet:
+					print("receiver: set_model_position (%s) (%.2f, %.2f, %.2f) yaw=%.1f"
+						% [str(b["id"]), px, py, pz, yaw])
+			if not quiet:
+				var result := {
+					"type": "set_model_position_result",
+					"ok": stage != null,
+				}
+				if str(b["id"]) != primary_id:
+					result["model"] = str(b["id"])
+				control_client.send_message(result)
 		"set_replay_horizon":
 			# 剧情回放：录制里哪根世界轴朝上（+x/-x/+y/-y/+z/-z），见 set_replay_horizon
 			set_replay_horizon(str(message.get("up", StoryDataScript.HORIZON_DEFAULT)))
 		"set_model_scale":
 			# 剧情全局模型尺寸（倍数）：导出/实时播放与编辑器预览一致
 			set_model_size_factor(float(message.get("scale", 1.0)))
+		"set_story_light":
+			# 剧情全局自定义光源（编辑器「自定义光源位置」勾选时下发）：投影阴影
+			# 固定用这个位置（剧情世界坐标，与位置事件同参照系），不再跟随相机
+			# 亮斑自动检测——录制镜头走动时检测光源一直变，阴影方向跟着摇摆。
+			# 带 x/y/z = 设置；空载荷 = 清除（回自动检测）。story_reset 也会清除。
+			if message.has("x"):
+				story_light = {
+					"pos": Vector3(float(message.get("x", 0.0)), float(message.get("y", 1.8)),
+						float(message.get("z", 1.5))),
+					"color": Color(1.0, 1.0, 1.0),
+					"energy": clampf(float(message.get("energy", StoryDataScript.LIGHT_ENERGY_DEFAULT)), 0.0, 1.0),
+					"range": 8.0,
+				}
+				print("receiver: story light -> (%.2f, %.2f, %.2f) energy=%.2f"
+					% [story_light["pos"].x, story_light["pos"].y, story_light["pos"].z,
+					story_light["energy"]])
+			else:
+				story_light = {}
+				print("receiver: story light -> auto")
+		"set_ground_tracking":
+			# 导出防抖：放缓连续贴地。60fps 逐帧单点深度探测的噪声会直通模型 y
+			# （实测草地场景帧间 ~8mm、5s 峰峰 ~80mm；GROUND_SMOOTH=0.3@60fps
+			# 时间常数 55ms ≈ 全通）。导出下发放缓参数：α=0.02 → 时间常数 ~0.8s、
+			# 白噪声 ×0.1；真有台阶/坡度仍按 max_step 在 2~3 秒内跟上。
+			# 空载荷 = 恢复常量默认；story_reset 同样恢复。
+			if message.has("smooth") or message.has("max_step") or message.has("jump_reject"):
+				_ground_smooth = float(message.get("smooth", GROUND_SMOOTH))
+				_ground_max_step = float(message.get("max_step", GROUND_MAX_STEP))
+				_ground_jump_reject = float(message.get("jump_reject", GROUND_JUMP_REJECT))
+				print("receiver: ground tracking -> smooth=%.3f max_step=%.3f jump_reject=%.3f"
+					% [_ground_smooth, _ground_max_step, _ground_jump_reject])
+			else:
+				_ground_smooth = GROUND_SMOOTH
+				_ground_max_step = GROUND_MAX_STEP
+				_ground_jump_reject = GROUND_JUMP_REJECT
+				print("receiver: ground tracking -> default")
+		"set_ambient_light":
+			# 环境光照开关：色温自动染色（_update_ambient_tint）+ 溢色补光
+			# （ambient_estimator）。不含关键光/投影阴影/自阴影——阴影是画面
+			# 的一部分要保留。导出渲染关闭：模型层不带画面估出来的染色，
+			# PR 合成用模型本色。enabled=false 关闭（同时清掉已生效的染色与
+			# 溢色灯）；true / 空载荷 = 恢复默认开；story_reset 同样恢复。
+			_ambient_light_enabled = bool(message.get("enabled", true))
+			if not _ambient_light_enabled:
+				_ambient_tint = Color.WHITE
+				if occlusion != null:
+					occlusion.set_ambient_tint(_ambient_tint)
+					occlusion.set_env_lights([])
+			print("receiver: ambient light -> %s"
+				% ["on" if _ambient_light_enabled else "off"])
 		"story_reset":
 			# 剧情重播前的清场：停 npz 回放、关台词气泡、清全部表情、视线回 gaze。
 			# 故意不动模型位置：由剧情自己的位置事件决定，没有位置事件就保留
 			# 老师手动摆放的地方（"家"）。
 			_story_y_offset = 0.0   # 高度偏移属于位置事件，随剧情清场归零
+			# 贴地参数属于下发方（导出放缓 / 实时默认）：清场恢复常量默认
+			_ground_smooth = GROUND_SMOOTH
+			_ground_max_step = GROUND_MAX_STEP
+			_ground_jump_reject = GROUND_JUMP_REJECT
+			# 环境光照同贴地参数：清场恢复默认开
+			_ambient_light_enabled = true
+			# 自定义光源属于剧情：清场回自动检测（下一个剧情没带光源时不残留）
+			story_light = {}
+			if occlusion != null:
+				occlusion.set_key_lights([])
 			# 地平线是回放轨道专属状态：清场回到默认 +Y（上次播放中断时不残留旋转）
 			set_replay_horizon(StoryDataScript.HORIZON_DEFAULT)
 			set_model_size_factor(StoryDataScript.MODEL_SCALE_DEFAULT)

@@ -129,7 +129,10 @@ const PROFILES := {
 		"cloth_tasks": [
 			{"mesh": "skirt", "damping": 0.8, "constraint_iterations": 5, "structural_stiffness": 0.9, "bending_stiffness": 0.7, "gravity": 9.8, "rest_position_strength": 0.08, "rest_position_damping": 0.35},
 			{"mesh": "Jacket", "damping": 0.86, "constraint_iterations": 5, "structural_stiffness": 0.8, "bending_stiffness": 0.7, "gravity": 3.0, "pin_edge": "top", "pin_y_margin": 0.4, "rest_position_strength": 2.4, "rest_position_damping": 0.35, "simulation_interval": 0.033},
-			{"mesh": "acc hair", "damping": 0.9, "constraint_iterations": 5, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "pin_region": {"min": Vector3(-0.13, 1.25, -0.10), "max": Vector3(-0.025, 1.38, 0.10)}, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033},
+			# acc hair（头部蝴蝶结+缎带）：rest_position_strength 1.2——缎带系在
+			# 头发上几乎随头刚体运动；0.5 时头部快转（剧情/导出相机绕模型走）
+			# 自由端被甩起后要 1-2s 才被弱弹簧拉回，肉眼即「缎带尾端反复卷曲」
+			{"mesh": "acc hair", "damping": 0.9, "constraint_iterations": 5, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "pin_region": {"min": Vector3(-0.13, 1.25, -0.10), "max": Vector3(-0.025, 1.38, 0.10)}, "rest_position_strength": 1.2, "rest_position_damping": 0.35, "simulation_interval": 0.033},
 			{"mesh": "acc shirt", "surface": 1, "damping": 0.9, "constraint_iterations": 5, "structural_stiffness": 1.0, "bending_stiffness": 1.0, "gravity": 0.0, "nonstretch_iterations": 12, "pin_edge": "top", "pin_y_margin": 0.10, "rest_position_strength": 0.5, "rest_position_damping": 0.35, "simulation_interval": 0.033, "body_collide_enabled": false},
 		],
 		# 身体碰撞缺省：空 = skirt_cloth.gd 的 DEFAULT_BODY_CAPSULES（本模型 Rigify 腿）
@@ -141,6 +144,7 @@ const PROFILES := {
 			"stiffness": 0.3,
 			"damping": 0.78,
 			"gravity": 1.0,
+			"inertia": 1.0,
 			"wind_enabled": true,
 			"wind_strength": 0.2,
 			"wind_gust": 0.7,

@@ -7,6 +7,10 @@ extends RefCounted
 
 const DOF_BLUR_STRENGTH := 5.0    # CoC(1/米) → 模糊半径（画布像素）换算系数
 const DOF_MAX_BLUR_PX := 20.0     # 单像素最大模糊半径（画布像素）
+const DOF_BOKEH_MIX := 1.0        # 0=旧均值盘形 1=bokeh（亮度加权+max 混合）
+const DOF_BOKEH_GAIN := 2.0       # 高光采样权重放大系数
+const DOF_BOKEH_THRESHOLD := 0.5  # 视为「高光」的亮度下限
+const DOF_BOKEH_MAX_GAIN := 0.85  # max 混合的最亮采样保留比例
 const DOF_MIN_FOCUS := 0.05       # 对焦距离下限（米）
 const DOF_MAX_FOCUS := 8.0        # 对焦距离上限（米），超过后背景虚化弱到可忽略
 const DOF_NEAR_SHARP_MARGIN := 0.5  # 近场清晰容差（米）：比对焦面略远的近物（如用户
@@ -48,6 +52,10 @@ func build(camera_view: TextureRect, camera: Camera3D, depth_uv_rotation: int) -
 	material.set_shader_parameter("blur_strength", DOF_BLUR_STRENGTH)
 	material.set_shader_parameter("max_blur_px", DOF_MAX_BLUR_PX)
 	material.set_shader_parameter("near_sharp_margin", DOF_NEAR_SHARP_MARGIN)
+	material.set_shader_parameter("bokeh_mix", DOF_BOKEH_MIX)
+	material.set_shader_parameter("bokeh_gain", DOF_BOKEH_GAIN)
+	material.set_shader_parameter("bokeh_threshold", DOF_BOKEH_THRESHOLD)
+	material.set_shader_parameter("bokeh_max_gain", DOF_BOKEH_MAX_GAIN)
 	camera_view.material = material
 	_camera_view = camera_view
 	_camera = camera
@@ -69,6 +77,10 @@ func build_model_layer(model_view: TextureRect, viewport: SubViewport) -> void:
 	model_material.set_shader_parameter("blur_strength", DOF_BLUR_STRENGTH)
 	model_material.set_shader_parameter("max_blur_px", DOF_MAX_BLUR_PX)
 	model_material.set_shader_parameter("near_sharp_margin", DOF_NEAR_SHARP_MARGIN)
+	model_material.set_shader_parameter("bokeh_mix", DOF_BOKEH_MIX)
+	model_material.set_shader_parameter("bokeh_gain", DOF_BOKEH_GAIN)
+	model_material.set_shader_parameter("bokeh_threshold", DOF_BOKEH_THRESHOLD)
+	model_material.set_shader_parameter("bokeh_max_gain", DOF_BOKEH_MAX_GAIN)
 	model_view.material = model_material
 	_model_viewport = viewport
 

@@ -357,6 +357,14 @@ uniform float blur_strength = 5.0;
 uniform float max_blur_px = 20.0;
 uniform float near_sharp_margin = 0.5;
 uniform vec2 blur_texel = vec2(0.00104166667, 0.00078125);
+// ---- bokeh 散景：亮度加权盘形采样 + max 混合。均值盘形/Gaussian 会把画面里的
+// 亮源（灯/太阳/反光）抹平成灰雾；真实镜头散焦时高光保持能量、撑成边缘清晰的
+// 亮盘。lum 超过 threshold 的采样点权重按 gain 放大；max 再把小而亮的点源撑成
+// 完整圆盘。bokeh_mix=0 退化回旧均值盘形（对比调参用）。
+uniform float bokeh_mix = 1.0;         // 0=旧均值盘形 1=全 bokeh
+uniform float bokeh_gain = 2.0;        // 高光采样权重放大系数
+uniform float bokeh_threshold = 0.5;   // 视为「高光」的亮度下限（0~1）
+uniform float bokeh_max_gain = 0.85;   // max 混合的最亮采样保留比例
 
 // ---- 模型投影阴影：把「骨骼胶囊」在关键光下的剪影投到带深度的真实场景上 ----
 // 每个背景像素按深度重建世界坐标，与「最强关键光 → 该点」线段做胶囊求交，
@@ -470,17 +478,30 @@ void fragment() {
 	}
 	vec3 result = base.rgb;
 	if (blur_px > 0.5) {
-		// 黄金角螺旋 + 逐像素抖动：用少量采样点覆盖大半径圆盘，避免环形伪影
+		// bokeh 盘形采样（黄金角螺旋 + 逐像素抖动）：亮度加权 + max 混合，见
+		// bokeh uniform 注释。plain 路径保留旧均值盘形，bokeh_mix 介于其间。
 		vec2 radius_uv = blur_px * blur_texel;
 		float jitter = hash12(FRAGCOORD.xy) * 6.2831853;
-		vec3 acc = base.rgb;
+		vec3 plain_acc = base.rgb;
+		vec3 w_acc = base.rgb;
+		float w_sum = 1.0;
+		vec3 maxc = base.rgb;
 		for (int i = 1; i <= 16; i++) {
 			float fi = float(i) / 16.0;
 			float ang = float(i) * 2.39996323 + jitter;
 			vec2 off = vec2(cos(ang), sin(ang)) * sqrt(fi) * radius_uv;
-			acc += texture(TEXTURE, UV + off).rgb;
+			vec3 tap = texture(TEXTURE, UV + off).rgb;
+			plain_acc += tap;
+			float lum = dot(tap, vec3(0.299, 0.587, 0.114));
+			float w = 1.0 + bokeh_gain * max(lum - bokeh_threshold, 0.0);
+			w_acc += tap * w;
+			w_sum += w;
+			maxc = max(maxc, tap);
 		}
-		result = acc / 17.0;
+		vec3 avg = plain_acc / 17.0;
+		vec3 bokeh = w_acc / w_sum;
+		bokeh = max(bokeh, maxc * bokeh_max_gain);
+		result = mix(avg, bokeh, bokeh_mix);
 	}
 	// 模型投影阴影：背景像素按深度重建世界点，测试「最强关键光 → 该点」是否被骨骼胶囊挡住。
 	// 深度图相对屏幕的旋转/中心缩放换算与遮挡着色器一致（DepthData.transform_uv）。
@@ -517,6 +538,12 @@ uniform float blur_strength = 5.0;
 uniform float max_blur_px = 20.0;
 uniform float near_sharp_margin = 0.5;
 uniform vec2 blur_texel = vec2(0.0);   // 画布像素 → 模型视口 UV（= 1/视口分辨率）
+// bokeh（与背景同款）：亮度加权 + max 混合；预乘 alpha 域做加权/max，输出前
+// 再除回覆盖率。Halo 等亮部件散焦后撑成亮盘而不是灰雾。
+uniform float bokeh_mix = 1.0;
+uniform float bokeh_gain = 2.0;
+uniform float bokeh_threshold = 0.5;
+uniform float bokeh_max_gain = 0.85;
 
 // 与背景投影阴影共用：骨骼胶囊（世界坐标）+ 虚拟相机基（cast_shadow_controller 每帧写入）
 uniform int shadow_cap_count = 0;
@@ -600,22 +627,43 @@ void fragment() {
 		}
 	}
 	if (blur_px > 0.5) {
-		// 预乘 alpha 盘形模糊（黄金角螺旋 + 逐像素抖动，与背景同款）：rgb 先乘
-		// alpha 再平均，alpha=0 的透明纹素不把颜色拖黑；输出 rgb = 可见纹素均值、
-		// alpha = 覆盖率，失焦边缘以半透明直接融进背景，不发黑
+		// 预乘 alpha bokeh 盘形模糊（黄金角螺旋 + 逐像素抖动，与背景同款：
+		// 亮度加权 + max 混合）：rgb 先乘 alpha 再做加权平均，alpha=0 的透明
+		// 纹素不把颜色拖黑；输出 rgb = 可见纹素均值、alpha = 覆盖率，失焦边缘
+		// 以半透明直接融进背景，不发黑。bokeh_mix=0 退化回旧均值盘形。
 		vec2 radius_uv = blur_px * blur_texel;
 		float jitter = hash12(FRAGCOORD.xy) * 6.2831853;
-		vec3 rgb_acc = base.rgb * base.a;
-		float a_acc = base.a;
+		vec3 plain_rgb = base.rgb * base.a;
+		float plain_a = base.a;
+		vec3 w_rgb = base.rgb * base.a;
+		float w_a = base.a;
+		float w_sum = 1.0;
+		vec3 max_rgb = base.rgb * base.a;
+		float max_a = base.a;
 		for (int i = 1; i <= 16; i++) {
 			float fi = float(i) / 16.0;
 			float ang = float(i) * 2.39996323 + jitter;
 			vec2 off = vec2(cos(ang), sin(ang)) * sqrt(fi) * radius_uv;
 			vec4 c = texture(TEXTURE, UV + off);
-			rgb_acc += c.rgb * c.a;
-			a_acc += c.a;
+			plain_rgb += c.rgb * c.a;
+			plain_a += c.a;
+			float lum = dot(c.rgb, vec3(0.299, 0.587, 0.114)) * c.a;
+			float w = 1.0 + bokeh_gain * max(lum - bokeh_threshold, 0.0);
+			w_rgb += c.rgb * c.a * w;
+			w_a += c.a * w;
+			w_sum += w;
+			max_rgb = max(max_rgb, c.rgb * c.a);
+			max_a = max(max_a, c.a);
 		}
-		COLOR = vec4(rgb_acc / max(a_acc, 0.0001), a_acc / 17.0);
+		vec3 avg_rgb = plain_rgb / 17.0;
+		float avg_a = plain_a / 17.0;
+		vec3 bk_rgb = w_rgb / max(w_sum, 0.0001);
+		float bk_a = w_a / max(w_sum, 0.0001);
+		bk_rgb = max(bk_rgb, max_rgb * bokeh_max_gain);
+		bk_a = max(bk_a, max_a);
+		float out_a = mix(avg_a, bk_a, bokeh_mix);
+		vec3 out_rgb = mix(avg_rgb, bk_rgb, bokeh_mix) / max(out_a, 0.0001);
+		COLOR = vec4(out_rgb, out_a);
 	} else {
 		COLOR = base;
 	}
@@ -634,6 +682,10 @@ render_mode blend_add;
 
 uniform float intensity = 1.2;   // 光晕总亮度
 uniform float radius = 0.045;    // 光晕扩散半径（屏幕 UV，0.045 ≈ 屏高 4.5%）
+uniform float alpha_mode = 0.0;  // 0 = 实况（alpha 无用，合成不透明）；1 = 双通道
+                                 // 导出 FG 透明底：rgb 出满亮度光晕色、alpha 出
+                                 // 覆盖率——加法混合的预乘 rgb 存进 straight-alpha
+                                 // 文件后，PR 正常合成会把背景压出一圈黑斑
 
 float hash12(vec2 p) {
 	vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -656,6 +708,89 @@ void fragment() {
 			acc += texture(TEXTURE, UV + off).rgb;
 		}
 	}
-	COLOR = vec4(acc / 33.0 * intensity, 1.0);
+	// alpha = 光晕覆盖率（亮→不透明）：实况合成不透明用不到它；双通道导出的
+	// FG 透明底抓帧靠它把空区保持 a=0（此前硬编码 1.0 会把整帧刷成不透明）
+	vec3 glow = acc / 33.0 * intensity;
+	if (alpha_mode > 0.5) {
+		// FG 模式：rgb 出满亮度光晕色（方向保持、不随 a 衰减），a = 覆盖率。
+		// 若 rgb 保持加法混合的预乘值，PR 的 straight-alpha 合成会再乘一次 a
+		// 并把背景压出黑斑（光晕周围一圈暗块）。
+		float m = clamp(max(max(glow.r, glow.g), glow.b), 0.0, 1.0);
+		COLOR = vec4(glow / max(m, 0.0001), m);
+	} else {
+		COLOR = vec4(glow, 1.0);
+	}
+}
+"""
+
+# 双通道导出（--split-channels）专用：影子承接板。挂在模型视口地面贴片下的
+# 一片水平平面，把 cast_shadow_controller 的骨骼胶囊投影阴影以透明 alpha 画进
+# 模型层——背景通道在 BG 抓帧时清零胶囊计数不再烤阴影，影子随模型通道走，
+# PR 稳定背景后影子仍贴在模型脚下。数学与 BG_DOF 的投影阴影段同款：
+# 「光源 → 承接点」线段 vs 胶囊轴线求交（Ericson 5.1.9 简化版）。
+const CATCHER_SHADOW_SHADER_SRC := """
+shader_type spatial;
+render_mode unshaded, blend_mix, depth_draw_never, cull_disabled, shadows_disabled, specular_disabled;
+
+uniform int shadow_cap_count = 0;
+uniform vec3 shadow_cap_a[20];
+uniform vec3 shadow_cap_b[20];
+uniform float shadow_cap_r[20];
+uniform vec3 shadow_light_pos = vec3(0.0);
+uniform float shadow_strength = 0.0;
+uniform vec3 shadow_tint : source_color = vec3(0.45, 0.45, 0.55);
+varying vec3 v_world_pos;
+
+void vertex() {
+	v_world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+}
+
+float capsule_shadow_occlusion(vec3 light_pos, vec3 point) {
+	float occ = 0.0;
+	vec3 d1 = point - light_pos;
+	float a = dot(d1, d1);
+	for (int i = 0; i < shadow_cap_count; i++) {
+		vec3 A = shadow_cap_a[i];
+		vec3 d2 = shadow_cap_b[i] - A;
+		vec3 r = light_pos - A;
+		float e = dot(d2, d2);
+		if (e <= 0.000001) {
+			continue;
+		}
+		float b = dot(d1, d2);
+		float f = dot(d2, r);
+		float cc = dot(d1, r);
+		float denom = a * e - b * b;
+		float s = 0.0;
+		if (denom > 0.000001) {
+			s = clamp((b * f - cc * e) / denom, 0.0, 1.0);
+		}
+		float t = (b * s + f) / e;
+		if (t < 0.0) {
+			t = 0.0;
+			s = clamp(-cc / a, 0.0, 1.0);
+		} else if (t > 1.0) {
+			t = 1.0;
+			s = clamp((b - cc) / a, 0.0, 1.0);
+		}
+		vec3 c1 = light_pos + d1 * s;
+		vec3 c2 = A + d2 * t;
+		float dist = length(c1 - c2);
+		float radius = shadow_cap_r[i];
+		occ = max(occ, 1.0 - smoothstep(radius * 0.9, radius * 1.5, dist));
+	}
+	return occ;
+}
+
+void fragment() {
+	float occ = 0.0;
+	if (shadow_strength > 0.001 && shadow_cap_count > 0) {
+		occ = capsule_shadow_occlusion(shadow_light_pos, v_world_pos);
+	}
+	// 与背景压暗等效：bg 是 result *= mix(1, tint, occ·strength)。alpha 合成
+	// 无法逐通道匹配乘法压暗，用「黑色 + a = occ·strength·(1−tint 亮度)」
+	// 近似（tint 0.45/0.45/0.55 → 系数 0.55），视觉一致
+	ALBEDO = vec3(0.0);
+	ALPHA = clamp(occ * shadow_strength, 0.0, 1.0) * (1.0 - dot(shadow_tint, vec3(0.333)));
 }
 """
