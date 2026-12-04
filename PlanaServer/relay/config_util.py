@@ -8,14 +8,33 @@
 """
 import copy
 import json
+import os
 from pathlib import Path
 
 from relay.log_util import log
 
-CONFIG_PATH = Path(__file__).resolve().parent.parent / \
-    "configs" / "config.json"
+SERVER_DIR = Path(__file__).resolve().parent.parent      # .../PlanaServer
+CONFIG_PATH = SERVER_DIR / "configs" / "config.json"
+
+
+def resolve_config_path(value, default: str = "") -> Path | None:
+    """配置里的路径 -> 绝对路径。
+
+    相对路径一律按 PlanaServer 目录解析（与启动时的工作目录无关），"~/" 展开
+    到用户目录，绝对路径原样返回；值与默认值都为空时返回 None。config.json
+    里的路径类键（ardy.home / tts.* / digital.workspace_root ...）都走这里，
+    默认值因此可以写成仓库相对路径，换机器不用改。
+    """
+    text = str(value or "").strip() or str(default or "").strip()
+    if not text:
+        return None
+    path = Path(text).expanduser()
+    path = path if path.is_absolute() else SERVER_DIR / path
+    return Path(os.path.normpath(str(path)))   # 吃掉 ".." 等中段，输出干净绝对路径
+
 
 DEFAULTS = {
+
     # 统一中继服务器（server.py 监听地址）
     "relay": {
         "host": "0.0.0.0",
@@ -48,12 +67,18 @@ DEFAULTS = {
         "asr_denoise": True,
         "asr_denoise_strength": 0.8,
         "bgm_sample_rate": 48000,
-        "bgm_path": r"C:\Users\lemon\Desktop\BGM\優しさの記憶.m4a",
+        # 下行测试音频（/audio 的 bgm 测试链路）；空 = 不配置
+        "bgm_path": "",
     },
-    # GPT-SoVITS api_v2（服务器由用户自行启动，启动命令见仓库根 README.md）
+    # GPT-SoVITS api_v2（服务器由用户自行启动，启动命令见仓库根 README.md；
+    # 一键启动器按 home 找到它的 runtime/python.exe）
     "tts": {
         "api": "http://127.0.0.1:9880",
-        "ref_audio": r"E:\planatts\参考音频\NP0035_Work_Talk_5.ogg.wav",
+        # GPT-SoVITS 仓库目录（相对 PlanaServer）
+        "home": "third_party/GPT-SoVITS",
+        # 参考音频（决定音色）：自己准备一段几秒的干声；绝对路径，或相对
+        # GPT-SoVITS api_v2 工作目录的路径。空 = 未配置，合成会失败并提示
+        "ref_audio": "",
         "ref_text": "理解しました。 先生は今、 特にやるべきことがないのですね。 暇なのですね。",
         # text_lang：合成语言，同时决定对话模型的回复语言（日语参考音频能跨语言
         # 合成中文，不需要翻译步骤）
@@ -66,7 +91,8 @@ DEFAULTS = {
     },
     # ARDY 实时动作服务（ardy_api_server.py 独立进程）
     "ardy": {
-        "home": r"E:\ardy",
+        # ARDY 仓库目录（相对 PlanaServer；装在别处就填绝对路径）
+        "home": "third_party/ardy",
         # 模型昵称（registry）：soma = ARDY-SOMA-RP-30FPS-Horizon60（SOMA 直发）
         "model": "soma",
         "api_host": "127.0.0.1",
@@ -82,7 +108,7 @@ DEFAULTS = {
     # MotionBricks 实时动作服务（motionbrick_api_server.py 独立进程，计划见
     # motionbrick_plan.md；姿势驱动 inbetweening，idle/jog 行为映射到目标姿势）
     "motionbrick": {
-        "home": r"E:\motionbricks",
+        "home": "third_party/motionbricks",
         "api_host": "127.0.0.1",
         # 8766=ardy、8767=hand_tracker、8768=asr、8769=yolo，本服务用 8770
         "api_port": 8770,
@@ -171,15 +197,16 @@ DEFAULTS = {
     "digital": {
         "enabled": True,
         # dsh CLI：优先用 exe + cli.js 直调（无控制台窗口）；留空则自动探测
-        "dsh_exe": r"D:\Program Files\DeepseekHarness\DeepSeek Harness.exe",
-        "dsh_cli_js": (r"D:\Program Files\DeepseekHarness\resources\app.asar\dsh"
-                       r"\node_modules\@deepseek-ai\dsh-desktop-host\lib\cli.js"),
+        # （PATH 里的 dsh，或 DeepSeek Harness 的默认安装位置）
+        "dsh_exe": "",
+        "dsh_cli_js": "",
         "profile": "headless",
         "patch": "digital/dsh_profile.yml",
-        # 主仓库与独立工作区（她改代码只在 worktree 里，主仓库不受影响）
-        "repo": r"E:\PlanaClient",
+        # 主仓库与独立工作区（她改代码只在 worktree 里，主仓库不受影响）；
+        # 相对路径按 PlanaServer 解析，".." = 本仓库根目录
+        "repo": "..",
         "base_branch": "main",
-        "workspace_root": r"C:\Users\lemon\PlanaWork",
+        "workspace_root": "~/PlanaWork",
         "max_concurrent": 1,
         "task_timeout_sec": 900,
         "idle_timeout_sec": 180,
@@ -214,8 +241,9 @@ DEFAULTS = {
         "smtp_port": 465,
         # 收件轮询间隔（秒）；imaplib 无 IDLE，30s 对邮件对话足够
         "poll_sec": 30,
-        # 只接受白名单地址发来的邮件（From 可伪造，任务类邮件还要 task_token）
-        "allowlist": ["lemonqu@outlook.com"],
+        # 只接受白名单地址发来的邮件（From 可伪造，任务类邮件还要 task_token）；
+        # 为空时所有来信都被拒收，角色也无处发信
+        "allowlist": [],
         # 任务类邮件口令：主题或正文出现 #plana-<task_token> 才允许创建任务
         "task_token": "",
         "display_name": "普拉娜",

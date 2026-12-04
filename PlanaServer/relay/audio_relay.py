@@ -69,8 +69,8 @@ ASR_PENDING = {}
 # --- PC -> iPhone 测试音频 ---
 # 下行直接发 48kHz/16bit/stereo PCM（约 1.5Mbps），局域网带宽可忽略。
 BGM_SAMPLE_RATE = int(_config["audio"].get("bgm_sample_rate", 48000))
-BGM_PATH = str(_config["audio"].get(
-    "bgm_path", r"C:\Users\lemon\Desktop\BGM\優しさの記憶.m4a"))
+# 测试音频路径（config audio.bgm_path）：绝对路径或相对 PlanaServer；空 = 不配置
+BGM_PATH = str(_config["audio"].get("bgm_path", "") or "")
 # path -> 48k stereo s16 PCM bytes（编码前缓存）
 BGM_PCM_CACHE = {}
 

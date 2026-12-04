@@ -9,9 +9,9 @@ server.py 进程**不 import ultralytics**：本服务单独加载 YOLO，订阅
   GET  /snapshot  -> 最新一帧的检测 + 带编号框的标注图（base64 JPEG）
   POST /detect    -> 对请求体 JPEG 做纯 2D 检测（调试用；无深度/3D）
 
-启动（conda pro）：
-  python yolo_api.py
-默认加载 models/yolo/yolo26l.pt（本机已放好）；找不到时才按模型名自动下载。
+启动（uv 环境）：
+  uv run python yolo_api.py
+默认加载 models/yolo/yolo26l.pt（一键启动器会自动下载）；找不到时才按模型名自动下载。
 模型/端口/置信度等全部在 configs/config.json 的 yolo 段。
 
 检测框 -> 3D 的约定见 relay/yolo_geo.py：

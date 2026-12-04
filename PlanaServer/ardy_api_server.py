@@ -6,7 +6,7 @@
 HTTP 薄客户端（接口签名不变，ai_main 无感知）。
 
 职责：
-  1. 后台线程加载 ARDY SOMA 模型 + 本地 LLM2Vec 文本编码器（E:\ardy 教程 §3.2/§5.1）；
+  1. 后台线程加载 ARDY SOMA 模型 + 本地 LLM2Vec 文本编码器（ARDY 仓库教程 §3.2/§5.1）；
   2. 自回归循环生成动作窗（每窗 2s / 60 帧，§5.3），按墙钟对齐节奏；
   3. 作为 /control 客户端接入中继服务器（server.py），把每帧 23 驱动骨
      "T-pose→当前"世界增量 + 根位移 + 踝位置的 JSON 以 set_soma_frames 广播给
@@ -31,7 +31,7 @@ HTTP 薄客户端（接口签名不变，ai_main 无感知）。
 用法（与 server.py 分开的终端 / 进程）：
     python ardy_api_server.py
 配置（configs/config.json 的 ardy 段，relay/config_util.py 加载）：
-    home        ardy 仓库路径（默认 E:\ardy）
+    home        ardy 仓库路径（相对 PlanaServer；默认 third_party/ardy）
     model       模型昵称（默认 "soma" → ARDY-SOMA-RP-30FPS-Horizon60）
     api_host    HTTP 监听地址（默认 127.0.0.1）
     api_port    HTTP 端口（默认 8766）
@@ -53,11 +53,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import websockets
 
-from relay.config_util import load_config
+from relay.config_util import load_config, resolve_config_path
 from relay.log_util import log
 
 _ardy_cfg = load_config()["ardy"]
-ARDY_HOME = str(_ardy_cfg.get("home", r"E:\ardy"))
+ARDY_HOME = str(resolve_config_path(_ardy_cfg.get("home"), "third_party/ardy"))
 API_HOST = str(_ardy_cfg.get("api_host", "127.0.0.1"))
 API_PORT = int(_ardy_cfg.get("api_port", 8766))
 _relay_host = str(load_config()["relay"]["host"])

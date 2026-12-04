@@ -32,3 +32,9 @@ PlanaServer/latest.log
 PlanaServer/configs/config.json
 
 PlanaServer/state/
+
+# uv 环境 / 一键启动器
+.venv/
+PlanaServer/third_party/
+PlanaServer/_snap_*
+launcher-snapshot-*

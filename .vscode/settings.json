@@ -1,7 +1,0 @@
-{
-    "godotTools.editorPath.godot4": "e:\\PlanaClient\\PlanaServer\\engine\\Godot_v4.7.2-stable_win64.exe",
-    "files.readonlyInclude": {
-        "{**/.c4z/.extsrcs/*.PROTSYM.cbl,**/.c4z/.extsrcs/*.PROTSYM.listing}": true
-    },
-    "cmake.sourceDirectory": "E:/PlanaClient/PlanaServer/cloth_ext/godot-cpp"
-}

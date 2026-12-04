@@ -15,12 +15,13 @@ iOS 端 `ARReferenceImage` 的 `physicalWidth` 固定为 **0.18 m**，与 PDF �
 
 ## 2. 启动 YOLO 服务
 
-```bat
-conda activate pro
-cd E:\PlanaClient\PlanaServer
-pip install -r requirements-yolo.txt   :: 首次（本机已装 ultralytics 可跳过）
-python yolo_api.py
+```powershell
+cd PlanaServer
+uv sync --group yolo              # 首次（或直接用一键启动器勾选安装）
+uv run python yolo_api.py
 ```
+
+也可以直接双击仓库根的 `start.bat`，勾选「YOLO 检测依赖 / YOLO 权重」并在运行页启动。
 
 - 默认加载 `models/yolo/yolo26l.pt`（可把其他权重放这里，改
   `configs/config.json` 的 `yolo.model`）。
@@ -33,12 +34,11 @@ python yolo_api.py
 - 服务进程与 `server.py` 完全分离：`server.py` 只通过 HTTP 取结果，
   **不 import ultralytics / torch**。
 
-`server.py` 仍按仓库根目录启动（`config.json` 的 `memory_dir` 是
-`./PlanaServer/memory`）：
+`server.py` 在 `PlanaServer` 目录下启动（`memory_dir` 等相对路径按
+`PlanaServer/` 解析，从仓库根启动也一样能找到）：
 
-```bat
-cd E:\PlanaClient
-python PlanaServer\server.py
+```powershell
+uv run python PlanaServer\server.py
 ```
 
 健康检查：
@@ -74,12 +74,11 @@ curl http://127.0.0.1:8769/status
 
 ## 5. 联调脚本
 
-```bat
-cd E:\PlanaClient\PlanaServer
-python _test_world_memory.py     # 纯几何 + 实体合并单测，不需要手机/模型
-python yolo_api.py               # 终端 2
+```powershell
+cd PlanaServer
+uv run python _test_world_memory.py     # 纯几何 + 实体合并单测，不需要手机/模型
+uv run python yolo_api.py               # 终端 2
 
-cd E:\PlanaClient
-python PlanaServer\server.py     # 终端 1
-python PlanaServer\_test_yolo_pipeline.py  # 伪造一帧 /phone
+uv run python server.py                 # 终端 1（在 PlanaServer 下）
+uv run python _test_yolo_pipeline.py    # 伪造一帧 /phone
 ```

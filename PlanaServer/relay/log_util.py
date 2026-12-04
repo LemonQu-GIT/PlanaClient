@@ -18,7 +18,24 @@ from pathlib import Path
 
 from rich.console import Console
 
-console = Console()
+
+def _make_console() -> Console:
+    """日志控制台。
+
+    stdout 是管道（一键启动器的日志面板）时，rich 在 Windows 上会误判成
+    legacy 控制台（color_system=windows），走 Win32 API 写管道等于没有颜色。
+    启动器会给子进程设 PLANA_LOG_COLORS=1，这里显式用 truecolor + 强制终端，
+    让 ANSI 原样写进管道，由日志面板解析上色；普通终端里保持自动检测。
+    """
+    if os.environ.get("PLANA_LOG_COLORS") == "1":
+        # legacy_windows=False 必须显式给：rich 在 Windows 上若自判 legacy
+        # 且 stdout 是 fd 1，会改走 Win32 控制台 API（管道里等于没颜色）
+        return Console(color_system="truecolor", force_terminal=True,
+                       legacy_windows=False)
+    return Console()
+
+
+console = _make_console()
 
 LOG_PATH = Path(__file__).resolve().parent.parent / "latest.log"
 

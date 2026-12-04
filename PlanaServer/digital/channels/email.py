@@ -305,9 +305,9 @@ class EmailChannel:
             context.get("message_id", ""), context.get("references", ""))
 
     async def send_mail(self, subject: str, body: str) -> bool:
-        """主动给老师写信（默认发给白名单第一个地址，也就是 LemonQu）。
+        """主动给老师写信（默认发给白名单第一个地址）。
 
-        由大脑的 mail 行为调用；正文已经由对话模型用普拉娜的口吻写好。
+        由大脑的 mail 行为调用；正文已经由对话模型用角色自己的口吻写好。
         """
         if not self.allowlist:
             self.journal.record("mail", "发信失败", "allowlist 为空", status="error")

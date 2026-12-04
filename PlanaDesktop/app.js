@@ -31,6 +31,11 @@ let lastJournalId = "";
 let lastSignature = "";
 let lastChatCount = -1;
 let lastChatShell = "";
+// ---------------------------------------------------------------- 我的资料 ----
+// 用户名与头像存在 PlanaServer/state/profile.json（GET/POST /api/profile），
+// 头像文件复用既有的 /api/upload 存进 state/uploads/。空值 = 前端兜底显示。
+let profile = { name: "", avatar: "" };
+let profileStamp = 0; // 变更计数：消息区的 renderKey 带上它，头像/名字改完立即重画
 // 当前会话里已经上过屏的消息（新消息才播"从下面弹入"的动画）
 let chatSeenKeys = new Set();
 let typingTimer = null;
@@ -135,6 +140,46 @@ function characterInfo(characterId) {
       ? avatar
       : `./assets/${avatar}`,
   };
+}
+
+function userName() {
+  return (profile.name || "").trim() || "老师";
+}
+
+function userAvatarUrl() {
+  const value = String(profile.avatar || "");
+  return value.startsWith("uploads/") ? `/media/${value}` : "";
+}
+
+function applyProfile() {
+  const img = $("#user-avatar");
+  const initial = $("#user-initial");
+  const url = userAvatarUrl();
+  if (img) {
+    if (url) {
+      img.src = url;
+      img.hidden = false;
+      if (initial) initial.hidden = true;
+    } else {
+      img.removeAttribute("src");
+      img.hidden = true;
+      if (initial) initial.hidden = false;
+    }
+  }
+  if (initial) initial.textContent = userName().charAt(0).toUpperCase() || "?";
+  const label = $("#user-name");
+  if (label) label.textContent = userName();
+  profileStamp += 1;
+}
+
+async function loadProfile() {
+  try {
+    const data = await api("/api/profile");
+    profile = { name: String(data.name || ""), avatar: String(data.avatar || "") };
+  } catch (error) {
+    /* 桌面网关不可达时保持兜底显示 */
+  }
+  applyProfile();
 }
 
 function conversationList() {
@@ -379,7 +424,24 @@ function bubble(message, { showAvatar = true, showName = true, characterId } = {
   const article = document.createElement("article");
   article.className = `message ${isUser ? "user" : "assistant"}`;
   article.dataset.character = isUser ? "teacher" : info.id;
-  if (!isUser) {
+  if (isUser) {
+    // 用户消息：右侧头像（没设头像就显示名字首字的圆形占位）
+    if (showAvatar) {
+      const url = userAvatarUrl();
+      if (url) {
+        const avatar = document.createElement("img");
+        avatar.className = "message-avatar";
+        avatar.src = url;
+        avatar.alt = userName();
+        article.append(avatar);
+      } else {
+        const initial = document.createElement("span");
+        initial.className = "message-avatar user-initial";
+        initial.textContent = userName().charAt(0).toUpperCase() || "?";
+        article.append(initial);
+      }
+    }
+  } else {
     if (showAvatar) {
       const avatar = document.createElement("img");
       avatar.className = "message-avatar";
@@ -468,6 +530,120 @@ function showSuperWarning() {
     overlay.remove();
     markSuperWarningSeen();
     enableSuperMode();
+  });
+}
+
+// ---------------------------------------------------------------- 我的资料 ----
+
+function showProfileEditor() {
+  const draft = { avatar: String(profile.avatar || "") };
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.innerHTML = `<div class="modal-card" role="dialog" aria-modal="true">
+    <h3>我的资料</h3>
+    <div class="profile-row">
+      <span class="profile-preview-box">
+        <img class="profile-preview" id="profile-preview" alt="头像预览" hidden />
+        <span class="profile-preview user-initial" id="profile-preview-initial" aria-hidden="true"></span>
+      </span>
+      <div class="profile-fields">
+        <input class="profile-input" id="profile-name-input" maxlength="24"
+          placeholder="怎么称呼你（侧栏与聊天里显示）" aria-label="用户名" />
+        <div class="profile-actions-row">
+          <button type="button" class="mini-button" data-avatar>选择头像图片</button>
+          <button type="button" class="mini-button" data-clear-avatar hidden>移除头像</button>
+        </div>
+      </div>
+    </div>
+    <p class="modal-warn">资料只保存在本机（PlanaServer/state/）。头像支持 png / jpg / webp / gif，最大 12MB。</p>
+    <div class="modal-actions">
+      <button class="mini-button" data-cancel>取消</button>
+      <button class="mini-button approve" data-save>保存</button>
+    </div>
+    <input type="file" id="profile-file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+  </div>`;
+  document.body.append(overlay);
+
+  const previewImg = $("#profile-preview", overlay);
+  const previewInitial = $("#profile-preview-initial", overlay);
+  const clearButton = $("[data-clear-avatar]", overlay);
+  const refreshPreview = () => {
+    const url = draft.avatar.startsWith("uploads/")
+      ? `/media/${draft.avatar}`
+      : "";
+    if (url) {
+      previewImg.src = url;
+      previewImg.hidden = false;
+      previewInitial.hidden = true;
+      clearButton.hidden = false;
+    } else {
+      previewImg.removeAttribute("src");
+      previewImg.hidden = true;
+      previewInitial.hidden = false;
+      clearButton.hidden = true;
+    }
+  };
+  previewInitial.textContent = userName().charAt(0).toUpperCase() || "?";
+  $("#profile-name-input", overlay).value = userName();
+  refreshPreview();
+
+  overlay.addEventListener("click", (event) => {
+    if (event.target === overlay) overlay.remove();
+  });
+  $("[data-cancel]", overlay).addEventListener("click", () => overlay.remove());
+  $("[data-avatar]", overlay).addEventListener(
+    "click",
+    () => $("#profile-file", overlay).click(),
+  );
+  clearButton.addEventListener("click", () => {
+    draft.avatar = "";
+    refreshPreview();
+  });
+  $("#profile-file", overlay).addEventListener("change", async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) return;
+    if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type)) {
+      toast("仅支持 png / jpg / webp / gif");
+      return;
+    }
+    if (file.size > 12 * 1024 * 1024) {
+      toast("图片太大（上限 12MB）");
+      return;
+    }
+    try {
+      const response = await fetch("/api/upload", {
+        method: "POST",
+        headers: {
+          "Content-Type": file.type || "application/octet-stream",
+          "X-Filename": encodeURIComponent(file.name || "avatar.png"),
+        },
+        body: await file.arrayBuffer(),
+      });
+      const data = await response.json();
+      if (!data.ok) throw new Error(data.error || "upload failed");
+      draft.avatar = data.image;
+      refreshPreview();
+      toast("头像已上传，点保存生效");
+    } catch (error) {
+      toast("上传失败：PlanaDesktop 网关没在运行？");
+    }
+  });
+  $("[data-save]", overlay).addEventListener("click", async () => {
+    const name = $("#profile-name-input", overlay).value.trim().slice(0, 24);
+    try {
+      await api("/api/profile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, avatar: draft.avatar }),
+      });
+      profile = { name, avatar: draft.avatar };
+      applyProfile();
+      overlay.remove();
+      toast("资料已保存");
+    } catch (error) {
+      toast("保存失败：PlanaDesktop 网关没在运行？");
+    }
   });
 }
 
@@ -1244,7 +1420,7 @@ function renderChatMessages() {
   const tail = chat.length ? messageKey(chat[chat.length - 1]) : "";
   // 会话/条数/最后一条/谁在打字 任一变就重画。只比条数不行：聊天记录到了
   // 240 条上限后，新消息进来会挤掉最旧的一条，条数不变 → 新消息不显示。
-  const renderKey = `${activeConversation}|${chat.length}|${tail}|${typing.join(",")}`;
+  const renderKey = `${activeConversation}|${chat.length}|${tail}|${typing.join(",")}|${profileStamp}`;
   if (renderKey === lastChatCount) return;
   lastChatCount = renderKey;
   const pinned = box.scrollTop + box.clientHeight >= box.scrollHeight - 40;
@@ -1953,6 +2129,7 @@ $("#window-minimize").addEventListener("click", () =>
 $("#window-maximize").addEventListener("click", () =>
   windowAction("toggle_maximize"),
 );
+$("#profile-edit").addEventListener("click", showProfileEditor);
 
 const windowDragHandle = $(".window-title");
 let windowDragCandidate = null,
@@ -2215,6 +2392,8 @@ systemTheme.addEventListener?.("change", () => {
 });
 applyTheme();
 
+applyProfile();   // 先用兜底值渲染侧栏，资料读回来后再刷新
+loadProfile();
 loadStickers();
 poll();
 setInterval(poll, 1500);

@@ -14,8 +14,8 @@ r"""MotionBricks 实时动作生成独立服务器（SOMA 直发版）。
     → player.generate（context=实际播放过的最后 4 帧 → 接龙天然无跳变）
     → 30Hz sample + record_pose → 连续性审计（新块首帧 root 与已播 root 的距离）
 
-用法（必须用 motionbricks 的 uv venv 解释器，见 motionbrick_plan.md 第三节）：
-    E:\motionbricks\.venv\Scripts\python.exe motionbrick_api_server.py
+用法（必须用 motionbricks 自带环境里的解释器，见 motionbrick_plan.md 第三节）：
+    <motionbricks>/.venv/Scripts/python.exe motionbrick_api_server.py
 HTTP API（默认 127.0.0.1:8770；8766=ardy、8767=hand_tracker、8768=asr、8769=yolo）：
     GET  /status   -> {"ready","enabled","behavior","generations","capture_frames",
                        "tick_fps","outbox",...}（tick_fps 应≈send_fps，低于 26 会记 WARNING）
@@ -36,10 +36,13 @@ HTTP API（默认 127.0.0.1:8770；8766=ardy、8767=hand_tracker、8768=asr、87
 """
 
 import os
+from pathlib import Path
 
-# 必须在 import warp 之前：C 盘满，内核/JIT 缓存一律定向 E 盘（见 c-drive 约定）
-os.environ.setdefault("WARP_CACHE_PATH", r"E:\.warp-cache")
-os.environ.setdefault("CUDA_CACHE_PATH", r"E:\.cuda-cache")
+# 必须在 import warp 之前：内核/JIT 缓存默认落在仓库的 state/cache/ 下（与仓库
+# 同盘，不占系统盘）；已经设置过环境变量的不覆盖
+_CACHE_DIR = Path(__file__).resolve().parent / "state" / "cache"
+os.environ.setdefault("WARP_CACHE_PATH", str(_CACHE_DIR / "warp"))
+os.environ.setdefault("CUDA_CACHE_PATH", str(_CACHE_DIR / "cuda"))
 
 import asyncio
 import json
@@ -51,11 +54,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 import websockets
 
-from relay.config_util import load_config
+from relay.config_util import load_config, resolve_config_path
 from relay.log_util import log
 
 _mb_cfg = load_config().get("motionbrick", {})
-MB_HOME = str(_mb_cfg.get("home", r"E:\motionbricks"))
+MB_HOME = str(resolve_config_path(_mb_cfg.get("home"), "third_party/motionbricks"))
 API_HOST = str(_mb_cfg.get("api_host", "127.0.0.1"))
 API_PORT = int(_mb_cfg.get("api_port", 8770))
 SEND_FPS = float(_mb_cfg.get("send_fps", 30.0))

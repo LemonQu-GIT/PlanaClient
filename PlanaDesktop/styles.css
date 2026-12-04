@@ -313,3 +313,31 @@ body{display:block;background:#fff}.app-shell{width:100vw;height:100vh;max-width
 
 /* 左上角窗口标题（2026-10-31）：单独保留原来的 DM Sans 观感，不跟全局苹方 */
 .window-title{font-family:"DM Sans","Noto Sans SC",sans-serif}
+
+/* ---------------------------------------------------------------- 我的资料 ----
+   侧栏底部"我的资料"（用户名 + 头像，见 app.js showProfileEditor）与用户
+   消息气泡的右侧头像。没设头像时用名字首字的圆形占位（.user-initial）。 */
+.user-initial{display:inline-grid;place-items:center;background:var(--blue-soft);color:var(--blue);font-weight:700;user-select:none}
+.settings-button.profile-button{cursor:pointer}
+.settings-button.profile-button svg{width:17px;height:17px}
+.message.user{padding-right:43px}
+.message.user .message-avatar{left:auto;right:0}
+.profile-row{display:flex;align-items:center;gap:14px;margin:4px 0 12px}
+.profile-preview-box{position:relative;width:52px;height:52px;flex:none}
+.profile-preview{width:52px;height:52px;border-radius:50%;object-fit:cover;background:var(--blue-soft)}
+.profile-preview.user-initial{font-size:20px}
+.profile-fields{flex:1;min-width:0;display:flex;flex-direction:column;gap:8px}
+.profile-input{height:34px;border:1px solid #e6e9ee;border-radius:9px;padding:0 10px;font-size:12px;outline:0;background:#fff;color:var(--ink)}
+.profile-input:focus{border-color:#d9dee8;box-shadow:0 3px 10px rgba(32,42,60,.1)}
+.profile-actions-row{display:flex;gap:8px}
+.profile-actions-row .mini-button{font-size:10px;padding:6px 10px}
+:root[data-theme="dark"] .profile-input{background:#222222;border-color:#333333;color:var(--ink)}
+:root[data-theme="dark"] .profile-input:focus{border-color:#4a4a4a;box-shadow:none}
+:root[data-theme="dark"] .user-initial{background:#2a2a2a;color:#e6e6e6}
+@media(max-width:660px){
+  .message.user{padding-right:34px}
+  .profile-button{display:none!important}
+}
+/* hidden 属性必须压过 .user-initial 的 display（作者样式优先于 UA 的
+   [hidden]{display:none}：不补这条，设了头像后首字占位还会露出来） */
+.user-avatar[hidden],.user-initial[hidden]{display:none}

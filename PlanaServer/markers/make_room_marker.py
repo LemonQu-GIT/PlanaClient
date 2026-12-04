@@ -5,7 +5,7 @@
   markers/plana_room_marker_a4.pdf     A4 打印页（标记 180mm + 100mm 校验尺）
   PlanaClient/Assets.xcassets/PlanaRoomMarker.imageset/plana_room_marker.png
 
-用法（conda pro）：
+用法：
   python PlanaServer/markers/make_room_marker.py
 打印：A4、缩放选“100% / 实际大小”，打印后用尺子量页面下方校验尺是否 100mm。
 标记贴好后不要再移动；它的中心就是房间坐标原点。
@@ -19,7 +19,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent.parent                      # E:\PlanaClient
+ROOT = HERE.parent.parent                      # 仓库根目录
 ASSET_DIR = ROOT / "PlanaClient" / "Assets.xcassets" / "PlanaRoomMarker.imageset"
 
 SIZE = 2048

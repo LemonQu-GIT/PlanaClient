@@ -58,11 +58,15 @@ PlanaClient/
 │  └─ Models/                 #   传感器帧数据模型
 ├─ PlanaClient.xcodeproj      # Xcode 工程（GitHub Actions 用它出 IPA）
 ├─ PlanaDesktop/              # 桌面聊天窗（独立进程，pywebview + WebView2）
-│  ├─ server.py               #   本地 HTTP 网关 + 无边框窗（/api/state /api/journal /api/memory /api/command）
+│  ├─ desktop.py              #   本地 HTTP 网关 + 无边框窗（/api/state /api/journal /api/memory /api/profile /api/command）
 │  └─ index.html / app.js / styles.css / assets/
+├─ start.bat                  # 一键启动器入口（安装依赖/模型 + 一键运行）
 ├─ PlanaModel/                # 角色模型的 Blender 源文件（不入库）
 ├─ PlanaServer/               # PC 端
 │  ├─ server.py               #   统一中继服务器（8765，总入口）
+│  ├─ run_launcher.py         #   启动器入口（纯标准库 TUI；launcher/ 里是 ui/tasks/runner/app）
+│  ├─ pyproject.toml          #   uv 依赖清单（组件组：gpu/asr/yolo/hands/desktop/dev）
+│  ├─ uv.lock                 #   锁定版本（默认清华 PyPI 镜像；torch 走 pytorch cu126 索引）
 │  ├─ ai_main.py              #   AI 装配入口（AgentRuntime + 现实身体并行；随 server.py 拉起）
 │  ├─ runtime/                #   AgentRuntime：状态/日志/在场/输出路由/命令箱/数字身体调度
 │  ├─ embodiment/             #   现实身体：brain（大脑循环）+ actions（说话/表情/动作）+ perceive（眼睛）
@@ -85,9 +89,28 @@ PlanaClient/
 │  ├─ markers/                #   房间标记（A4 PDF/PNG + 生成脚本）
 │  ├─ godot_ar/               #   Godot 4 AR 渲染工程（含 scene.glb 模型）
 │  ├─ cloth_ext/              #   布料 C++ GDExtension 源码（ClothSolver）
-│  └─ engine/                 #   Godot 4.7.2 可执行文件（自行下载，不入库）
+│  ├─ third_party/            #   ARDY / GPT-SoVITS 等外部仓库（不入库）
+│  └─ engine/                 #   Godot 4.7.2 可执行文件（一键启动器自动下载，不入库）
 └─ .github/workflows/         # iOS IPA 构建工作流（release.conf 控制发布）
 ```
+
+## 环境与依赖（uv）
+
+Python 依赖全部由 uv 管理：`PlanaServer/pyproject.toml` 声明组件组，`uv.lock` 锁定版本。默认索引是清华 PyPI 镜像（`pypi.tuna.tsinghua.edu.cn`），torch/torchvision 走 pytorch 官方 `cu126` 索引（PyPI 只有 CPU 版）。
+
+| 组件组 | 内容 | 对应服务 |
+|---|---|---|
+| （基础依赖） | websockets / numpy / opencv / rich / openai / av / soxr | `server.py`、桌面桥 |
+| `gpu` | torch + torchvision（CUDA 12.6） | ARDY / ASR / YOLO 的 GPU 推理 |
+
+torch/torchvision 的 CUDA 轮子从 pytorch 官方 `cu126` 索引获取；国内直连很慢（实测 ~250KB/s），一键启动器的 GPU 安装项会先从**阿里云镜像**（`mirrors.aliyun.com/pytorch-wheels/cu126`，15MB/s）按 uv.lock 的锁定版本预取，再用 `uv pip install --no-deps` 装进 venv，并从锁文件读出 torch 的运行依赖、只补缺的那几个（清华源）。asr/yolo 组会传递依赖 torch，因此这些组的 `uv sync` 统一带 `--no-install-package torch --no-install-package torchvision`，torch 只由上面的预取流程负责（无 N 卡时改装 PyPI 的 CPU 版）。
+| `asr` | qwen-asr（钉 transformers 4.57.6）、modelscope、noisereduce、fastapi | `asr_api.py` |
+| `yolo` | ultralytics、fastapi | `yolo_api.py` |
+| `hands` | mediapipe | `hand_tracker.py` |
+| `desktop` | pywebview（仅 Windows） | `PlanaDesktop/desktop.py` |
+| `dev` | scons（构建 GDExtension 用，默认不装） | `cloth_ext` / `jpeg_ext` |
+
+一键启动器（仓库根 `start.bat` → `PlanaServer/run_launcher.py`）是纯标准库 TUI：安装页 = 上述组件组 + Godot/模型权重/扩展 DLL 的下载与构建，运行页按依赖顺序拉起进程并用左侧列表切换分进程日志。缓存与 uv 管理的解释器放在 `PlanaServer/state/cache/uv{,-python}`（可被 `UV_CACHE_DIR` / `UV_PYTHON_INSTALL_DIR` 覆盖）。配置里的路径类键（`ardy.home`、`tts.home`、`digital.repo` …）相对路径一律按 `PlanaServer/` 解析（`relay/config_util.py: resolve_config_path`），默认值因此可以写成仓库相对路径。
 
 ## 配置参考
 
@@ -118,7 +141,8 @@ PlanaClient/
 | 键 | 默认值 | 说明 |
 |---|---|---|
 | `tts.api` | `http://127.0.0.1:9880` | GPT-SoVITS api_v2 地址 |
-| `tts.ref_audio` / `tts.ref_text` | （日语参考音频） | 参考音频路径与转写（决定音色） |
+| `tts.home` | `third_party/GPT-SoVITS` | GPT-SoVITS 仓库目录（相对 PlanaServer；一键运行从这里拉起 api_v2） |
+| `tts.ref_audio` / `tts.ref_text` | （空） | 参考音频与转写（决定音色；空 = 未配置，合成失败会提示） |
 | `tts.ref_lang` | `ja` | 参考音频语言 |
 | `tts.text_lang` | `zh` | 合成语言，**同时决定对话模型的回复语言** |
 | `tts.gpt_model` / `tts.sovits_model` | （Plana 权重） | 相对 api_v2 工作目录，首次合成时热加载 |
@@ -128,7 +152,7 @@ PlanaClient/
 
 | 键 | 默认值 | 说明 |
 |---|---|---|
-| `ardy.home` | `E:\ardy` | ARDY 仓库路径 |
+| `ardy.home` | `third_party/ardy` | ARDY 仓库路径（相对 PlanaServer，可填绝对路径） |
 | `ardy.api_host` / `.api_port` | `127.0.0.1` / `8766` | HTTP API 监听 |
 | `ardy.idle_prompt` / `ardy.talk_prompt` | （英文待机/说话描述） | 待机与说话时的动作 prompt（LLM2Vec 英文最佳） |
 | `ardy.motion_choreography` | `true` | 是否启动空闲随机动作编排 |
@@ -180,7 +204,7 @@ PlanaClient/
 | `email.plana_email` / `.plana_password` | （空） | 普拉娜的邮箱与 IMAP/SMTP 授权码（每角色一个 `*_email`/`*_password` 键） |
 | `email.imap_host` / `.smtp_host` | `imap.qq.com` / `smtp.qq.com` | 服务器 |
 | `email.poll_sec` | `30` | 收件轮询间隔 |
-| `email.allowlist` | `['lemonqu@outlook.com']` | 只接受这些地址的来信 |
+| `email.allowlist` | `[]` | 只接受这些地址的来信（空 = 全部拒收，角色也无处发信） |
 | `email.task_token` | （空） | 任务类邮件口令：主题/正文需含 `#plana-<token>` |
 | `email.max_outbound_per_hour` | `6` | 主动发信每小时上限 |
 
@@ -190,9 +214,9 @@ PlanaClient/
 |---|---|---|
 | `desktop.enabled` / `.heartbeat_sec` | `true` / `30` | 桌面状态桥与心跳超时 |
 | `digital.enabled` | `true` | 数字身体总开关 |
-| `digital.dsh_exe` / `.dsh_cli_js` | （DeepSeek Harness 路径） | dsh 可执行与 CLI 入口 |
-| `digital.repo` / `.base_branch` | 仓库路径 / `main` | 主仓库与基线分支（PR 目标） |
-| `digital.workspace_root` | `C:\Users\<你>\PlanaWork` | 任务 worktree 工作区根目录 |
+| `digital.dsh_exe` / `.dsh_cli_js` | （空 = 自动探测） | dsh 可执行与 CLI 入口（PATH 里的 dsh、`DSH_HOME`、或 DeepSeek Harness 默认安装位置） |
+| `digital.repo` / `.base_branch` | `..` / `main` | 主仓库（相对 PlanaServer）与基线分支（PR 目标） |
+| `digital.workspace_root` | `~/PlanaWork` | 任务 worktree 工作区根目录 |
 | `digital.max_concurrent` / `.task_timeout_sec` | `1` / `900` | 任务串行度与单任务超时 |
 | `digital.daily_token_budget` | `{"Plana": 400000, "Arona": 400000}` | 每角色每日 token 预算（超了只收观察类任务） |
 | `digital.self_initiated` | `enabled/daily_tasks/quiet_hours` | 自发任务开关、每日数量、静默时段 |
@@ -252,7 +276,7 @@ Godot 还会上报 `model_pos`（模型发声点世界坐标，约 10 Hz，驱�
 - 源码：`PlanaServer/cloth_ext/`（`SConstruct` + `src/`）；产物：`godot_ar/bin/libplana_cloth.windows.editor.x86_64.dll` + `plana_cloth.gdextension`
 - 工具链、godot-cpp 上游与构建产物不进库（见根 `.gitignore`）
 
-**构建**：依赖 scons（`pip install scons`）+ MinGW-w64 GCC 16+（[mingw-builds](https://github.com/niXman/mingw-builds-binaries/releases)，选 `x86_64-*-posix-seh-*`）。工具链三选一：解压到 `cloth_ext/mingw64/`；或设环境变量 `CLOTH_MINGW_BIN` 指向其 `bin`；或加入 `PATH`。
+**构建**：依赖 scons（`pip install scons` 或 `uv sync --group dev`）+ MinGW-w64 GCC 16+（[mingw-builds](https://github.com/niXman/mingw-builds-binaries/releases)，选 `x86_64-*-posix-seh-*`）。工具链三选一：解压到 `cloth_ext/mingw64/`；或设环境变量 `CLOTH_MINGW_BIN` 指向其 `bin`；或加入 `PATH`。一键启动器的「Godot 扩展 DLL」安装项会自动完成下面两步（检测到 g++ 时才默认可用）。
 
 ```bash
 # Git Bash，cloth_ext 目录下

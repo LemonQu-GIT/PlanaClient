@@ -1,0 +1,79 @@
+# PlanaServer Python 依赖（uv 管理）。
+#
+# 常用命令（在 PlanaServer/ 下执行）：
+#   uv sync                 安装全部默认组件（= 一键启动器"服务端依赖"的子集）
+#   uv sync --no-group gpu  不装 CUDA 版 torch（无 N 卡时；ultralytics 会回退
+#                           自动从 PyPI 拉 CPU 版）
+#   uv run python server.py 在环境里运行任意脚本
+#   uv lock --upgrade       刷新锁定版本
+#
+# 组件拆分（一键启动器的安装界面按这个分组勾选，默认全选）：
+#   gpu     CUDA 12.6 版 torch/torchvision（pytorch 官方索引）
+#   asr     Qwen3-ASR 语音识别（asr_api.py；qwen-asr 把 transformers 钉在
+#           4.x，需要 transformers 5.x 的项目请分开环境）
+#   yolo    YOLO 检测（yolo_api.py）
+#   hands   MediaPipe 手部追踪（hand_tracker.py）
+#   desktop PlanaDesktop 桌面窗（pywebview，仅 Windows）
+#   dev     scons（构建布料/快速 JPEG 的 GDExtension DLL 时才需要）
+[project]
+name = "plana-server"
+version = "0.1.0"
+description = "PlanaClient PC 端：统一中继、AI 主循环与各推理服务"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "websockets>=12.0",
+    "numpy>=1.26,<2.3",
+    "opencv-python>=4.9",
+    "rich>=13.0",
+    "openai>=1.40",
+    "requests>=2.31",
+    # 音频链路：PyAV 解码 + soxr 重采样（relay/audio_relay.py、tts_client.py）
+    "av>=12.0",
+    "soxr>=0.3",
+]
+
+[dependency-groups]
+gpu = [
+    "torch>=2.6",
+    "torchvision>=0.21",
+]
+asr = [
+    "qwen-asr>=0.0.6",
+    # qwen-asr 声明的版本带钉子；显式写出来防止将来放宽后被带偏
+    "transformers>=4.50,<5",
+    "modelscope>=1.20",
+    "noisereduce>=3.0",
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+]
+yolo = [
+    "ultralytics>=8.3",
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+]
+hands = [
+    "mediapipe>=1.0",
+]
+desktop = [
+    "pywebview>=5.0; sys_platform == 'win32'",
+]
+dev = [
+    "scons>=4.5",
+]
+
+# 默认走清华 PyPI 镜像（国内速度稳定；海外用户可自行换成 pypi.org）。
+# torch 走 pytorch 官方的 CUDA 12.6 索引（PyPI 上只有 CPU 版，镜像也不收）；
+# 其余包不受影响（explicit = true）。
+[[tool.uv.index]]
+name = "tuna"
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu126" }]
+torchvision = [{ index = "pytorch-cu126" }]

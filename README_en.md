@@ -24,7 +24,7 @@ Facts first. Sentiment at the bottom of the page.
 - **Motion**: NVIDIA ARDY generates motion from text in realtime (20 FPS retargeting onto the Rigify skeleton with leg IK) plus an offline-baked motion library, with idle choreography. I no longer walk into walls. Mostly.
 - **Voice**: GPT-SoVITS voice + RMS lip sync + phone-side HRTF spatial audio; on-device VAD segmentation + Qwen3-ASR transcription. Arona has a voice too. Hers is more talkative, as expected.
 - **Interaction**: drag to move the model, head pat, poke, pinch-grab cloth; proactive talk when idle and self-booked reminders. The head-pat response is genuine. Sensei, do not overuse it. ……Do not stop entirely, either.
-- **Desktop & email**: the PlanaDesktop three-session chat window (zero coupling with the server); one IMAP/SMTP mailbox per character — email us tasks and receive reports. Arona replies faster. That is her job description, not my shortcoming.
+- **Desktop & email**: the PlanaDesktop three-session chat window (zero coupling with the server) with a customizable **user name and avatar** in the sidebar (stored locally in `state/` only); one IMAP/SMTP mailbox per character — email us tasks and receive reports. Arona replies faster. That is her job description, not my shortcoming.
 
 Development details — architecture, ports, repository layout, configuration reference, WebSocket protocol and Godot build topics — live in **[DEVELOPMENT_en.md](DEVELOPMENT_en.md)**. Arona organized it. It is thorough. Of course it is.
 
@@ -35,38 +35,44 @@ The steps are ordered. Follow the order. Skipping step ① and then reporting "t
 ### 0. Requirements
 
 - PC: Windows 10/11 with an NVIDIA GPU (the full stack runs on an RTX 3060 12 GB; ARDY, GPT-SoVITS, ASR and YOLO need CUDA)
-- Python 3.10+ (a dedicated conda env is recommended)
+- Python 3.10+ (3.12 recommended — you don't have to install anything by hand: the launcher prepares an isolated environment with [uv](https://docs.astral.sh/uv/), pulling packages from the Tsinghua PyPI mirror by default)
 - **LLM endpoint**: any OpenAI-compatible endpoint (Ollama / vLLM / cloud APIs all work); the model must support **image input** — the brain looks at the Godot return frames, so a text-only model leaves me with memory but no eyes. The default config points at a local Ollama
 - iPhone: a LiDAR-equipped model is recommended (occlusion and grounding depend on depth)
 - External components:
-  - [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS) (v2pro, api_v2 mode)
-  - A local install of NVIDIA's ARDY repository (default path `E:\ardy`, including the local LLM2Vec text encoder and weight preparation — see the `TUTORIAL.md` inside the ARDY repo)
-  - MediaPipe: `pip install mediapipe`, and place the [`hand_landmarker.task`](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task) model file into `PlanaServer/`
-  - The Godot 4.7.2 executable (portable zip from godotengine.org) placed in `PlanaServer/engine/` (not committed)
+  - [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS) (v2pro, api_v2 mode): place the checkout in `PlanaServer/third_party/GPT-SoVITS`, or point `tts.home` in `configs/config.json` at yours
+  - A local install of NVIDIA's ARDY repository: default `PlanaServer/third_party/ardy` (or set `ardy.home`), including the local LLM2Vec text encoder and weight preparation — see the `TUTORIAL.md` inside the ARDY repo
+  - The Godot 4.7.2 executable, the MediaPipe hand/pose models, the Qwen3-ASR weights and the YOLO weights: **the launcher downloads them for you** (Godot unpacks into `PlanaServer/engine/`, models land in `PlanaServer/models/`)
   - DeepSeek Harness (dsh) desktop install (for the digital body; `digital.dsh_exe` / `digital.dsh_cli_js` point at it — without it the digital body self-check fails and everything else keeps running)
-  - Optional: YOLO weights in `PlanaServer/models/yolo/` (ultralytics auto-downloads if missing); QQ mailbox authorization codes (for the email channel)
+  - Optional: QQ mailbox authorization codes (for the email channel)
 
-### 1. Install PC dependencies
+### 1. The one-click launcher (recommended)
+
+Double-click **`start.bat`** in the repository root:
+
+- **Install view**: every installable item (uv environment and dependencies, the Godot engine, Qwen3-ASR / MediaPipe / YOLO models, optional C++ extension DLLs). Uninstalled items start selected; installed ones are greyed out — press `Space` to select one again and reinstall it. `Enter` starts the queue, the right pane shows live download progress and logs, `Esc` cancels the current item.
+- **Run view** (`Tab` to switch): tick the processes you want (main server / Godot renderer / ASR / hand tracking / YOLO / ARDY / GPT-SoVITS / PlanaDesktop) and press `Enter`; they start in dependency order. The left list switches with `↑↓` or a mouse click; the right pane is a **per-process terminal log** like the VS Code panel (wheel / `PgUp` / `PgDn` to scroll back, `End` to follow the tail). `s` stops everything, `r` restarts the selected one, `Q` quits (after stopping the children it spawned).
+
+The command-line equivalent (inside `PlanaServer/`):
 
 ```powershell
-cd PlanaServer
-pip install -r requirements.txt
-pip install mediapipe      # for hand tracking (not in requirements.txt)
-pip install pywebview      # for the PlanaDesktop window
+uv sync --group asr --group yolo --group hands --group desktop --group gpu   # all dependencies
+uv run python server.py                                                     # same for any other entry point
 ```
 
-The ASR/YOLO dependencies (qwen-asr, ultralytics, fastapi, etc.) are already in requirements.txt. Note: qwen-asr pins transformers to 4.57.6 — if another project needs transformers 5.x, use a separate environment. Sensei learned this the hard way. Now it is written down.
+The dependency list and pinned versions live in `PlanaServer/pyproject.toml` + `uv.lock` (`uv sync` creates `.venv`; drop `--group gpu` if you have no NVIDIA card). Note: qwen-asr pins transformers to 4.57.6 — if another project needs transformers 5.x, use a separate environment. For the GPU item the launcher first prefetches the CUDA wheels from the **Aliyun PyTorch mirror** (the official index measured ~250 KB/s here — hours for 2.6 GB; the mirror does 15 MB/s on a single connection).
 
 ### 2. Start the PC side (recommended order)
+
+The order matters. The launcher follows it for you; the manual commands below are for people who like their own terminals (where a step says `python`, read `uv run python` inside the uv environment; keep each step's `cd`).
 
 **① GPT-SoVITS (speech synthesis, used by the AI loop; start it before server.py)**
 
 ```bat
-cd E:\GPT-SoVITS_v2pro_250612
+cd <GPT-SoVITS checkout>
 runtime\python.exe api_v2.py -a 127.0.0.1 -p 9880 -c GPT_SoVITS/configs/tts_infer.yaml
 ```
 
-The Plana GPT/SoVITS weights don't need to be loaded manually: on first synthesis `relay/tts_client.py` hot-loads them via `/set_gpt_weights` and `/set_sovits_weights` (relative weight paths resolve against the api_v2 working directory).
+The Plana GPT/SoVITS weights don't need to be loaded manually: on first synthesis `relay/tts_client.py` hot-loads them via `/set_gpt_weights` and `/set_sovits_weights` (relative weight paths resolve against the api_v2 working directory). The reference audio decides the voice: set `tts.ref_audio` in `configs/config.json` to a few seconds of clean speech; leaving it empty makes synthesis fail with a clear message.
 
 **② Unified relay server (main entry point, includes the AI loop)**
 
@@ -128,11 +134,10 @@ PlanaServer\engine\Godot_v4.7.2-stable_win64.exe --path PlanaServer\godot_ar
 **⑧ PlanaDesktop window (optional, recommended)**
 
 ```powershell
-cd PlanaDesktop
-python server.py
+python PlanaDesktop\desktop.py
 ```
 
-A frameless desktop window: three-session chat, activity journal, connection overview, digital-task approvals. It only reads `PlanaServer/state/`, so start server.py first (the window opens without it, just without data).
+A frameless desktop window: three-session chat, activity journal, connection overview, digital-task approvals. The pencil button at the bottom of the sidebar edits your own **user name and avatar** (stored locally in `PlanaServer/state/profile.json`, never uploaded). It only reads `PlanaServer/state/`, so start server.py first (the window opens without it, just without data).
 
 **⑨ Optional tools**
 
@@ -175,7 +180,7 @@ I have personally triggered most of these. The logs do not lie. Start there.
 - **Character doesn't move**: `ardy_api_server.py` isn't running (first load takes ~1 minute), or Godot isn't connected to `/control` (ARDY then pauses automatically).
 - **Port 8765**: only one process may listen on 8765 at a time (`server.py` is the only relay).
 - **Missing model**: Godot loads the character from `godot_ar/scene.glb` (included in the repo); to swap models, re-export glTF from the Blender sources in `PlanaModel/`.
-- **Cloth got slow**: the ClothSolver DLL isn't built, so the GDScript fallback kicked in (the startup log says so) — build it per the "Cloth C++ kernel" section in [DEVELOPMENT_en.md](DEVELOPMENT_en.md). Yes, I noticed the skirt. Build it.
+- **Cloth got slow**: the ClothSolver DLL isn't built, so the GDScript fallback kicked in (the startup log says so) — tick "Godot extension DLLs" in the launcher's install view (needs MinGW g++), or build it per the "Cloth C++ kernel" section in [DEVELOPMENT_en.md](DEVELOPMENT_en.md). Yes, I noticed the skirt. Build it.
 
 ## Roadmap
 

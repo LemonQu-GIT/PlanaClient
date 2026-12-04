@@ -14,7 +14,7 @@
       href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@700&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="./styles.css?v=20261031b" />
+    <link rel="stylesheet" href="./styles.css?v=20261204a" />
   </head>
   <body>
     <div class="app-shell">
@@ -143,14 +143,27 @@
         </div>
 
         <div class="sidebar-footer">
-          <img
-            class="user-avatar"
-            src="./assets/lemonqu.jpg"
-            alt="LemonQu 的头像"
-          />
+          <img class="user-avatar" id="user-avatar" alt="我的头像" hidden />
+          <span
+            class="user-avatar user-initial"
+            id="user-initial"
+            aria-hidden="true"
+            hidden
+          ></span>
           <div class="user-copy">
-            <strong>LemonQu</strong><span>本地工作区</span>
+            <strong id="user-name"></strong><span>本地工作区</span>
           </div>
+          <button
+            class="settings-button profile-button"
+            id="profile-edit"
+            aria-label="编辑我的资料"
+            title="我的资料"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
+              <path d="M4 20h4L19.5 8.5a2.12 2.12 0 0 0-3-3L5 17v3Z" />
+              <path d="m13.5 6.5 3 3" />
+            </svg>
+          </button>
           <div class="theme-control">
             <button
               class="icon-button theme-button"

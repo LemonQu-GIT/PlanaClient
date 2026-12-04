@@ -5,6 +5,9 @@
     GET  /api/state            PlanaServer/state/state.json（并刷新桌面心跳）
     GET  /api/journal[?after]  PlanaServer/state/journal.jsonl 的尾部增量
     GET  /api/memory           PlanaServer/memory/memory.md 解析成条目
+    GET  /api/stickers         PlanaServer/stickers/stickers.json（表情包清单）
+    GET  /api/profile          state/profile.json（我的资料：用户名/头像）
+    POST /api/profile          写 state/profile.json（名字 + 头像路径）
     POST /api/command          往 state/inbox/ 投一个命令文件（聊天/审批/取消）
     POST /api/draft            写 state/draft.json：输入框有没有没发的草稿
                                 （PlanaServer 的桌面消息去抖等老师把话打完）
@@ -36,6 +39,7 @@ CONFIG_FILE = SERVER_DIR / "configs" / "config.json"
 ICON_FILE = ROOT / "assets" / "plana.ico"
 STICKER_DIR = SERVER_DIR / "stickers"
 UPLOAD_DIR = STATE_DIR / "uploads"
+PROFILE_FILE = STATE_DIR / "profile.json"
 # 任务栏按 AppUserModelID 分组；不设的话会落到 python.exe 的图标上
 APP_USER_MODEL_ID = "PlanaClient.PlanaDesktop"
 COMMAND_TYPES = {"chat", "approve", "reject", "cancel", "enqueue", "ping",
@@ -43,6 +47,8 @@ COMMAND_TYPES = {"chat", "approve", "reject", "cancel", "enqueue", "ping",
 _MEMORY_RE = re.compile(r"^- \[(\d+)\]\[(\w+)\]\[(\d{4}-\d{2}-\d{2})\] (.+)$")
 _MEDIA_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                 ".gif": "image/gif", ".webp": "image/webp"}
+# 头像路径白名单：只认 /api/upload 返回的 uploads/<文件名> 形态
+_AVATAR_RE = re.compile(r"^uploads/[A-Za-z0-9._-]{1,120}$")
 _window_procedures = {}
 
 
@@ -370,6 +376,8 @@ class DesktopHandler(SimpleHTTPRequestHandler):
             return self._handle_memory(route.query)
         if route.path == "/api/stickers":
             return self._handle_stickers()
+        if route.path == "/api/profile":
+            return self._handle_profile_get()
         if route.path.startswith("/media/"):
             return self._handle_media(route.path)
         if route.path == "/api/health":
@@ -507,6 +515,8 @@ class DesktopHandler(SimpleHTTPRequestHandler):
             return self._handle_draft()
         if route.path == "/api/upload":
             return self._handle_upload()
+        if route.path == "/api/profile":
+            return self._handle_profile()
         if route.path != "/api/command":
             return self._send_json({"ok": False, "error": "not found"}, 404)
         length = int(self.headers.get("Content-Length", 0) or 0)
@@ -534,6 +544,50 @@ class DesktopHandler(SimpleHTTPRequestHandler):
         return self._send_json({"ok": True, "id": command_id})
 
     # -------------------------------------------------------------- 内部 ----
+
+    @staticmethod
+    def _profile_avatar(value) -> str:
+        """校验头像路径：必须是 uploads/ 里真实存在的文件，防目录穿越。"""
+        text = str(value or "")
+        if not _AVATAR_RE.match(text):
+            return ""
+        if not (UPLOAD_DIR / Path(text).name).is_file():
+            return ""
+        return text
+
+    def _handle_profile_get(self):
+        """我的资料（state/profile.json；文件不存在 = 前端用兜底显示）。"""
+        data = self._read_json(PROFILE_FILE, fallback={})
+        if not isinstance(data, dict):
+            data = {}
+        return self._send_json({
+            "name": str(data.get("name") or "").strip()[:24],
+            "avatar": self._profile_avatar(data.get("avatar")),
+        })
+
+    def _handle_profile(self):
+        """保存我的资料：{"name": 显示名, "avatar": "uploads/<文件>"}。"""
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        if length <= 0 or length > 4096:
+            return self._send_json({"ok": False, "error": "bad body"}, 400)
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return self._send_json({"ok": False, "error": "bad json"}, 400)
+        if not isinstance(payload, dict):
+            return self._send_json({"ok": False, "error": "bad json"}, 400)
+        name = str(payload.get("name") or "").strip()[:24]
+        avatar = self._profile_avatar(payload.get("avatar"))
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            temp = STATE_DIR / ".profile.json.tmp"
+            temp.write_text(json.dumps(
+                {"name": name, "avatar": avatar}, ensure_ascii=False),
+                encoding="utf-8")
+            os.replace(temp, PROFILE_FILE)
+        except OSError as error:
+            return self._send_json({"ok": False, "error": str(error)}, 500)
+        return self._send_json({"ok": True, "name": name, "avatar": avatar})
 
     def _handle_upload(self):
         """聊天图片上传：原始字节 + X-Filename 头，存 state/uploads/。

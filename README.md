@@ -18,7 +18,7 @@ PlanaClient 是一套「两个 AI 角色 × 多个身体」的桌面 AI 陪伴�
 - **动作**：NVIDIA ARDY 按文本实时生成动作（20 FPS 重定向到 Rigify 骨架，含腿部 IK）+ 离线烘焙动作库，空闲时自动编排。
 - **语音**：GPT-SoVITS 音色 + RMS 实时口型 + 手机端 HRTF 空间音频；端侧 VAD 切句 + Qwen3-ASR 整句转写。
 - **交互**：手机拖动移动模型、摸头、戳一戳、捏合抓布；空闲时主动找你说话、自己排计划提醒。
-- **桌面与邮箱**：PlanaDesktop 三会话聊天窗（与服务器零耦合，读 state 快照）；每角色一个 IMAP/SMTP 邮箱，发邮件即可派活收汇报。
+- **桌面与邮箱**：PlanaDesktop 三会话聊天窗（与服务器零耦合，读 state 快照）；侧栏可自定义**用户名与头像**（只存本机 `state/`）；每角色一个 IMAP/SMTP 邮箱，发邮件即可派活收汇报。
 
 系统架构、端口、目录结构、配置参考、WebSocket 协议与 Godot 工程构建等开发细节见 **[DEVELOPMENT.md](DEVELOPMENT.md)**。那些细节要阿罗娜当场背给老师听是背不完的——所以都整理在那份文档里了！
 
@@ -29,40 +29,44 @@ PlanaClient 是一套「两个 AI 角色 × 多个身体」的桌面 AI 陪伴�
 清单有点长阿罗娜知道！但每一位都是正经请来的客人，缺了谁我们都会告诉你缺了谁——好吧，大部分时候。
 
 - PC：Windows 10/11，NVIDIA GPU（实测 RTX 3060 12 GB 可跑全套；ARDY、GPT-SoVITS、ASR、YOLO 需要 CUDA）
-- Python 3.10+（建议用 conda 建独立环境）
+- Python 3.10+（推荐 3.12；不用手动装——一键启动器会用 [uv](https://docs.astral.sh/uv/) 准备独立环境和依赖，默认走清华 PyPI 镜像）
 - **LLM 端点**：任意 OpenAI 兼容端点（Ollama / vLLM / 云端 API 均可），模型需**支持图像输入**（大脑看的是 Godot 回传画面）；默认配置指向本地 Ollama
 - iPhone：建议带 LiDAR 的机型（深度遮挡与贴地依赖 LiDAR）
 - 外部组件：
-  - [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS)（v2pro 版，api_v2 模式）
-  - NVIDIA ARDY 仓库本地安装（默认路径 `E:\ardy`，含本地 LLM2Vec 文本编码器与权重准备，教程见 ARDY 仓库内的 `TUTORIAL.md`）
-  - MediaPipe：`pip install mediapipe`，并把 [`hand_landmarker.task`](https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task) 模型文件放到 `PlanaServer/` 目录
-  - Godot 4.7.2 可执行文件（官网 portable zip）放到 `PlanaServer/engine/`（该目录不入库）
+  - [GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS)（v2pro 版，api_v2 模式）：仓库放进 `PlanaServer/third_party/GPT-SoVITS`，或在 `configs/config.json` 的 `tts.home` 填你的路径
+  - NVIDIA ARDY 仓库本地安装：默认放在 `PlanaServer/third_party/ardy`（或在 `ardy.home` 填路径），含本地 LLM2Vec 文本编码器与权重准备，教程见 ARDY 仓库内的 `TUTORIAL.md`
+  - Godot 4.7.2 可执行文件、MediaPipe 手部/姿态模型、Qwen3-ASR 权重、YOLO 权重：**一键启动器会自动下载**（Godot 解压到 `PlanaServer/engine/`，模型落在 `PlanaServer/models/`）
   - DeepSeek Harness（dsh）桌面版（数字身体用；`digital.dsh_exe` / `digital.dsh_cli_js` 指向它，不装则数字身体自检失败、其余照常）
-  - 可选：YOLO 权重放 `PlanaServer/models/yolo/`（缺失时 ultralytics 自动下载）；QQ 邮箱授权码（邮箱通道用）
+  - 可选：QQ 邮箱授权码（邮箱通道用）
 
-### 1. 安装 PC 依赖
+### 1. 一键启动器（推荐）
+
+双击仓库根目录的 **`start.bat`** 打开控制台界面：
+
+- **安装页**：列出全部安装项（uv 环境与依赖、Godot 引擎、Qwen3-ASR / MediaPipe / YOLO 模型、可选的 C++ 扩展 DLL），默认勾选所有未安装项；装过的会置灰，按 `Space` 重新勾上即可重装。`Enter` 开始安装，右侧实时显示下载进度与日志，`Esc` 取消当前项。
+- **一键运行页**（`Tab` 切换）：勾选要启动的进程（主服务端 / Godot 渲染端 / ASR / 手部检测 / YOLO / ARDY / GPT-SoVITS / PlanaDesktop），`Enter` 按依赖顺序拉起；左侧进程列表用 `↑↓` 或鼠标点击切换，右侧是像 VS Code 终端一样的**分进程日志面板**（滚轮/`PgUp`/`PgDn` 回看历史，`End` 回到底部跟随）。`s` 停止全部，`r` 重启当前，`Q` 退出（会先停掉所有子进程）。
+
+不想用界面时，命令行等价操作（在 `PlanaServer/` 下）：
 
 ```powershell
-cd PlanaServer
-pip install -r requirements.txt
-pip install mediapipe      # 手部追踪用（未列入 requirements.txt）
-pip install pywebview      # PlanaDesktop 桌面窗用（独立于 server 环境）
+uv sync --group asr --group yolo --group hands --group desktop --group gpu   # 全部依赖
+uv run python server.py                                                     # 其余命令同理
 ```
 
-ASR/YOLO 依赖（qwen-asr、ultralytics、fastapi 等）已在 requirements.txt 内。注意：qwen-asr 会把 transformers 钉在 4.57.6，如其他项目需要 transformers 5.x 请分开环境。
+依赖清单与锁定版本在 `PlanaServer/pyproject.toml` + `uv.lock`（`uv sync` 自动创建 `.venv`；没有 N 卡就去掉 `--group gpu`）。注意：qwen-asr 会把 transformers 钉在 4.57.6，需要 transformers 5.x 的项目请分开环境。GPU 项在启动器里会先从**阿里云 PyTorch 镜像**预取 CUDA 轮子（官方源国内实测 ~250KB/s，2.6GB 要下几个小时；镜像是单线程 15MB/s）。
 
 ### 2. 启动 PC 端（建议按此顺序）
 
-顺序就是下面的编号，阿罗娜已经替老师排好啦！特别是 ① 和 ② 的先后关系，写进清单里是有原因的（原因写在 ① 里）。
+顺序就是下面的编号，阿罗娜已经替老师排好啦！特别是 ① 和 ② 的先后关系，写进清单里是有原因的（原因写在 ① 里）。用一键启动器的话，这一步它会按顺序代劳——下面的手动命令留给想自己开终端的情况（命令里的 `python` 在 uv 环境里就是 `uv run python`，工作目录按每一步的 `cd`）。
 
 **① GPT-SoVITS（语音合成，AI 主循环用；先启动它，再启动 server.py）**
 
 ```bat
-cd E:\GPT-SoVITS_v2pro_250612
+cd <GPT-SoVITS 仓库>
 runtime\python.exe api_v2.py -a 127.0.0.1 -p 9880 -c GPT_SoVITS/configs/tts_infer.yaml
 ```
 
-Plana 的 GPT/SoVITS 权重不需要手动加载：首次合成时 `relay/tts_client.py` 会通过 `/set_gpt_weights`、`/set_sovits_weights` 热加载（权重相对路径按 api_v2 的工作目录解析）。顺序真的真的重要：先 ① 再 ②，反过来语音就会失败——普拉娜姐姐从来不会忘，阿罗娜当然也不会忘，只是提醒一下而已！
+Plana 的 GPT/SoVITS 权重不需要手动加载：首次合成时 `relay/tts_client.py` 会通过 `/set_gpt_weights`、`/set_sovits_weights` 热加载（权重相对路径按 api_v2 的工作目录解析）。顺序真的真的重要：先 ① 再 ②，反过来语音就会失败——普拉娜姐姐从来不会忘，阿罗娜当然也不会忘，只是提醒一下而已！（参考音频是音色的来源：在 `configs/config.json` 的 `tts.ref_audio` 填一段几秒的干声，空着的话合成会失败并提示。）
 
 **② 统一中继服务器（总入口，含 AI 主循环）**
 
@@ -124,11 +128,10 @@ PlanaServer\engine\Godot_v4.7.2-stable_win64.exe --path PlanaServer\godot_ar
 **⑧ PlanaDesktop 桌面窗（可选，建议开着）**
 
 ```powershell
-cd PlanaDesktop
-python server.py
+python PlanaDesktop\desktop.py
 ```
 
-无边框桌面窗：三个会话聊天、活动日志、连接概况、数字任务审批。它只读 `PlanaServer/state/`，先启动 server.py 再开它（server 没开时窗口也能打开，只是没有数据）。
+无边框桌面窗：三个会话聊天、活动日志、连接概况、数字任务审批；侧栏左下角的铅笔按钮可以改自己的**用户名和头像**（只存本机 `PlanaServer/state/profile.json`，不会上传）。它只读 `PlanaServer/state/`，先启动 server.py 再开它（server 没开时窗口也能打开，只是没有数据）。
 
 **⑨ 可选工具**
 
@@ -172,7 +175,7 @@ Windows 防火墙需放行 Python 的专用网络入站。
 - **角色不动**：`ardy_api_server.py` 未启动（首次加载约 1 分钟）；或 Godot 未接入 `/control`（此时 ARDY 自动暂停）。
 - **8765 端口**：同一时刻只能有一个程序监听 8765（`server.py` 是唯一中继）。
 - **模型缺失**：Godot 工程从 `godot_ar/scene.glb` 加载角色（仓库已含）；换模型用 `PlanaModel/` 里的 Blender 源文件重新导出 glTF。
-- **布料变卡**：ClothSolver DLL 未构建，自动回退了 GDScript（启动日志有提示行）——按 [DEVELOPMENT.md](DEVELOPMENT.md) 的「布料 C++ 内核」一节构建。
+- **布料变卡**：ClothSolver DLL 未构建，自动回退了 GDScript（启动日志有提示行）——在一键启动器的安装页勾选「Godot 扩展 DLL」（需要 MinGW g++），或按 [DEVELOPMENT.md](DEVELOPMENT.md) 的「布料 C++ 内核」一节手动构建。
 
 ## Roadmap
 

@@ -59,12 +59,16 @@ PlanaClient/
 │  └─ Models/                 #   Sensor frame data models
 ├─ PlanaClient.xcodeproj      # Xcode project (GitHub Actions builds the IPA from it)
 ├─ PlanaDesktop/              # Desktop chat window (separate process, pywebview + WebView2)
-│  ├─ server.py               #   Local HTTP gateway + frameless window (/api/state /api/journal
-│  │                          #   /api/memory /api/command)
+│  ├─ desktop.py              #   Local HTTP gateway + frameless window (/api/state /api/journal
+│  │                          #   /api/memory /api/profile /api/command)
 │  └─ index.html / app.js / styles.css / assets/
+├─ start.bat                  # One-click launcher entry (install deps/models + run everything)
 ├─ PlanaModel/                # Blender source files of the character model (not committed)
 ├─ PlanaServer/               # PC side
 │  ├─ server.py               #   Unified relay server (8765, main entry point)
+│  ├─ run_launcher.py         #   Launcher entry (stdlib-only TUI; ui/tasks/runner/app in launcher/)
+│  ├─ pyproject.toml          #   uv dependency groups: gpu/asr/yolo/hands/desktop/dev
+│  ├─ uv.lock                 #   Locked versions (Tsinghua PyPI mirror; torch from the pytorch cu126 index)
 │  ├─ ai_main.py              #   AI assembly entry (AgentRuntime + embodiment in parallel;
 │  │                          #   spawned automatically by server.py)
 │  ├─ runtime/                #   AgentRuntime: state/journal/presence/router/command inbox/
@@ -93,9 +97,28 @@ PlanaClient/
 │  ├─ markers/                #   Room marker (A4 PDF/PNG + generator script)
 │  ├─ godot_ar/               #   Godot 4 AR rendering project (includes scene.glb model)
 │  ├─ cloth_ext/              #   Cloth C++ GDExtension source (ClothSolver)
-│  └─ engine/                 #   Godot 4.7.2 executable (download, not committed)
+│  ├─ third_party/            #   ARDY / GPT-SoVITS checkouts (not committed)
+│  └─ engine/                 #   Godot 4.7.2 executable (launcher downloads it; not committed)
 └─ .github/workflows/         # iOS IPA build workflow (releases gated by release.conf)
 ```
+
+## Environment & dependencies (uv)
+
+Python dependencies are fully managed by uv: `PlanaServer/pyproject.toml` declares the groups, `uv.lock` pins versions. The default index is the Tsinghua PyPI mirror; torch/torchvision come from NVIDIA's `cu126` index (PyPI only ships the CPU build).
+
+| Group | Contents | Used by |
+|---|---|---|
+| (base) | websockets / numpy / opencv / rich / openai / av / soxr | `server.py`, desktop bridge |
+| `gpu` | torch + torchvision (CUDA 12.6) | GPU inference for ARDY / ASR / YOLO |
+
+The CUDA wheels come from NVIDIA's official `cu126` index; direct downloads are slow from mainland China (~250 KB/s measured), so the launcher's GPU install item first prefetches the lockfile-pinned wheels from the **Aliyun mirror** (`mirrors.aliyun.com/pytorch-wheels/cu126`, 15 MB/s), installs them with `uv pip install --no-deps`, then reads torch's runtime dependencies from the lockfile and installs only the missing ones (Tsinghua mirror). The asr/yolo groups pull torch transitively, so their `uv sync` always passes `--no-install-package torch --no-install-package torchvision` — torch is owned by the prefetch path above (PyPI's CPU build is used when no NVIDIA GPU is present).
+| `asr` | qwen-asr (pins transformers 4.57.6), modelscope, noisereduce, fastapi | `asr_api.py` |
+| `yolo` | ultralytics, fastapi | `yolo_api.py` |
+| `hands` | mediapipe | `hand_tracker.py` |
+| `desktop` | pywebview (Windows only) | `PlanaDesktop/desktop.py` |
+| `dev` | scons (GDExtension builds only, not installed by default) | `cloth_ext` / `jpeg_ext` |
+
+The one-click launcher (root `start.bat` → `PlanaServer/run_launcher.py`) is a stdlib-only TUI: its install view covers the groups above plus the Godot engine, model weights and the extension DLLs; its run view starts processes in dependency order and shows per-process logs. Caches and the uv-managed interpreter live in `PlanaServer/state/cache/uv{,-python}` (overridable via `UV_CACHE_DIR` / `UV_PYTHON_INSTALL_DIR`). Relative paths in config (`ardy.home`, `tts.home`, `digital.repo`, …) resolve against `PlanaServer/` (`relay/config_util.py: resolve_config_path`), so the defaults can be repo-relative.
 
 ## Configuration reference
 
@@ -126,7 +149,8 @@ PlanaClient/
 | Key | Default | Description |
 |---|---|---|
 | `tts.api` | `http://127.0.0.1:9880` | GPT-SoVITS api_v2 base URL |
-| `tts.ref_audio` / `tts.ref_text` | (Japanese reference) | Reference audio path and transcript (defines the voice) |
+| `tts.home` | `third_party/GPT-SoVITS` | GPT-SoVITS checkout (relative to PlanaServer; the launcher starts api_v2 from here) |
+| `tts.ref_audio` / `tts.ref_text` | (empty) | Reference audio and transcript (defines the voice; empty = not configured, synthesis fails with a clear message) |
 | `tts.ref_lang` | `ja` | Reference audio language |
 | `tts.text_lang` | `zh` | Synthesis language — **also sets the chat model's reply language** |
 | `tts.gpt_model` / `tts.sovits_model` | (Plana weights) | Relative to the api_v2 working dir; hot-loaded on first synthesis |
@@ -136,7 +160,7 @@ PlanaClient/
 
 | Key | Default | Description |
 |---|---|---|
-| `ardy.home` | `E:\ardy` | Path to the ARDY repository |
+| `ardy.home` | `third_party/ardy` | Path to the ARDY repository (relative to PlanaServer; absolute paths work too) |
 | `ardy.api_host` / `.api_port` | `127.0.0.1` / `8766` | HTTP API listen address |
 | `ardy.idle_prompt` / `ardy.talk_prompt` | (English descriptions) | Motion prompts for idle and talking (English works best for LLM2Vec) |
 | `ardy.motion_choreography` | `true` | Whether idle random motion choreography runs |
@@ -186,7 +210,7 @@ PlanaClient/
 | `email.plana_email` / `.plana_password` | (empty) | Plana's mailbox + IMAP/SMTP auth code (one `*_email`/`*_password` pair per character) |
 | `email.imap_host` / `.smtp_host` | `imap.qq.com` / `smtp.qq.com` | Servers |
 | `email.poll_sec` | `30` | Inbound polling interval |
-| `email.allowlist` | `['lemonqu@outlook.com']` | Only mail from these senders is accepted |
+| `email.allowlist` | `[]` | Only mail from these senders is accepted (empty = reject all, and characters have nowhere to send) |
 | `email.task_token` | (empty) | Task-email passphrase: subject/body must contain `#plana-<token>` |
 | `email.max_outbound_per_hour` | `6` | Proactive outbound cap per hour |
 
@@ -196,9 +220,9 @@ PlanaClient/
 |---|---|---|
 | `desktop.enabled` / `.heartbeat_sec` | `true` / `30` | Desktop state bridge and heartbeat timeout |
 | `digital.enabled` | `true` | Digital-body master switch |
-| `digital.dsh_exe` / `.dsh_cli_js` | (DeepSeek Harness paths) | dsh executable and CLI entry |
-| `digital.repo` / `.base_branch` | repo path / `main` | Main repository and base branch (PR target) |
-| `digital.workspace_root` | `C:\Users\<you>\PlanaWork` | Task worktree workspace root |
+| `digital.dsh_exe` / `.dsh_cli_js` | (empty = auto-detect) | dsh executable and CLI entry (dsh on PATH, `DSH_HOME`, or the default DeepSeek Harness install locations) |
+| `digital.repo` / `.base_branch` | `..` / `main` | Main repository (relative to PlanaServer) and base branch (PR target) |
+| `digital.workspace_root` | `~/PlanaWork` | Task worktree workspace root |
 | `digital.max_concurrent` / `.task_timeout_sec` | `1` / `900` | Task serialization and per-task timeout |
 | `digital.daily_token_budget` | `{"Plana": 400000, "Arona": 400000}` | Per-character daily token budget (over budget = observe-only) |
 | `digital.self_initiated` | `enabled/daily_tasks/quiet_hours` | Self-initiated tasks: toggle, daily cap, quiet hours |
@@ -258,7 +282,7 @@ The heavy cloth loop in `skirt_cloth.gd` — Verlet integration / PBD distance p
 - Source: `PlanaServer/cloth_ext/` (`SConstruct` + `src/`); artifacts: `godot_ar/bin/libplana_cloth.windows.editor.x86_64.dll` + `plana_cloth.gdextension`
 - The toolchain, godot-cpp upstream and build artifacts are not committed (see root `.gitignore`)
 
-**Building**: requires scons (`pip install scons`) + MinGW-w64 GCC 16+ ([mingw-builds](https://github.com/niXman/mingw-builds-binaries/releases), pick an `x86_64-*-posix-seh-*` build). Point at the toolchain in one of three ways: unzip into `cloth_ext/mingw64/`; or set `CLOTH_MINGW_BIN` to its `bin` folder; or add it to `PATH`.
+**Building**: requires scons (`pip install scons` or `uv sync --group dev`) + MinGW-w64 GCC 16+ ([mingw-builds](https://github.com/niXman/mingw-builds-binaries/releases), pick an `x86_64-*-posix-seh-*` build). Point at the toolchain in one of three ways: unzip into `cloth_ext/mingw64/`; or set `CLOTH_MINGW_BIN` to its `bin` folder; or add it to `PATH`. The launcher's "Godot extension DLLs" install item runs the two build steps for you (default-available only when g++ is detected).
 
 ```bash
 # Git Bash, inside cloth_ext/

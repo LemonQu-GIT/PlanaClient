@@ -22,6 +22,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from relay.config_util import resolve_config_path
 from relay.log_util import log
 
 CREATE_NO_WINDOW = 0x08000000   # Windows：不要弹出控制台窗口
@@ -30,12 +31,25 @@ CREATE_NO_WINDOW = 0x08000000   # Windows：不要弹出控制台窗口
 _ENV_STRIP = ("DSH_SESSION_ID", "DSH_PROFILE", "DSH_PROFILE_DIR",
               "DSH_WEB_URL", "DSH_SHELL")
 
-# 常见安装位置（本机实测是第一项；换机器时只要配置里写了就不走这里）
-_INSTALL_CANDIDATES = (
-    Path(r"D:\Program Files\DeepseekHarness"),
-    Path(r"C:\Program Files\DeepseekHarness"),
-    Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "DeepseekHarness",
-)
+def _install_candidates() -> tuple[Path, ...]:
+    """默认安装位置：先认环境变量 DSH_HOME（安装目录），再看各 Program Files。"""
+    roots = [os.environ.get("DSH_HOME", "")]
+    for variable in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+        value = os.environ.get(variable, "")
+        if value:
+            roots.append(os.path.join(value, "DeepseekHarness"))
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        roots.append(os.path.join(local, "Programs", "DeepseekHarness"))
+    candidates = []
+    for root in roots:
+        path = Path(root)
+        if root and path not in candidates:
+            candidates.append(path)
+    return tuple(candidates)
+
+
+_INSTALL_CANDIDATES = _install_candidates()
 
 
 def resolve_git_identity(cfg: dict, agent: str | None = None) -> dict:
@@ -207,8 +221,10 @@ class DshRunner:
             agent or (self.cfg.get("agent") or "Plana")).strip() or "Plana"
         # 工作副本（worktree）里的代码可能是旧的；把主仓库与工具绝对路径给出去，
         # github_tool 也靠 DIGITAL_REPO 找到主仓库的 configs/config.json。
-        repo = str(self.cfg.get("repo") or "").strip()
-        if repo:
+        # repo 配置允许相对路径（相对 PlanaServer），这里一律转成绝对路径。
+        repo = resolve_config_path(self.cfg.get("repo"), "..")
+        if repo is not None:
+            repo = str(repo)
             env["DIGITAL_REPO"] = repo
             env["DIGITAL_TOOL"] = str(
                 Path(repo) / "PlanaServer" / "digital" / "github_tool.py")

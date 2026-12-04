@@ -1,6 +1,6 @@
 """数字身体的工作区：独立的"工作副本"，她改代码永远碰不到主仓库。
 
-布局（默认 C:/Users/lemon/PlanaWork）：
+布局（默认 ~/PlanaWork，见 config 的 digital.workspace_root）：
 
   PlanaWork/
     home/      只读/观察类任务的工作目录（dsh 会话按 cwd 存，稳定=可续聊）
@@ -24,6 +24,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from relay.config_util import resolve_config_path
 from relay.log_util import log
 
 from digital.dsh import git_author_env, git_push_env, resolve_git_identity
@@ -34,8 +35,9 @@ STATE_DIR = Path(__file__).resolve().parent.parent / "state"
 class Workspace:
     def __init__(self, cfg: dict):
         self.cfg = cfg
-        self.root = Path(str(cfg.get("workspace_root", r"C:\Users\lemon\PlanaWork")))
-        self.repo = Path(str(cfg.get("repo", r"E:\PlanaClient")))
+        # 相对路径按 PlanaServer 解析；".." = 本仓库根目录
+        self.root = resolve_config_path(cfg.get("workspace_root"), "~/PlanaWork")
+        self.repo = resolve_config_path(cfg.get("repo"), "..")
         self.base = str(cfg.get("base_branch", "main"))
         self.ident = resolve_git_identity(cfg)
         self.home = self.root / "home"

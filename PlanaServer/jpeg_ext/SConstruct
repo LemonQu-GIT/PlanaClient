@@ -2,7 +2,7 @@
 """PlanaJpeg GDExtension 构建脚本（libjpeg-turbo SIMD 编码器）。
 
 用法（在 jpeg_ext 目录下）：
-  C:/Users/lemon/.conda/envs/pro/python.exe -m SCons platform=windows target=editor arch=x86_64 use_mingw=yes -j24
+  python -m SCons platform=windows target=editor arch=x86_64 use_mingw=yes -j24
 
 产物输出到 ../godot_ar/bin/，由 godot_ar/bin/plana_jpeg.gdextension 加载。
 godot-cpp 与 extension_api.json 直接复用 cloth_ext 的（同一套工具链与引擎

@@ -99,7 +99,9 @@ def build_prompt(task: dict, cfg: dict | None = None,
     ident = resolve_git_identity(cfg, agent or None)
     if str(ident.get("token", "") or "").strip():
         agent_name = str(ident.get("name") or agent or "Plana")
-        repo_root = str(cfg.get("repo", "") or "").rstrip("\\/")
+        # repo 配置允许相对路径（相对 PlanaServer），提示词里用绝对路径
+        from relay.config_util import resolve_config_path   # 局部导入，同上
+        repo_root = str(resolve_config_path(cfg.get("repo"), "..") or "").rstrip("\\/")
         tool = (f"{repo_root}/PlanaServer/digital/github_tool.py"
                 if repo_root else "PlanaServer/digital/github_tool.py")
         parts.append(_rules_git(agent_name, tool))

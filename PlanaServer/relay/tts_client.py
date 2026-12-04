@@ -10,10 +10,11 @@ from relay.log_util import log
 # GPT-SoVITS api_v2 客户端：合成语音（默认中文，日语参考音频跨语言合成）->
 # 内存 WAV -> 解码成 48k s16 stereo PCM。
 #
-# API 服务器由用户自行启动（本模块只做 HTTP 调用）。注意：v2pro_250612 版
-# api_v2.py 只接受 -c/-a/-p 三个参数（没有旧版的 -g/-s），权重由本模块
-# 在首次合成前通过 /set_gpt_weights、/set_sovits_weights 热加载，因此直接：
-#   cd E:\GPT-SoVITS_v2pro_250612
+# API 服务器由用户自行启动（本模块只做 HTTP 调用）；GPT-SoVITS 仓库位置在
+# config tts.home（一键启动器会用它拉起）。注意：v2pro_250612 版 api_v2.py
+# 只接受 -c/-a/-p 三个参数（没有旧版的 -g/-s），权重由本模块在首次合成前
+# 通过 /set_gpt_weights、/set_sovits_weights 热加载，启动形如：
+#   cd <GPT-SoVITS 仓库>
 #   runtime\python.exe api_v2.py -a 127.0.0.1 -p 9880 -c GPT_SoVITS/configs/tts_infer.yaml
 #
 # 热加载的模型相对路径按 API 服务器的工作目录解析（即上面 cd 的目录）；
